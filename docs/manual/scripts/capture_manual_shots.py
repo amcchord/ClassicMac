@@ -323,6 +323,7 @@ def main() -> int:
     parser.add_argument("--skip-tiger", action="store_true")
     parser.add_argument("--only-os9", action="store_true")
     parser.add_argument("--only-pippin", action="store_true")
+    parser.add_argument("--only-wizard", action="store_true")
     parser.add_argument("--no-refresh-readme", action="store_true")
     parser.add_argument("--pippin-rom", type=Path, default=None, help="Optional 4 MB Pippin boot ROM for Pippin captures")
     parser.add_argument("--pippin-iso", type=Path, default=None, help="Optional Pippin CD image for Super Marathon capture")
@@ -333,7 +334,7 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
     raw_dir = REPO / "output/manual-shots-work/raw"
 
-    if not args.only_pippin and not args.only_os9:
+    if not args.only_pippin and not args.only_os9 and not args.only_wizard:
         # Tour 1: Empty home -> First-run welcome wizard
         if SYNTH_HOME.exists():
             shutil.rmtree(SYNTH_HOME)
@@ -409,7 +410,7 @@ def main() -> int:
         )
         shutil.copy2(find_shot(raw_dir / "t3-update", "upd", "Software Update"), out / "software-update.png")
 
-    if not args.only_pippin:
+    if not args.only_pippin and not args.only_wizard:
         # Tour 4: Live Mac OS 9.2.2 Mega Deluxe boot -> guest window, running home, paste text, shutdown alert, clean stop
         # Use default clean Sharing/Printing off for Tour 4 so Finder desktop & Launcher boot rapidly in headless automation.
         os9_bundle = SYNTH_HOME / "Documents/ClassicMac/Mac OS 9.2.2 Mega Deluxe.classic"
@@ -512,8 +513,13 @@ def main() -> int:
             shutil.copy2(out / "guest-os81-quadra800.png", ROOT_SHOTS_DIR / "quadra800-macos81.png")
             shutil.copy2(out / "guest-os9-mega-deluxe.png", ROOT_SHOTS_DIR / "powermacg4-macos92.png")
 
+    if args.only_wizard and not args.pippin_rom:
+        default_rom = Path.home() / "Library/Application Support/ClassicMac/ROMs/pippin.rom"
+        if default_rom.is_file():
+            args.pippin_rom = default_rom
+
     if args.pippin_rom and args.pippin_rom.is_file():
-        if args.only_pippin and SYNTH_HOME.exists():
+        if (args.only_pippin or args.only_wizard) and SYNTH_HOME.exists():
             shutil.rmtree(SYNTH_HOME)
         pip_docs = SYNTH_HOME / "Documents/ClassicMac"
         sup_dir = SYNTH_HOME / "Library/Application Support/ClassicMac"
@@ -630,6 +636,35 @@ def main() -> int:
             cfg = json.loads((b / "config.json").read_text(encoding="utf-8"))
             cfg["pippinROMPath"] = str(installed_rom)
             write_json(b / "config.json", cfg)
+
+        run_tour(args.app, "library,wait:4,shot:lib,about,wait:1,shot:about", raw_dir / "tp-lib", timeout=120)
+        shutil.copy2(find_shot(raw_dir / "tp-lib", "lib", "Mac OS Library"), out / "library-410.png")
+        shutil.copy2(find_shot(raw_dir / "tp-lib", "about", "About ClassicMac"), out / "about-410.png")
+        if not args.no_refresh_readme:
+            shutil.copy2(out / "library-410.png", PLATINUM_SHOTS_DIR / "library.png")
+
+        for wiz_step, shot_name in [
+            ("welcome", "pippin-wizard-welcome.png"),
+            ("rom", "pippin-wizard-rom.png"),
+            ("game", "pippin-wizard-game.png"),
+            ("controls", "pippin-wizard-controls.png"),
+            ("ready", "pippin-wizard-ready.png"),
+        ]:
+            wait_sec = 4 if wiz_step == "game" else 1
+            run_tour(
+                args.app,
+                f"library,pippinwizard,wait:{wait_sec},shot:pw",
+                raw_dir / f"tp-wiz-{wiz_step}",
+                extra_env={"CLASSICMAC_UI_PIPPIN_WIZARD_STEP": wiz_step},
+                timeout=120,
+            )
+            shutil.copy2(find_shot(raw_dir / f"tp-wiz-{wiz_step}", "pw", "Apple - Bandai Pippin Setup"), out / shot_name)
+
+        if args.only_wizard:
+            print(f"\nCaptured wizard, library & about screenshots in {out}:")
+            for p in sorted(out.glob("*.png")):
+                print(f"  {p.name} ({p.stat().st_size:,} bytes)")
+            return 0
 
         run_tour(args.app, "pippinrom,wait:1,shot:promdl", raw_dir / "tp-romdl")
         shutil.copy2(find_shot(raw_dir / "tp-romdl", "promdl", "Download Pippin Boot ROM"), out / "pippin-rom-download.png")

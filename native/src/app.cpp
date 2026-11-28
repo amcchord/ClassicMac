@@ -1,5 +1,6 @@
 #include "app.h"
 #include "display.h"
+#include "pippin.h"
 #include "printer.h"
 #include "transfer_meter.h"
 #include <QDesktopServices>
@@ -515,11 +516,23 @@ void App::render() {
       detail += "\nProcessors: " + QString::number(c["cpuCount"].toInt(2)) +
                 " × PowerPC 970FX";
     }
-    detail += "\nMemory:    " + QString::number(c["ramMB"].toInt()) +
-              " MB\nHard disk:  " + QString::number(c["diskSizeGB"].toInt()) +
-              " GB\nScreen:     " + QString::number(c["width"].toInt()) + " × " +
-              QString::number(c["height"].toInt()) + "\nGraphics:  " +
-              cardLabel;
+    if (m->family() == "pippin") {
+      const QString vo = c["pippinVideoOut"].toString("ntsc").toUpper();
+      const QString cd = c["cdImagePath"].toString();
+      detail += "\nMemory:    " + QString::number(c["ramMB"].toInt()) +
+                " MB\nVideo:      " + vo + " (" +
+                QString::number(c["width"].toInt()) + " × " +
+                QString::number(c["height"].toInt()) + ")\nStorage:    128 KB Save Flash" +
+                "\nDisc:        " +
+                (cd.isEmpty() ? QStringLiteral("None")
+                              : QFileInfo(cd).fileName());
+    } else {
+      detail += "\nMemory:    " + QString::number(c["ramMB"].toInt()) +
+                " MB\nHard disk:  " + QString::number(c["diskSizeGB"].toInt()) +
+                " GB\nScreen:     " + QString::number(c["width"].toInt()) + " × " +
+                QString::number(c["height"].toInt()) + "\nGraphics:  " +
+                cardLabel;
+    }
     if (Model::supportsHostSharing() && m->family() != "powerMacOSX" &&
         m->family() != "powerMac7500") {
       const auto shared = c["sharedFolderPath"].toString();
@@ -1023,6 +1036,15 @@ PWindow *App::guest(Engine *e) {
   screen->swapAltCommand = config["swapAltCommand"].toBool();
   screen->legacyMouse = config["legacyMouseTracking"].toBool();
   screen->mouseDpi = config["mouseDPI"].toInt();
+  screen->isPippin = e->machine.family() == QLatin1String("pippin");
+  if (screen->isPippin) {
+    screen->setPippinControls(
+        Pippin::Controls::fromJson(config["pippinControls"].toObject()));
+    screen->onPippinButtons = [guard = QPointer<Engine>(e)](quint32 mask) {
+      if (guard && guard->running)
+        guard->setPippinButtons(mask);
+    };
+  }
   screen->followsWindow = followsWindow;
   screen->widthAlignment = ppc ? 8 : 1;
   if (ppc && config["graphicsCard"].toString() == "atiRadeon" && !config["bootFromCD"].toBool()) {
@@ -1120,6 +1142,14 @@ PWindow *App::guest(Engine *e) {
         showMedia(pw);
       },
       w));
+  if (e->machine.family() == QLatin1String("pippin")) {
+    controls->addWidget(button(
+        "Controls…",
+        [this, guard = QPointer<Engine>(e), pw = QPointer<PWindow>(w)] {
+          if (guard) showPippinControls(guard, pw);
+        },
+        w));
+  }
   auto fullScreen = new PButton("Full Screen", w);
   auto syncFullScreen = [pw = QPointer<PWindow>(w),
                          screen = QPointer<GuestView>(screen),
@@ -1487,6 +1517,7 @@ void App::showEditor(bool create) {
   const bool ppc = !create && fam == "powerMacG4";
   const bool quadra = !create && fam == "quadra800";
   const bool copland = !create && fam == "powerMac7500";
+  const bool isPippin = !create && fam == "pippin";
   auto name = new PEdit(c["name"].toString(), &d);
   name->setAccessibleName("Mac name");
   name->setObjectName("machineName");
@@ -1516,11 +1547,15 @@ void App::showEditor(bool create) {
   auto depth = new PCombo(&d);
   auto graphics = new PCombo(&d);
   auto glMode = new PCombo(&d);
+  auto pippinVideoCombo = new PCombo(&d);
+  QString pippinRomPath = c["pippinROMPath"].toString();
+  Pippin::Controls editedPippinControls =
+      Pippin::Controls::fromJson(c["pippinControls"].toObject());
   QString g5RomPath = c["g5GraphicsROMPath"].toString();
   QString cdPath;
   QString sharedPath = c["sharedFolderPath"].toString();
-  const int minRam = quadra ? 16 : g5 ? 512 : osx ? 256 : 32;
-  const int maxRam = quadra ? 1000 : g5 ? 16384 : osx ? 2048 : 896;
+  const int minRam = quadra ? 16 : g5 ? 512 : osx ? 256 : isPippin ? 5 : 32;
+  const int maxRam = quadra ? 1000 : g5 ? 16384 : osx ? 2048 : isPippin ? 16 : 896;
 
   auto populateResolutions = [&](bool enhanced, int curW, int curH) {
     QSignalBlocker block(resolution);
@@ -1575,6 +1610,7 @@ void App::showEditor(bool create) {
   if (create) {
     cpuCombo->hide();
     glMode->hide();
+    pippinVideoCombo->hide();
     ram->hide();
     resolution->hide();
     depth->hide();
@@ -1583,12 +1619,14 @@ void App::showEditor(bool create) {
     family->addItem("Power Mac G4 — Mac OS X", "powerMacOSX");
     family->addItem("Power Mac G5 — Mac OS X 10.3.9–10.5", "powerMacG5");
     family->addItem("Quadra 800", "quadra800");
+    family->addItem("Apple / Bandai Pippin", "pippin");
     for (int n : {1, 2, 4, 8, 16, 32, 64, 120})
       capacity->addItem(QString::number(n) + " GB", n);
     capacity->setCurrentIndex(capacity->findData(32));
     form->addWidget(label("Model:", &d), 1, 0);
     form->addWidget(family, 1, 1);
-    form->addWidget(label("Hard disk:", &d), 2, 0);
+    auto *diskCaption = label("Hard disk:", &d);
+    form->addWidget(diskCaption, 2, 0);
     form->addWidget(capacity, 2, 1);
     auto cdRow = new QHBoxLayout;
     cdRow->setSpacing(6);
@@ -1597,7 +1635,9 @@ void App::showEditor(bool create) {
         "Clear",
         [&] {
           cdPath.clear();
-          cdLabel->setText("None (blank hard disk)");
+          cdLabel->setText(family->currentData().toString() == "pippin"
+                               ? "None (Insert CD splash)"
+                               : "None (blank hard disk)");
           cdLabel->setToolTip({});
         },
         &d);
@@ -1605,9 +1645,11 @@ void App::showEditor(bool create) {
     auto chooseCD = button(
         "Choose CD…",
         [&] {
+          const bool pip = family->currentData().toString() == "pippin";
           auto path = QFileDialog::getOpenFileName(
-              &d, "Choose an installation CD image", {},
-              "CD images (*.iso *.img *.toast *.cdr)");
+              &d, pip ? "Choose a Pippin disc image" : "Choose an installation CD image", {},
+              pip ? "Pippin discs (*.iso *.bin *.cue *.img *.toast *.cdr)"
+                  : "CD images (*.iso *.img *.toast *.cdr)");
           if (!path.isEmpty()) {
             cdPath = path;
             cdLabel->setText(QFileInfo(path).fileName());
@@ -1628,8 +1670,13 @@ void App::showEditor(bool create) {
       nameEdited = !trimmed.isEmpty() && trimmed != lastAutoName;
     });
     connect(family, qOverload<int>(&QComboBox::currentIndexChanged), &d,
-            [&](int) {
+            [&, diskCaption](int) {
               const auto newFam = family->currentData().toString();
+              const bool pip = newFam == "pippin";
+              diskCaption->setVisible(!pip);
+              capacity->setVisible(!pip);
+              if (cdPath.isEmpty())
+                cdLabel->setText(pip ? "None (Insert CD splash)" : "None (blank hard disk)");
               const int defaultDisk = newFam == "quadra800" ? 2 : 32;
               const int idx = capacity->findData(defaultDisk);
               if (idx >= 0)
@@ -1637,6 +1684,7 @@ void App::showEditor(bool create) {
               const QString defName = newFam == "quadra800"    ? "Quadra 800"
                                       : newFam == "powerMacOSX" ? "Mac OS X"
                                       : newFam == "powerMacG5"  ? "Power Mac G5"
+                                      : pip                     ? "Apple Pippin"
                                                                 : "Mac OS 9";
               if (!nameEdited || name->text().trimmed().isEmpty()) {
                 lastAutoName = defName;
@@ -1644,7 +1692,83 @@ void App::showEditor(bool create) {
                 nameEdited = false;
               }
             });
+  } else if (isPippin) {
+    family->hide();
+    capacity->hide();
+    cpuCombo->hide();
+    resolution->hide();
+    depth->hide();
+    graphics->hide();
+    glMode->hide();
+    form->addWidget(label("Memory (MB):", &d), 1, 0);
+    auto *ramRow = new QHBoxLayout;
+    ramRow->setSpacing(8);
+    ramRow->addWidget(ram);
+    ramRow->addWidget(label("5–16 MB", &d, "small"));
+    ramRow->addStretch();
+    form->addLayout(ramRow, 1, 1);
+
+    pippinVideoCombo->addItem("NTSC (640 × 480)", "ntsc");
+    pippinVideoCombo->addItem("PAL (640 × 512)", "pal");
+    pippinVideoCombo->addItem("VGA (640 × 480)", "vga");
+    pippinVideoCombo->setCurrentIndex(
+        std::max(0, pippinVideoCombo->findData(c["pippinVideoOut"].toString("ntsc"))));
+    form->addWidget(label("Video output:", &d), 2, 0);
+    form->addWidget(pippinVideoCombo, 2, 1);
+
+    auto *romRow = new QHBoxLayout;
+    romRow->setSpacing(6);
+    auto *romLabel = label("", &d, "small", true);
+    auto *clearRom = button("Use Default", nullptr, &d);
+    auto syncPippinRom = [&] {
+      const QString effective = !pippinRomPath.isEmpty()
+                                    ? QFileInfo(pippinRomPath).fileName()
+                                    : (QFileInfo::exists(Model::pippinROMPath())
+                                           ? QStringLiteral("pippin.rom (Shared)")
+                                           : QStringLiteral("Not set"));
+      romLabel->setText(effective);
+      romLabel->setToolTip(QDir::toNativeSeparators(pippinRomPath));
+      clearRom->setEnabled(!pippinRomPath.isEmpty());
+    };
+    connect(clearRom, &PButton::clicked, &d, [&] {
+      pippinRomPath.clear();
+      syncPippinRom();
+    });
+    auto *chooseRom = button("Choose…", [&] {
+      const QString path = QFileDialog::getOpenFileName(
+          &d, "Choose 4 MB Pippin Kinka Boot ROM", {},
+          "Pippin ROMs (*.rom *.bin);;All files (*)");
+      if (!path.isEmpty()) {
+        if (QFileInfo(path).size() != 4194304)
+          fail("Pippin boot ROMs must be exactly 4 MB (4,194,304 bytes).");
+        pippinRomPath = path;
+        syncPippinRom();
+      }
+    }, &d);
+    syncPippinRom();
+    romRow->addWidget(chooseRom);
+    romRow->addWidget(clearRom);
+    romRow->addWidget(romLabel, 1);
+    form->addWidget(label("Boot ROM:", &d), 3, 0);
+    form->addLayout(romRow, 3, 1);
+
+    auto *ctrlRow = new QHBoxLayout;
+    auto *editCtrlsBtn = button("Configure Keyboard & Controller Mapping…", [&] {
+      PDialog cd("Pippin Controls", {560, 480}, &d);
+      auto *cv = dialogLayout(&cd);
+      auto *ew = new Pippin::ControlsWidget(editedPippinControls, &cd);
+      cv->addWidget(ew, 1);
+      connect(ew, &Pippin::ControlsWidget::controlsChanged, &cd,
+              [&](const Pippin::Controls &next) { editedPippinControls = next; });
+      buttonRow(cv, {button("OK", [&] { cd.done(); }, &cd, true)});
+      cd.exec();
+    }, &d);
+    ctrlRow->addWidget(editCtrlsBtn);
+    ctrlRow->addStretch();
+    form->addWidget(label("Controls:", &d), 4, 0);
+    form->addLayout(ctrlRow, 4, 1);
   } else {
+    pippinVideoCombo->hide();
     family->hide();
     capacity->hide();
     form->addWidget(label("Memory (MB):", &d), 1, 0);
@@ -1838,14 +1962,15 @@ void App::showEditor(bool create) {
       checks[pair.first] = check;
       if ((osx && (pair.first == "toolsCDInserted" || pair.first == "classicInputHelpers")) ||
           (pair.first == "useG4CPU" && !ppc) ||
-          (pair.first == "printingEnabled" && copland) ||
+          (pair.first == "printingEnabled" && (copland || isPippin)) ||
+          (isPippin && pair.first != "sound") ||
           ((pair.first == "useEnhancedFramebuffer" || pair.first == "bootFromFloppy") && !quadra)) {
         check->hide();
         continue;
       }
       v->addWidget(check);
     }
-    if (!copland) {
+    if (!copland && !isPippin) {
       auto printRow = new QHBoxLayout;
       printRow->setSpacing(6);
       printRow->addWidget(label("Printer:", &d));
@@ -1941,26 +2066,28 @@ void App::showEditor(bool create) {
               .arg(guestAddr),
           &d, "small", true));
     }
-    auto dpiRow = new QHBoxLayout;
-    dpiRow->setSpacing(8);
-    dpiRow->addWidget(label("Mouse DPI:", &d));
-    mouseDpiEdit = new PEdit(
-        c["mouseDPI"].toInt() > 0 ? QString::number(c["mouseDPI"].toInt())
-                                   : QString(),
-        &d);
-    mouseDpiEdit->setObjectName("mouseDpiEdit");
-    mouseDpiEdit->setAccessibleName("Mouse DPI");
-    mouseDpiEdit->setPlaceholderText("Auto");
-    mouseDpiEdit->setMaximumWidth(100);
-    dpiRow->addWidget(mouseDpiEdit);
-    dpiRow->addWidget(label("Auto or 100–100000", &d, "small"));
-    dpiRow->addStretch();
-    v->addLayout(dpiRow);
-    v->addWidget(label(
-        "Turn off Tablet pointer for relative mouse input (games, or USB "
-        "Overdrive on Mac OS 8.5–9.2.2). Native classic mouse tracking scales "
-        "raw host motion using Mouse DPI.",
-        &d, "small", true));
+    if (!isPippin) {
+      auto dpiRow = new QHBoxLayout;
+      dpiRow->setSpacing(8);
+      dpiRow->addWidget(label("Mouse DPI:", &d));
+      mouseDpiEdit = new PEdit(
+          c["mouseDPI"].toInt() > 0 ? QString::number(c["mouseDPI"].toInt())
+                                     : QString(),
+          &d);
+      mouseDpiEdit->setObjectName("mouseDpiEdit");
+      mouseDpiEdit->setAccessibleName("Mouse DPI");
+      mouseDpiEdit->setPlaceholderText("Auto");
+      mouseDpiEdit->setMaximumWidth(100);
+      dpiRow->addWidget(mouseDpiEdit);
+      dpiRow->addWidget(label("Auto or 100–100000", &d, "small"));
+      dpiRow->addStretch();
+      v->addLayout(dpiRow);
+      v->addWidget(label(
+          "Turn off Tablet pointer for relative mouse input (games, or USB "
+          "Overdrive on Mac OS 8.5–9.2.2). Native classic mouse tracking scales "
+          "raw host motion using Mouse DPI.",
+          &d, "small", true));
+    }
     if (quadra && checks.contains("bootFromFloppy")) {
       checks["bootFromFloppy"]->setEnabled(
           !c["floppyImagePath"].toString().isEmpty());
@@ -2027,11 +2154,21 @@ void App::showEditor(bool create) {
                         const auto diskSize = capacity->currentData().toInt();
                         auto machine = background<Model::Machine>(
                             &d, "Creating Mac",
-                            [=](std::atomic_bool &, Library::Progress) {
+                            [=](std::atomic_bool &cancel, Library::Progress prog) {
+                              QString effectiveCd = cdPath;
+                              if (newFamily == "pippin" && !cdPath.isEmpty()) {
+                                const QString ext = QFileInfo(cdPath).suffix().toLower();
+                                if (ext == "bin" || ext == "cue") {
+                                  const QString dst = Pippin::mediaDirectory() + "/" +
+                                                      QFileInfo(cdPath).completeBaseName() +
+                                                      " (Pippin).iso";
+                                  effectiveCd = Pippin::convertLocalDisc(cdPath, dst, cancel, prog);
+                                }
+                              }
                               return Model::createMachine(cleanName, newFamily,
                                                           diskSize,
                                                           Model::documents(),
-                                                          cdPath);
+                                                          effectiveCd);
                             },
                             false);
                         registerMachine(machine);
@@ -2045,36 +2182,48 @@ void App::showEditor(bool create) {
                                    .arg(minRam)
                                    .arg(maxRam));
                         next["ramMB"] = n;
-                        int nextW = 0, nextH = 0;
-                        if (resolution->currentText() == "Custom…") {
-                          bool okW = false, okH = false;
-                          nextW = customW->text().toInt(&okW);
-                          nextH = customH->text().toInt(&okH);
-                          if (!okW || !okH || nextW < 480 || nextW > 3840 ||
-                              nextH < 480 || nextH > 2160)
-                            fail("Enter a custom resolution between 480×480 and 3840×2160.");
+                        if (isPippin) {
+                          const QString vo = pippinVideoCombo->currentData().toString();
+                          next["pippinVideoOut"] = vo;
+                          next["width"] = 640;
+                          next["height"] = vo == "pal" ? 512 : 480;
+                          if (pippinRomPath.isEmpty())
+                            next.remove("pippinROMPath");
+                          else
+                            next["pippinROMPath"] = pippinRomPath;
+                          next["pippinControls"] = editedPippinControls.toJson();
                         } else {
-                          auto r = resolution->currentText().split('x');
-                          nextW = r.value(0).toInt();
-                          nextH = r.value(1).toInt();
-                        }
-                        next["width"] = nextW;
-                        next["height"] = nextH;
-                        if (!osx)
-                          next["depth"] = depth->currentData().toInt();
-                        next["graphicsCard"] =
-                            graphics->currentData().toString();
-                        if (g5) {
-                          next["cpuCount"] = cpuCombo->currentData().toInt();
-                          if (g5RomPath.isEmpty())
-                            next.remove("g5GraphicsROMPath");
-                          else
-                            next["g5GraphicsROMPath"] = g5RomPath;
-                          if (next["graphicsCard"] == "atiRadeon9800")
-                            next["g5GraphicsGLMode"] =
-                                glMode->currentData().toString();
-                          else
-                            next.remove("g5GraphicsGLMode");
+                          int nextW = 0, nextH = 0;
+                          if (resolution->currentText() == "Custom…") {
+                            bool okW = false, okH = false;
+                            nextW = customW->text().toInt(&okW);
+                            nextH = customH->text().toInt(&okH);
+                            if (!okW || !okH || nextW < 480 || nextW > 3840 ||
+                                nextH < 480 || nextH > 2160)
+                              fail("Enter a custom resolution between 480×480 and 3840×2160.");
+                          } else {
+                            auto r = resolution->currentText().split('x');
+                            nextW = r.value(0).toInt();
+                            nextH = r.value(1).toInt();
+                          }
+                          next["width"] = nextW;
+                          next["height"] = nextH;
+                          if (!osx)
+                            next["depth"] = depth->currentData().toInt();
+                          next["graphicsCard"] =
+                              graphics->currentData().toString();
+                          if (g5) {
+                            next["cpuCount"] = cpuCombo->currentData().toInt();
+                            if (g5RomPath.isEmpty())
+                              next.remove("g5GraphicsROMPath");
+                            else
+                              next["g5GraphicsROMPath"] = g5RomPath;
+                            if (next["graphicsCard"] == "atiRadeon9800")
+                              next["g5GraphicsGLMode"] =
+                                  glMode->currentData().toString();
+                            else
+                              next.remove("g5GraphicsGLMode");
+                          }
                         }
                         for (auto it = checks.begin(); it != checks.end(); ++it)
                           next[it.key()] = it.value()->isChecked();
@@ -2170,9 +2319,24 @@ void App::showMedia(QWidget *parent) {
     auto *cur = ensureEditable();
     auto path = QFileDialog::getOpenFileName(&d, title, cur->folder, filters);
     if (!path.isEmpty()) {
+      QString finalPath = path;
+      if (key == "cdImagePath" && family == "pippin") {
+        const QString ext = QFileInfo(path).suffix().toLower();
+        if (ext == "bin" || ext == "cue") {
+          const QString dst = Pippin::mediaDirectory() + "/" +
+                              QFileInfo(path).completeBaseName() +
+                              " (Pippin).iso";
+          finalPath = background<QString>(
+              &d, "Converting Pippin Disc",
+              [=](std::atomic_bool &cancel, Library::Progress prog) {
+                return Pippin::convertLocalDisc(path, dst, cancel, prog);
+              },
+              true);
+        }
+      }
       cur = ensureEditable();
       auto c = cur->config;
-      c[key] = path;
+      c[key] = finalPath;
       if (key == "cdImagePath") {
         c["bootFromCD"] = true;
         c["bootFromFloppy"] = false;
@@ -2186,7 +2350,7 @@ void App::showMedia(QWidget *parent) {
     if (key == "floppyImagePath" && family != "quadra800")
       continue;
     if (key == "sharedFolderPath" &&
-        (!Model::supportsHostSharing() || osxOnly || copland))
+        (!Model::supportsHostSharing() || osxOnly || copland || family == "pippin"))
       continue;
     QString title = key == "cdImagePath"       ? "CD image"
                     : key == "floppyImagePath" ? "Floppy image"
@@ -2215,7 +2379,9 @@ void App::showMedia(QWidget *parent) {
           } else {
             choose(key, "Choose " + title,
                    key == "cdImagePath"
-                       ? "CD images (*.iso *.img *.toast *.cdr)"
+                       ? (family == "pippin"
+                              ? "Pippin discs (*.iso *.bin *.cue *.img *.toast *.cdr)"
+                              : "CD images (*.iso *.img *.toast *.cdr)")
                        : "Floppy images (*.img *.dsk *.ima *.raw)");
           }
         },

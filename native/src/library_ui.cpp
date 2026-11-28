@@ -321,10 +321,30 @@ void App::showLibrary() {
   auto outer = new QVBoxLayout(d.body);
   outer->setContentsMargins(14, 12, 14, 12);
   outer->setSpacing(10);
-  outer->addWidget(label("Mac OS Library", &d));
-  outer->addWidget(label("Choose a system to download. "
-                         "Each download creates a separate Mac.",
-                         &d, "regular", true));
+  auto *headerRow = new QHBoxLayout;
+  headerRow->setSpacing(10);
+  auto *headerText = new QVBoxLayout;
+  headerText->setSpacing(2);
+  headerText->addWidget(label("Mac OS Library", &d));
+  headerText->addWidget(label("Choose a system to download. "
+                              "Each download creates a separate Mac.",
+                              &d, "regular", true));
+  headerRow->addLayout(headerText, 1);
+  auto *pippinBtn = button("Apple Pippin…", [this, &d] {
+    showPippinWizard(&d);
+  }, &d);
+  pippinBtn->setObjectName("libraryPippinButton");
+  auto *pippinIcon = new QLabel(&d);
+  pippinIcon->setFixedSize(20, 20);
+  pippinIcon->setPixmap(QPixmap::fromImage(
+      cachedIcon(":/apple_pippin-32.png")
+          .scaled(20, 20, Qt::KeepAspectRatio, Qt::FastTransformation)));
+  auto *pippinBox = new QHBoxLayout;
+  pippinBox->setSpacing(6);
+  pippinBox->addWidget(pippinIcon, 0, Qt::AlignVCenter);
+  pippinBox->addWidget(pippinBtn, 0, Qt::AlignVCenter);
+  headerRow->addLayout(pippinBox);
+  outer->addLayout(headerRow);
   auto searchRow = new QHBoxLayout;
   searchRow->setSpacing(8);
   searchRow->addWidget(label("Search:", &d));

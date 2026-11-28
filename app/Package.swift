@@ -23,7 +23,10 @@ let package = Package(
                 .swiftLanguageMode(.v5)
             ]
         ),
-        .target(name: "CMachineArchive"),
+        .target(
+            name: "CMachineArchive",
+            linkerSettings: [.linkedLibrary("z")]
+        ),
         // Socket and shared-memory helpers for the guest display protocol.
         .target(
             name: "CDisplaySocket",

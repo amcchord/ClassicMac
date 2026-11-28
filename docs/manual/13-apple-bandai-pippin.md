@@ -1,6 +1,6 @@
 # 13. Apple / Bandai Pippin Support
 
-ClassicMac 5.1.0 includes native **Apple / Bandai Pippin** console emulation (`-M pippin`) built directly into `qemu-system-ppc`—no external DingusPPC binary or helper runtime required. You can boot Pippin OS, Pippin Navigator, retail Bandai / Katz Media CD-ROMs, and Bungie's *Super Marathon* with authentic Taos 16-bit video, Screamer audio, persistent 128 KB Save Flash, and live keyboard or physical game controller mapping for the AppleJack gamepad.
+ClassicMac 5.2.0 includes native **Apple / Bandai Pippin** console emulation (`-M pippin`) built directly into `qemu-system-ppc` across **macOS**, **Windows**, and **Linux**—no external DingusPPC binary or helper runtime required. You can set up a complete Pippin console in minutes using the guided **Apple Pippin Setup Wizard** (accessible from the **Mac OS Library** window), download verified discs directly from Archive.org, and play with full AppleJack keyboard and physical game controller mapping.
 
 <p align="center">
   <img src="../screenshots/manual/guest-pippin-marathon.png" width="400" alt="Super Marathon running on the emulated Apple / Bandai Pippin inside ClassicMac">
@@ -11,20 +11,59 @@ ClassicMac 5.1.0 includes native **Apple / Bandai Pippin** console emulation (`-
 
 ## Platform Support Matrix
 
-The `-M pippin` emulation engine (`qemu-system-ppc`) ships on **macOS**, **Windows**, and **Linux** (Pippin is unavailable on the iPadOS beta). Host UI capabilities vary by frontend:
+The `-M pippin` emulation engine (`qemu-system-ppc`) ships on **macOS**, **Windows**, and **Linux** (Pippin is unavailable on the iPadOS beta):
 
 | Capability | macOS (`ClassicMac.app`) | Windows & Linux (`classicmac` Qt6) |
 | :--- | :--- | :--- |
 | **Emulation Engine** | `qemu-system-ppc -M pippin` (PowerPC 603, Taos, Screamer, MESH SCSI) | `qemu-system-ppc -M pippin` (same QEMU 11.0.2 machine & device stack) |
-| **Create New Pippin Console** | Full **New Mac…** UI (RAM, Video Out, Boot ROM choose/download, Pippin CD, `.bin`/`.cue` conversion) | Open existing `.classic` Pippin bundles or create/edit `config.json` directly |
-| **Automated Kinka 1.3 ROM Download** | **Download…** button in **New Mac…**, **Get Info…**, or automatic prompt on **Start Up** | Automatic **Download Pippin Boot ROM** copyright notice & Archive.org fetch on **Start Up** |
-| **Controller Remapping (`adb-applejack`)** | Live **Get Info → Controls** (`GameController` gamepads + keyboard bindings + stick-to-trackball) | Standard keyboard/mouse passthrough via Qt RFB display |
-| **Video Output (`ntsc` / `pal` / `vga`)** | Configurable in **New Mac…** and **Get Info → Display** + optional **Browser Display** | Configurable via `pippinVideoOut` in `config.json` |
-| **Checkpoints & Media** | Save Flash (`128 KB`) APFS `clonefile` Checkpoints & **Media…** CD staging (with auto `.bin`/`.cue` -> `.iso`) | Save Flash (`128 KB`) sparse/reflink Checkpoints & **Media…** CD staging |
+| **Guided Pippin Setup Wizard** | **Apple Pippin…** in **Mac OS Library** and **File → Set Up Apple Pippin…** | **Apple Pippin…** in **Mac OS Library** (`libraryPippinButton`) |
+| **Archive.org Pippin Game Downloader** | Live searchable Redump & Non-Redump Archive.org browser with HTTP `Range` resume, SHA-1/CRC-32 checks, and streaming `.zip` / `.bin` / `.cue` -> `.iso` conversion | Same Archive.org catalog & shared C streaming ZIP/CD sector extractor (`CMachineArchive/pippin_zip.c`) |
+| **Automated Kinka 1.3 ROM Download** | Inline inside Pippin Setup Wizard, **New Mac…**, **Get Info…**, or automatic **Start Up** prompt | Inline inside Pippin Setup Wizard or automatic **Start Up** prompt |
+| **Controller Remapping (`adb-applejack`)** | Live **Controls…** / **Get Info → Controls** (`GameController` gamepads + keyboard bindings + stick-to-trackball) | Live **Controls…** / **Get Info** (`XInput` on Windows, `/dev/input/js*` on Linux + Carbon-compatible keyboard bindings + stick-to-trackball via QMP) |
+| **Video Output (`ntsc` / `pal` / `vga`)** | Configurable in Setup Wizard, **New Mac…**, and **Get Info → Display** + optional **Browser Display** | Configurable in Setup Wizard and **Get Info** (`pippinVideoOut` & resolution preset) |
+| **Checkpoints & Media** | Save Flash (`128 KB`) APFS `clonefile` Checkpoints & **Media…** CD staging (with auto `.bin`/`.cue` -> `.iso`) | Save Flash (`128 KB`) sparse/reflink Checkpoints & **Media…** CD staging (with auto `.bin`/`.cue` -> `.iso`) |
 
 ---
 
-## Creating an Apple / Bandai Pippin Console
+## Guided Apple Pippin Setup Wizard
+
+The fastest way to create and start an Apple / Bandai Pippin console is the **Apple Pippin Setup Wizard**, available directly from the **`Apple Pippin…`** button in the top-right corner of the **Mac OS Library** window on **macOS**, **Windows**, and **Linux** (or **File → Set Up Apple Pippin…** on macOS):
+
+1. **Step 1 — Copyright & Software License Notice:** Displays explicit copyright notices covering both the 4 MB **Kinka 1.3** boot ROM (Apple Inc. / Bandai Co., Ltd.) and downloadable Pippin game/software discs (respective publishers), confirming that ClassicMac does not bundle or host either asset and that downloads stream directly from `archive.org` with cryptographic verification. Check the acknowledgment box to enable **Continue →**.
+
+<p align="center">
+  <img src="../screenshots/manual/pippin-wizard-welcome.png" width="600" alt="Apple / Bandai Pippin Setup Wizard Step 1 showing firmware and game disc copyright notice">
+</p>
+
+2. **Step 2 — Pippin Boot ROM (4 MB):** Automatically detects an existing verified `pippin.rom` in ClassicMac's `ROMs/` folder. If missing, click **Download Kinka 1.3 ROM (Archive.org)** to download and SHA-256-verify it inline, or **Choose Local ROM…** to pick a 4 MB dump on disk.
+
+<p align="center">
+  <img src="../screenshots/manual/pippin-wizard-rom.png" width="600" alt="Apple / Bandai Pippin Setup Wizard Step 2 verifying an installed 4 MB Pippin Kinka 1.3 ROM">
+</p>
+
+3. **Step 3 — Choose a Pippin Game & Console Settings:** Select **Download from Archive.org**, **Use Local Disc Image (.iso / .bin / .cue)**, or **Start Without a Disc**:
+   - In **Download from Archive.org**, ClassicMac fetches public metadata from `https://archive.org/metadata/bandai-pippin-redump/files` and `https://archive.org/metadata/non-redump_apple-bandai_pippin/files`, filters out `[BIOS]` and floppy images under `1 MiB`, prefers Redump-verified dumps when titles overlap, and sorts popular starter discs (*Super Marathon*, *Pippin Navigator CD Ver. 1.1*, *@World Basics*, *Macintosh on Pippin*, *Mr. Potato Head*, *Power Rangers Zeo*, *Tamagotchi*, *Tunin' Glue*, *TV Works*) to the top with live search and region filters (`USA`, `Japan`, `Europe`).
+   - Selecting a game automatically populates the console **Name** and switches **Video** to **`PAL (640 × 512)`** for European releases (while keeping **Memory** customizable between `5–16 MB`, default `13 MB`).
+
+<p align="center">
+  <img src="../screenshots/manual/pippin-wizard-game.png" width="600" alt="Apple / Bandai Pippin Setup Wizard Step 3 showing the searchable Archive.org Pippin game catalog and console settings">
+</p>
+
+4. **Step 4 — Keyboard & Controller Mapping:** Review or customize your 13-button AppleJack keyboard keys and USB/Bluetooth game controller bindings (plus analog stick-to-trackball mode and sensitivity) before creating the console.
+
+<p align="center">
+  <img src="../screenshots/manual/pippin-wizard-controls.png" width="600" alt="Apple / Bandai Pippin Setup Wizard Step 4 showing interactive keyboard and game controller mapping">
+</p>
+
+5. **Step 5 — Streaming Download, Conversion & Start:** Clicking **Download & Create** resumes or streams the `.zip` archive over HTTPS into `Caches/ClassicMac/PippinDownloads/`, verifies its catalog **SHA-1** digest, streams Deflate/Stored data through `CMachineArchive`'s `cm_extract_pippin_zip_to_iso()` (selecting Track 1 `MODE1/2352` or `MODE2/2352` from any `.cue` sheet and stripping 2352-byte headers to 2048-byte `.iso` on the fly without writing a giant intermediate `.bin`), deletes the temporary `.zip.part` cache, creates your `.classic` console bundle, and offers **Start Pippin** to boot straight into the game.
+
+<p align="center">
+  <img src="../screenshots/manual/pippin-wizard-ready.png" width="600" alt="Apple / Bandai Pippin Setup Wizard Step 5 ready summary with Done and Start Pippin buttons">
+</p>
+
+---
+
+## Creating a Custom Pippin Manually (`New Mac…`)
 
 Open **File → New Mac…** (`Command-N` on macOS) and set **Model:** to **Apple / Bandai Pippin — Pippin OS**:
 
@@ -157,24 +196,25 @@ Under the hood, QEMU emulates the Apple **Taos** display & VBL interrupt control
 
 ## AppleJack Controller, Keyboard Mapping & Gamepads
 
-Real Pippin consoles used the **AppleJack** ADB controller—combining a D-Pad, four colored diamond action buttons, three system buttons, two ear triggers, and a built-in optical trackball. On macOS, ClassicMac provides a live **Controls** editor so you can play with your keyboard, mouse, or a modern Bluetooth/USB controller.
+Real Pippin consoles used the **AppleJack** ADB controller—combining a D-Pad, four colored diamond action buttons, three system buttons, two ear triggers, and a built-in optical trackball. Across **macOS**, **Windows**, and **Linux**, ClassicMac provides a live **Controls** editor so you can play with your keyboard, mouse, or a modern Bluetooth/USB controller (configured upfront in the Setup Wizard or later anytime via **Controls…**).
 
 <p align="center">
   <img src="../screenshots/manual/pippin-get-info-controls.png" width="540" alt="Get Info Controls pane for Apple / Bandai Pippin showing AppleJack buttons, keyboard bindings, game controller dropdowns, and thumbstick mode">
 </p>
 
-Open **Controls** anytime from **Get Info… → Controls**—or click **Controls…** right on the running Pippin window's bottom toolbar. Unlike hardware tabs, **Controls** can be edited **live while the Pippin is running** and takes effect immediately when you click **OK**.
+Open **Controls** anytime from **Get Info… → Controls** (`Configure Keyboard & Controller Mapping…` on Windows/Linux)—or click **Controls…** right on the running Pippin window's bottom toolbar. Changes take effect **live while the Pippin is running**! Because `config.json` stores portable Carbon keycodes translated cleanly on Qt hosts, your `.classic` controller mappings move seamlessly between macOS, Windows, and Linux.
 
 ### How Input Flows from Host to AppleJack
 
 ```mermaid
 flowchart LR
-    KBD["Keyboard Keys (Unmapped keys pass to adb-keyboard)"] --> MGR["PippinControllerManager (macOS)"]
-    PAD["Physical Gamepad (GCController at 60 Hz)"] --> MGR
-    MGR -->|"18-bit Mask (CMD_MSG_GAMEPAD = 23)"| DISP["-display classicmac Stream"]
-    MGR -->|"Stick Quadratic Curve (POINTER_REL)"| DISP
-    MOUSE["Captured Mouse Motion (Control-Option releases)"] --> DISP
-    DISP --> QOM["QEMU QOM /machine/applejack (adb-applejack.c)"]
+    KBD["Keyboard Keys (Unmapped keys pass to adb-keyboard)"] --> MGR["PippinControllerManager (macOS) / Pippin::ControlsWidget & GuestView (Win/Linux)"]
+    PAD["Physical Gamepad (GCController / XInput / Linux js*)"] --> MGR
+    MGR -->|"macOS: CMD_MSG_GAMEPAD = 23"| DISP["-display classicmac Stream"]
+    MGR -->|"Windows / Linux: Fire-and-Forget QMP qom-set"| QOM["QEMU QOM /machine/applejack (adb-applejack.c)"]
+    MGR -->|"Stick Quadratic Curve (Relative Pointer)"| DISP
+    MOUSE["Captured Mouse Motion (Ctrl+Opt / Esc / Ctrl+Alt releases)"] --> DISP
+    DISP --> QOM
     QOM --> GUEST["Guest Pippin OS (ADB Talk Register 0)"]
 ```
 
@@ -202,7 +242,9 @@ flowchart LR
 
 ### Physical Game Controllers & Analog Stick Modes
 
-ClassicMac uses Apple's `GameController` framework (`GCController`) to discover **Xbox**, **PlayStation DualSense / DualShock**, **Nintendo Switch Pro**, and **MFi** controllers connected via Bluetooth or USB:
+- **macOS (`GCController`):** Discovers **Xbox**, **PlayStation DualSense / DualShock**, **Nintendo Switch Pro**, and **MFi** controllers connected via Bluetooth or USB.
+- **Windows (`XInput`):** Polls up to 4 connected Xbox-compatible / XInput controllers dynamically (`xinput1_4.dll` / `xinput9_1_0.dll`) at `60 Hz`.
+- **Linux (`/dev/input/js0`–`js3`):** Reads non-blocking `<linux/joystick.h>` gamepad devices at `60 Hz` with automatic hot-plug rescanning.
 
 - **Live status & capture:** When one or more controllers are connected, their names appear at the top of **Controls**, and a **Set** button appears beside every AppleJack row so you can press any physical button to bind it.
 - **Available gamepad inputs:** `D-Pad Up/Down/Left/Right`, `Y / Triangle`, `X / Square`, `B / Circle`, `A / Cross`, `LB / L1`, `RB / R1`, `LT / L2` (trigger threshold `> 0.25`), `RT / R2`, `L3 (Left Stick)`, `R3 (Right Stick)`, `View / Options`, `Menu / Start`, and `Home / Guide`.

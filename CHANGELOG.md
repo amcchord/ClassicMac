@@ -1,5 +1,23 @@
 # Changelog
 
+## 5.2.0 — Guided Apple / Bandai Pippin Setup Wizard, Archive.org Game Downloader & Cross-OS Controller Support (2026-11-28)
+
+### Added
+
+- **Apple / Bandai Pippin Setup Wizard & Library Integration (macOS, Windows, Linux):**
+  - Adds an **`Apple Pippin…`** button directly in the **Mac OS Library** window (`LibraryView.swift` on macOS, `library_ui.cpp` on Windows/Linux) and **File → Set Up Apple Pippin…** on macOS launching a guided 5-step Platinum wizard (`PippinSetupWizardView.swift` / `pippin_wizard.cpp`):
+    1. **Welcome & Copyright Notice:** Displays explicit copyright notices covering both the 4 MB Kinka 1.3 boot ROM and Archive.org game/software discs with mandatory acknowledgment.
+    2. **Boot ROM:** Automatically detects an existing verified 4 MB `pippin.rom`, or downloads Kinka 1.3 inline from `archive.org` (SHA-256 verified), or lets users pick a local 4 MB ROM.
+    3. **Game Disc & Console Settings:** Lets users browse/search/filter public Archive.org Pippin collections (`bandai-pippin-redump` and `non-redump_apple-bandai_pippin`), select a local disc (`.iso`, `.img`, `.toast`, `.cdr`, `.bin`, `.cue`), or start without a disc, alongside Name, RAM (`5–16 MB`), Video (`NTSC`/`PAL`/`VGA`), and Save Folder selection.
+    4. **Keyboard & Controller Mapping:** Embeds the interactive AppleJack controller & keyboard editor (`PippinControlsEditorView.swift` / `Pippin::ControlsWidget`) directly in the wizard before creating the console.
+    5. **Download, Extract & Start:** Streams Archive.org downloads with HTTP `Range` resume, `TransferMeter` speed/ETA, SHA-1 + CRC-32 verification, creates the `.classic` console bundle, and offers **Start Pippin** to launch immediately.
+- **Shared C Streaming ZIP Extractor & Raw CD Converter (`CMachineArchive/pippin_zip.c`):**
+  - Adds `cm_extract_pippin_zip_to_iso()` and `cm_convert_raw_bin_to_iso()` shared by SwiftPM (`app/`) and CMake (`native/`). Streams Stored and Deflate `.zip` archives (including `.cue` Track 1 `MODE1/2352` / `MODE2/2352` selection, ZIP64, path traversal rejection, and CRC-32 checks) straight into 2048-byte `.iso` images without writing giant intermediate `.bin` files.
+  - Brings automatic raw `.bin`/`.cue` -> `.iso` conversion to Windows and Linux in **Media…** and **New Mac…**.
+- **Cross-OS AppleJack Controller & Keyboard Support on Windows & Linux (`native/src/pippin.{h,cpp}`):**
+  - Implements keyboard-to-AppleJack mapping (`Qt::Key` ↔ Carbon virtual keycodes for full `.classic` cross-OS portability) and real-time physical gamepad polling via Windows XInput (`xinput1_4.dll` / `xinput9_1_0.dll`) and Linux `/dev/input/js*` (`<linux/joystick.h>`), routing active-high bitmasks (`0x3FF07`) over QMP `/machine/applejack` and translating thumbsticks into VNC relative trackball deltas.
+  - Adds **Configure Keyboard & Controller Mapping…** in **Get Info** and a live **Controls…** button on running Pippin guest windows on Windows and Linux.
+
 ## 5.1.0 — Power Mac G5 Support (2026-11-28)
 
 ### Added

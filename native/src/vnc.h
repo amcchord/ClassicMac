@@ -1,12 +1,15 @@
 #pragma once
+#include "pippin.h"
 #include <QAbstractNativeEventFilter>
 #include <QCursor>
 #include <QHash>
 #include <QImage>
 #include <QPair>
 #include <QScrollBar>
+#include <QSet>
 #include <QWidget>
 #include <QtNetwork>
+#include <functional>
 class VNC : public QObject {
   Q_OBJECT
 public:
@@ -56,6 +59,10 @@ public:
   QSize minimumResolution = {512, 384}, maximumResolution = {3840, 2160};
   QString resizeNotice;
   QString notice = "Starting up…";
+  bool isPippin = false;
+  Pippin::Controls pippinControls;
+  std::function<void(quint32)> onPippinButtons;
+  void setPippinControls(const Pippin::Controls &next);
   explicit GuestView(VNC *, QWidget *parent = nullptr);
   ~GuestView() override;
   void release();
@@ -98,6 +105,13 @@ private:
   void connectScreenSignal();
   void mouse(QMouseEvent *);
   QHash<quint64, QPair<quint32, quint32>> activeKeys;
+  QSet<int> heldPippinQtKeys;
+  quint32 pippinGamepadMask = 0;
+  double pippinStickRemX = 0.0, pippinStickRemY = 0.0;
+  Pippin::GamepadPoller pippinPoller;
+  QTimer pippinPollTimer;
+  void pushPippinButtons();
+  void pollPippinGamepad();
   int mask = 0;
   bool controlClick = false;
   QTimer resizeDebounce, resizeDeadline, resizeSettled, fullScreenHintTimer;

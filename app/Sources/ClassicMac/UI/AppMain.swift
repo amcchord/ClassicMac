@@ -89,6 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     @objc func newMac(_ sender: Any?) { WindowManager.shared.presentNewMac() }
     @objc func openMac(_ sender: Any?) { store.presentOpenPanel(); WindowManager.shared.showMain() }
     @objc func showLibrary(_ sender: Any?) { WindowManager.shared.showLibrary() }
+    @objc func setupPippin(_ sender: Any?) { WindowManager.shared.presentPippinWizard() }
     @objc func showMainWindow(_ sender: Any?) { WindowManager.shared.showMain() }
 
     @objc func openRecent(_ sender: NSMenuItem) {
@@ -209,6 +210,7 @@ enum MainMenu {
         file.addItem(recent)
         file.addItem(.separator())
         file.addItem(item("Mac OS Library…", #selector(AppDelegate.showLibrary(_:)), "l", [.command, .shift]))
+        file.addItem(item("Set Up Apple Pippin…", #selector(AppDelegate.setupPippin(_:))))
         file.addItem(.separator())
         file.addItem(item("Close Window", #selector(NSWindow.performClose(_:)), "w"))
 

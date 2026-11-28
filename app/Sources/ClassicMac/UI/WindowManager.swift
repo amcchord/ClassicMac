@@ -20,6 +20,7 @@ final class WindowManager {
     private var libraryWindow: PlatinumWindow?
     var libraryWindowRef: PlatinumWindow? { libraryWindow }
     private var aboutWindow: PlatinumWindow?
+    private weak var pippinWizardWindow: PlatinumWindow?
     private var subscriptions: Set<AnyCancellable> = []
     private(set) var showingError = false
     private var pendingErrors: [(error: AppError, clear: () -> Void)] = []
@@ -186,6 +187,17 @@ final class WindowManager {
         showMain()
         presentDialog(title: "New Mac", size: NewMacDialog.size) { handle in
             NewMacDialog(handle: handle)
+        }
+    }
+
+    func presentPippinWizard(parent: PlatinumWindow? = nil) {
+        if let existing = pippinWizardWindow, existing.isVisible {
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+        if parent == nil { showMain() }
+        pippinWizardWindow = presentDialog(title: "Apple / Bandai Pippin Setup", size: PippinSetupWizardView.size, parent: parent) { handle in
+            PippinSetupWizardView(handle: handle)
         }
     }
 

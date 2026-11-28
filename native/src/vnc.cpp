@@ -760,6 +760,10 @@ GuestView::GuestView(VNC *client, QWidget *p) : QWidget(p), vnc(client) {
     }
   });
   connect(vnc, &VNC::cursorChanged, this, &GuestView::updateGuestCursor);
+  pippinPollTimer.setInterval(16);
+  connect(&pippinPollTimer, &QTimer::timeout, this,
+          &GuestView::pollPippinGamepad);
+  pippinPollTimer.start();
   connect(vnc, &VNC::changed, this, [this] {
     updateScrollbars();
     if (captured && !vnc->relative)
@@ -1164,6 +1168,15 @@ void GuestView::keyPressEvent(QKeyEvent *e) {
     e->accept();
     return;
   }
+  if (isPippin && pippinControls.keyboardMappingEnabled) {
+    Pippin::Button btn{};
+    if (pippinControls.buttonForQtKey(e->key(), btn)) {
+      heldPippinQtKeys.insert(e->key());
+      pushPippinButtons();
+      e->accept();
+      return;
+    }
+  }
   const auto sym = keySym(e);
   const auto code = rfbKeycodeFor(e, swapAltCommand);
   if (sym || code) {
@@ -1182,6 +1195,11 @@ void GuestView::keyReleaseEvent(QKeyEvent *e) {
     e->accept();
     return;
   }
+  if (isPippin && heldPippinQtKeys.remove(e->key())) {
+    pushPippinButtons();
+    e->accept();
+    return;
+  }
   const quint64 phys = physicalKeyId(e);
   if (activeKeys.contains(phys)) {
     const auto prev = activeKeys.take(phys);
@@ -1194,7 +1212,67 @@ void GuestView::keyReleaseEvent(QKeyEvent *e) {
   }
   e->accept();
 }
+void GuestView::setPippinControls(const Pippin::Controls &next) {
+  pippinControls = next;
+  if (!pippinControls.keyboardMappingEnabled)
+    heldPippinQtKeys.clear();
+  if (!pippinControls.gamepadEnabled)
+    pippinGamepadMask = 0;
+  pippinStickRemX = 0.0;
+  pippinStickRemY = 0.0;
+  pushPippinButtons();
+}
+void GuestView::pushPippinButtons() {
+  if (!isPippin || !onPippinButtons)
+    return;
+  quint32 kMask = 0;
+  if (!paused && pippinControls.keyboardMappingEnabled) {
+    for (int qtKey : heldPippinQtKeys) {
+      Pippin::Button btn{};
+      if (pippinControls.buttonForQtKey(qtKey, btn))
+        kMask |= Pippin::buttonBitMask(btn);
+    }
+  }
+  const quint32 gMask = paused ? 0u : pippinGamepadMask;
+  onPippinButtons((kMask | gMask) & 0x3FF07u);
+}
+void GuestView::pollPippinGamepad() {
+  if (!isPippin || paused || !vnc->ready || !pippinControls.gamepadEnabled) {
+    if (pippinGamepadMask != 0) {
+      pippinGamepadMask = 0;
+      pushPippinButtons();
+    }
+    return;
+  }
+  const auto res = pippinPoller.poll(pippinControls);
+  if (res.buttonMask != pippinGamepadMask) {
+    pippinGamepadMask = res.buttonMask;
+    pushPippinButtons();
+  }
+  pippinStickRemX += res.trackballDx;
+  pippinStickRemY += res.trackballDy;
+  const int dx = int(pippinStickRemX);
+  const int dy = int(pippinStickRemY);
+  if (dx != 0 || dy != 0) {
+    pippinStickRemX -= double(dx);
+    pippinStickRemY -= double(dy);
+    if (vnc->relative) {
+      vnc->pointer(0x7fff + dx, 0x7fff + dy, mask);
+    } else if (!vnc->frame.isNull()) {
+      lastPointer.setX(std::clamp(lastPointer.x() + dx, 0, vnc->frame.width() - 1));
+      lastPointer.setY(std::clamp(lastPointer.y() + dy, 0, vnc->frame.height() - 1));
+      vnc->pointer(lastPointer.x(), lastPointer.y(), mask);
+    }
+  }
+}
 void GuestView::release() {
+  if (isPippin) {
+    heldPippinQtKeys.clear();
+    pippinGamepadMask = 0;
+    pippinStickRemX = 0.0;
+    pippinStickRemY = 0.0;
+    pushPippinButtons();
+  }
   for (auto it = activeKeys.constBegin(); it != activeKeys.constEnd(); ++it)
     vnc->key(it.value().first, false, it.value().second);
   activeKeys.clear();

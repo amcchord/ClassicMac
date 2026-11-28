@@ -1,4 +1,6 @@
 import Carbon.HIToolbox
+import CMachineArchive
+import CryptoKit
 import XCTest
 @testable import ClassicMac
 
@@ -421,12 +423,355 @@ final class PippinMachineTests: XCTestCase {
             }
         }
     }
+
+    func testPippinGameCatalogParseFilterDeduplicateAndSort() throws {
+        let redumpJSON = """
+        {
+          "result": [
+            {"name": "Tamagotchi CD-ROM (Japan).zip", "source": "original", "size": "22000000", "sha1": "0123456789abcdef0123456789abcdef01234567"},
+            {"name": "Mr. Potato Head Saves Veggie Valley (USA).zip", "source": "original", "size": "45000000", "sha1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+            {"name": "Pippin Navigator CD Ver. 1.1 (Japan) (Rev A).zip", "source": "original", "size": "38000000"},
+            {"name": "[BIOS] Bandai Pippin Kinka 1.3.zip", "source": "original", "size": "4194304"},
+            {"name": "Atmark Key Utility.img.zip", "source": "original", "size": "84000"}
+          ]
+        }
+        """.data(using: .utf8)!
+
+        let nonRedumpJSON = """
+        {
+          "result": [
+            {"name": "Tamagotchi CD-ROM (Japan).zip", "source": "original", "size": "21000000"},
+            {"name": "Super Marathon (USA).zip", "source": "original", "size": "250000000", "sha1": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+            {"name": "@World Basics (USA).zip", "source": "original", "size": "18000000"},
+            {"name": "Private Disc (USA).zip", "source": "original", "size": "20000000", "private": true},
+            {"name": "Tunin' Glue (Europe).zip", "source": "original", "size": "90000000"},
+            {"name": "Zebra Title (Japan).zip", "source": "original", "size": "15000000"}
+          ]
+        }
+        """.data(using: .utf8)!
+
+        let redump = try PippinGameCatalog.parseArchiveFiles(
+            redumpJSON, collection: "bandai-pippin-redump", sourceLabel: "Redump"
+        )
+        XCTAssertEqual(redump.count, 3)
+
+        let nonRedump = try PippinGameCatalog.parseArchiveFiles(
+            nonRedumpJSON, collection: "non-redump_apple-bandai_pippin", sourceLabel: "Archive.org"
+        )
+        XCTAssertEqual(nonRedump.count, 5)
+
+        let merged = PippinGameCatalog.mergeAndSort([redump, nonRedump])
+        // Tamagotchi (Japan) deduplicated preferring Redump; featured items come first
+        XCTAssertEqual(merged.count, 7)
+        XCTAssertEqual(merged[0].title, "Super Marathon")
+        XCTAssertEqual(merged[1].title, "Pippin Navigator CD Ver. 1.1")
+        XCTAssertEqual(merged[2].title, "@World Basics")
+        XCTAssertTrue(merged.contains(where: { $0.title == "Tamagotchi CD-ROM" && $0.sourceLabel == "Redump" }))
+        XCTAssertEqual(merged.last?.title, "Zebra Title")
+
+        let europe = merged.first(where: { $0.region == .europe })
+        XCTAssertEqual(europe?.suggestedVideoOut, .pal)
+        let tunin = try XCTUnwrap(europe)
+        XCTAssertTrue(tunin.downloadURL.absoluteString.contains("Tunin'%20Glue%20(Europe).zip"))
+    }
+
+    func testPippinZipExtractorMode1Mode2MultiTrackAndSecurity() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("pippin-zip-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+        func makeRawSector(mode: UInt8, fill: UInt8) -> Data {
+            var sector = Data(repeating: 0, count: 2352)
+            sector.replaceSubrange(0..<12, with: [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                                  0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00])
+            sector[15] = mode
+            let offset = (mode == 2) ? 24 : 16
+            sector.replaceSubrange(offset..<(offset + 2048), with: Data(repeating: fill, count: 2048))
+            return sector
+        }
+
+        // 1. Deflate ZIP with Mode 2 .bin + Track 02 audio + .cue selecting Track 01
+        let dataBin = makeRawSector(mode: 2, fill: 0x33) + makeRawSector(mode: 2, fill: 0x44)
+        let audioBin = Data(repeating: 0xEE, count: 2352 * 4) // larger audio track that must NOT be chosen
+        let cue = """
+        FILE "Track 01.bin" BINARY
+          TRACK 01 MODE2/2352
+            INDEX 01 00:00:00
+        FILE "Track 02.bin" BINARY
+          TRACK 02 AUDIO
+            INDEX 01 00:00:00
+        """.data(using: .utf8)!
+
+        let multiZip = tmp.appendingPathComponent("game.zip")
+        try ZipFixtureBuilder.writeZip(to: multiZip, entries: [
+            (name: "Game.cue", data: cue, deflate: false),
+            (name: "Track 01.bin", data: dataBin, deflate: true),
+            (name: "Track 02.bin", data: audioBin, deflate: false),
+        ])
+        let outISO = tmp.appendingPathComponent("out.iso")
+        var err = [CChar](repeating: 0, count: 256)
+        let ok = multiZip.path.withCString { z in
+            outISO.path.withCString { o in
+                cm_extract_pippin_zip_to_iso(z, o, nil, nil, nil, &err, err.count)
+            }
+        }
+        let errMsg = String(decoding: err.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        XCTAssertTrue(ok, errMsg)
+        let isoData = try Data(contentsOf: outISO)
+        XCTAssertEqual(isoData.count, 4096)
+        XCTAssertEqual(isoData[0], 0x33)
+        XCTAssertEqual(isoData[2047], 0x33)
+        XCTAssertEqual(isoData[2048], 0x44)
+        XCTAssertEqual(isoData[4095], 0x44)
+
+        // 2. Stored 2048-byte ISO passthrough
+        let directISO = Data(repeating: 0x7A, count: 4096)
+        let isoZip = tmp.appendingPathComponent("direct.zip")
+        try ZipFixtureBuilder.writeZip(to: isoZip, entries: [
+            (name: "disc.iso", data: directISO, deflate: false)
+        ])
+        let outDirect = tmp.appendingPathComponent("direct.iso")
+        XCTAssertTrue(isoZip.path.withCString { z in
+            outDirect.path.withCString { o in
+                cm_extract_pippin_zip_to_iso(z, o, nil, nil, nil, &err, err.count)
+            }
+        })
+        XCTAssertEqual(try Data(contentsOf: outDirect), directISO)
+
+        // 3. Path traversal rejection
+        let evilZip = tmp.appendingPathComponent("evil.zip")
+        try ZipFixtureBuilder.writeZip(to: evilZip, entries: [
+            (name: "../evil.iso", data: directISO, deflate: false)
+        ])
+        let outEvil = tmp.appendingPathComponent("evil.iso")
+        XCTAssertFalse(evilZip.path.withCString { z in
+            outEvil.path.withCString { o in
+                cm_extract_pippin_zip_to_iso(z, o, nil, nil, nil, &err, err.count)
+            }
+        })
+        XCTAssertFalse(fm.fileExists(atPath: outEvil.path))
+
+        // 4. CRC corruption rejection
+        var corruptedZipBytes = try Data(contentsOf: isoZip)
+        // Corrupt last byte inside payload (before CD) or flip a bit in stored payload
+        corruptedZipBytes[40] ^= 0xFF
+        let badCRCZip = tmp.appendingPathComponent("badcrc.zip")
+        try corruptedZipBytes.write(to: badCRCZip)
+        let outBadCRC = tmp.appendingPathComponent("badcrc.iso")
+        XCTAssertFalse(badCRCZip.path.withCString { z in
+            outBadCRC.path.withCString { o in
+                cm_extract_pippin_zip_to_iso(z, o, nil, nil, nil, &err, err.count)
+            }
+        })
+        XCTAssertFalse(fm.fileExists(atPath: outBadCRC.path))
+    }
+
+    func testPippinGameDownloaderResumeVerifyAndReject() async throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("pippin-dl-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+        let cache = tmp.appendingPathComponent("cache", isDirectory: true)
+        try fm.createDirectory(at: cache, withIntermediateDirectories: true)
+
+        var mode1Sector = Data(repeating: 0, count: 2352)
+        mode1Sector.replaceSubrange(0..<12, with: [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                                   0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00])
+        mode1Sector[15] = 0x01
+        mode1Sector.replaceSubrange(16..<(16 + 2048), with: Data(repeating: 0x5C, count: 2048))
+
+        let zipURL = tmp.appendingPathComponent("fixture.zip")
+        try ZipFixtureBuilder.writeZip(to: zipURL, entries: [
+            (name: "Game (USA).bin", data: mode1Sector, deflate: true)
+        ])
+        let zipData = try Data(contentsOf: zipURL)
+        let sha1 = Insecure.SHA1.hash(data: zipData).map { String(format: "%02x", $0) }.joined()
+
+        let remoteURL = URL(string: "https://archive.example.org/download/pippin/Game%20(USA).zip")!
+        let session = StubURLProtocol.session(responses: [
+            remoteURL: .rangeAware(data: zipData)
+        ])
+
+        let entry = PippinGameEntry(
+            id: "test/Game (USA).zip",
+            title: "Game",
+            displayName: "Game (USA)",
+            region: .usa,
+            sourceLabel: "Archive.org",
+            collection: "test",
+            fileName: "Game (USA).zip",
+            downloadURL: remoteURL,
+            archiveBytes: Int64(zipData.count),
+            sha1: sha1,
+            suggestedVideoOut: .ntsc,
+            featuredRank: 0
+        )
+
+        // Pre-seed first 40 bytes in cache to test HTTP Range 206 resume.
+        let partFile = cache.appendingPathComponent("\(sha1).zip.part")
+        try zipData.prefix(40).write(to: partFile)
+
+        let destISO = tmp.appendingPathComponent("Game (USA).iso")
+        let extracted = try await PippinGameDownloader.downloadAndExtract(
+            entry,
+            to: destISO,
+            cacheDir: cache,
+            session: session
+        )
+        XCTAssertEqual(extracted, destISO)
+        let outISO = try Data(contentsOf: destISO)
+        XCTAssertEqual(outISO.count, 2048)
+        XCTAssertTrue(outISO.allSatisfy { $0 == 0x5C })
+        XCTAssertFalse(fm.fileExists(atPath: partFile.path))
+
+        // Wrong SHA-1 should fail and remove partial download
+        let badEntry = PippinGameEntry(
+            id: entry.id,
+            title: entry.title,
+            displayName: entry.displayName,
+            region: entry.region,
+            sourceLabel: entry.sourceLabel,
+            collection: entry.collection,
+            fileName: entry.fileName,
+            downloadURL: remoteURL,
+            archiveBytes: entry.archiveBytes,
+            sha1: String(repeating: "f", count: 40),
+            suggestedVideoOut: .ntsc,
+            featuredRank: 0
+        )
+        let destBad = tmp.appendingPathComponent("Bad.iso")
+        do {
+            _ = try await PippinGameDownloader.downloadAndExtract(
+                badEntry, to: destBad, cacheDir: cache, session: session
+            )
+            XCTFail("Expected SHA-1 mismatch failure")
+        } catch {
+            XCTAssertFalse(fm.fileExists(atPath: destBad.path))
+        }
+
+        // Insecure HTTP must be rejected
+        let httpEntry = PippinGameEntry(
+            id: "bad/http.zip",
+            title: "HTTP",
+            displayName: "HTTP (USA)",
+            region: .usa,
+            sourceLabel: "Archive.org",
+            collection: "test",
+            fileName: "http.zip",
+            downloadURL: URL(string: "http://archive.example.org/test.zip")!,
+            archiveBytes: Int64(zipData.count),
+            sha1: sha1,
+            suggestedVideoOut: .ntsc,
+            featuredRank: 0
+        )
+        do {
+            _ = try await PippinGameDownloader.downloadAndExtract(
+                httpEntry, to: tmp.appendingPathComponent("http.iso"), cacheDir: cache, session: session
+            )
+            XCTFail("Expected HTTPS requirement rejection")
+        } catch {
+            // expected
+        }
+    }
+}
+
+private enum ZipFixtureBuilder {
+    private static func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFFFFFF
+        for byte in data {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                let mask = UInt32(bitPattern: -Int32(crc & 1))
+                crc = (crc >> 1) ^ (0xEDB88320 & mask)
+            }
+        }
+        return ~crc
+    }
+
+    private static func rawDeflate(_ data: Data) throws -> Data {
+        // Apple's NSData.compressed(using: .zlib) produces raw RFC 1951 deflate streams.
+        try (data as NSData).compressed(using: .zlib) as Data
+    }
+
+    private static func append16(_ d: inout Data, _ v: UInt16) {
+        d.append(UInt8(v & 0xFF))
+        d.append(UInt8((v >> 8) & 0xFF))
+    }
+
+    private static func append32(_ d: inout Data, _ v: UInt32) {
+        d.append(UInt8(v & 0xFF))
+        d.append(UInt8((v >> 8) & 0xFF))
+        d.append(UInt8((v >> 16) & 0xFF))
+        d.append(UInt8((v >> 24) & 0xFF))
+    }
+
+    static func writeZip(to url: URL, entries: [(name: String, data: Data, deflate: Bool)]) throws {
+        var archive = Data()
+        var centralDir = Data()
+
+        for item in entries {
+            let nameData = Data(item.name.utf8)
+            let crc = crc32(item.data)
+            let method: UInt16 = item.deflate ? 8 : 0
+            let payload = item.deflate ? try rawDeflate(item.data) : item.data
+            let localOffset = UInt32(archive.count)
+
+            append32(&archive, 0x04034B50)
+            append16(&archive, 20)
+            append16(&archive, 0)
+            append16(&archive, method)
+            append16(&archive, 0)
+            append16(&archive, 0)
+            append32(&archive, crc)
+            append32(&archive, UInt32(payload.count))
+            append32(&archive, UInt32(item.data.count))
+            append16(&archive, UInt16(nameData.count))
+            append16(&archive, 0)
+            archive.append(nameData)
+            archive.append(payload)
+
+            append32(&centralDir, 0x02014B50)
+            append16(&centralDir, 20)
+            append16(&centralDir, 20)
+            append16(&centralDir, 0)
+            append16(&centralDir, method)
+            append16(&centralDir, 0)
+            append16(&centralDir, 0)
+            append32(&centralDir, crc)
+            append32(&centralDir, UInt32(payload.count))
+            append32(&centralDir, UInt32(item.data.count))
+            append16(&centralDir, UInt16(nameData.count))
+            append16(&centralDir, 0)
+            append16(&centralDir, 0)
+            append16(&centralDir, 0)
+            append16(&centralDir, 0)
+            append32(&centralDir, 0)
+            append32(&centralDir, localOffset)
+            centralDir.append(nameData)
+        }
+
+        let cdOffset = UInt32(archive.count)
+        let cdSize = UInt32(centralDir.count)
+        archive.append(centralDir)
+
+        append32(&archive, 0x06054B50)
+        append16(&archive, 0)
+        append16(&archive, 0)
+        append16(&archive, UInt16(entries.count))
+        append16(&archive, UInt16(entries.count))
+        append32(&archive, cdSize)
+        append32(&archive, cdOffset)
+        append16(&archive, 0)
+
+        try archive.write(to: url, options: .atomic)
+    }
 }
 
 private final class StubURLProtocol: URLProtocol {
     enum StubResponse {
         case ok(data: Data)
         case status(Int)
+        case rangeAware(data: Data)
     }
 
     private static let lock = NSLock()
@@ -477,6 +822,29 @@ private final class StubURLProtocol: URLProtocol {
                 headerFields: [:]
             )!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+        case .rangeAware(let data):
+            var start = 0
+            if let range = request.value(forHTTPHeaderField: "Range"),
+               range.hasPrefix("bytes="),
+               let dash = range.dropFirst(6).split(separator: "-").first,
+               let parsed = Int(dash), parsed >= 0, parsed < data.count {
+                start = parsed
+            }
+            let slice = Data(data.dropFirst(start))
+            let code = start > 0 ? 206 : 200
+            var headers = ["Content-Length": String(slice.count)]
+            if start > 0 {
+                headers["Content-Range"] = "bytes \(start)-\(data.count - 1)/\(data.count)"
+            }
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: code,
+                httpVersion: "HTTP/1.1",
+                headerFields: headers
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: slice)
             client?.urlProtocolDidFinishLoading(self)
         case nil:
             client?.urlProtocol(self, didFailWithError: URLError(.fileDoesNotExist))

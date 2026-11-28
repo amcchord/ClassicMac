@@ -37,6 +37,7 @@ public:
   QJsonValue hmp(const QString &);
   void pause();
   void resume();
+  void setPippinButtons(quint32 mask);
   void shutdown(bool restart = false);
   void forceOff();
   static QList<QStringList> pastePlan(QString text);
@@ -55,6 +56,7 @@ private:
   bool initializing = false, stopping = false, restarting = false,
        forced = false, osxShuttingDown = false;
   int sequence = 0;
+  quint32 lastPippinButtons = 0;
   QString reason;
   QByteArray password;
   QTimer bootHandoffTimer;

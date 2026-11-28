@@ -1,6 +1,8 @@
 #include "qualification.h"
+#include "CMachineArchive.h"
 #include "app.h"
 #include "checkpoint.h"
+#include "pippin.h"
 #include "printer.h"
 #include "transfer_meter.h"
 #include "updater.h"
@@ -1262,6 +1264,148 @@ int selfTest(const QString &fixtures, const QString &output) {
     }
 
     server.stop();
+  }
+
+  // Pippin controls, Carbon<->Qt mapping, Archive.org catalog parsing, and ZIP/CD ISO conversion tests.
+  {
+    auto defs = Pippin::Controls::defaultConfig();
+    const QJsonObject json = defs.toJson();
+    const auto decoded = Pippin::Controls::fromJson(json);
+    require(decoded.keyboardMappingEnabled == defs.keyboardMappingEnabled &&
+                decoded.gamepadEnabled == defs.gamepadEnabled &&
+                decoded.keyboardBindings == defs.keyboardBindings &&
+                decoded.gamepadBindings == defs.gamepadBindings &&
+                decoded.stickMode == defs.stickMode,
+            "Pippin::Controls JSON round-trip mismatch");
+
+    Pippin::Button btn{};
+    require(defs.buttonForQtKey(Qt::Key_W, btn) && btn == Pippin::Button::Blue &&
+                Pippin::buttonBitMask(btn) == (1u << 8),
+            "Pippin W key must map to Blue button (bit 8)");
+    require(defs.buttonForQtKey(Qt::Key_Up, btn) && btn == Pippin::Button::DpadUp &&
+                Pippin::buttonBitMask(btn) == (1u << 10),
+            "Pippin Up arrow must map to D-Pad Up (bit 10)");
+    require(!defs.buttonForQtKey(Qt::Key_M, btn),
+            "Unmapped key M must pass through to guest keyboard");
+
+    double dx = 0.0, dy = 0.0;
+    Pippin::stickTrackballDelta(0.05, 0.05, 0.15, 1.0, dx, dy);
+    require(dx == 0.0 && dy == 0.0, "Deadzone must filter tiny thumbstick deflection");
+    Pippin::stickTrackballDelta(1.0, 0.5, 0.15, 1.0, dx, dy);
+    require(dx > 0.0 && dy < 0.0, "Stick Y+ up must produce screen Y- up");
+
+    const QByteArray redumpJson = QJsonDocument(QJsonObject{{"result", QJsonArray{
+        QJsonObject{{"name", "Tamagotchi CD-ROM (Japan).zip"}, {"source", "original"},
+                    {"size", "22000000"}, {"sha1", "0123456789abcdef0123456789abcdef01234567"}},
+        QJsonObject{{"name", "[BIOS] Pippin Kinka 1.3.zip"}, {"source", "original"}, {"size", "4194304"}},
+        QJsonObject{{"name", "Tiny Floppy.zip"}, {"source", "original"}, {"size", "80000"}},
+    }}}).toJson();
+    const QByteArray nonRedumpJson = QJsonDocument(QJsonObject{{"result", QJsonArray{
+        QJsonObject{{"name", "Tamagotchi CD-ROM (Japan).zip"}, {"source", "original"}, {"size", "21000000"}},
+        QJsonObject{{"name", "Super Marathon (USA).zip"}, {"source", "original"}, {"size", "250000000"}},
+        QJsonObject{{"name", "Private Disc (USA).zip"}, {"source", "original"}, {"size", "25000000"}, {"private", true}},
+    }}}).toJson();
+    const auto rGames = Pippin::parseArchiveFiles(redumpJson, "bandai-pippin-redump", "Redump");
+    const auto nrGames = Pippin::parseArchiveFiles(nonRedumpJson, "non-redump_apple-bandai_pippin", "Archive.org");
+    require(rGames.size() == 1 && nrGames.size() == 2,
+            "Pippin::parseArchiveFiles filtering mismatch");
+    const auto merged = Pippin::mergeAndSortGames({rGames, nrGames});
+    require(merged.size() == 2 && merged[0].title == "Super Marathon" &&
+                merged[1].sourceLabel == "Redump",
+            "Pippin::mergeAndSortGames deduplication/sort mismatch");
+
+    // Synthetic Stored ZIP wrapping Mode 1 2352-byte .bin + .cue -> 2048-byte .iso
+    auto appendLe16 = [](QByteArray &out, quint16 v) {
+      out.append(char(v & 0xff));
+      out.append(char((v >> 8) & 0xff));
+    };
+    auto appendLe32 = [](QByteArray &out, quint32 v) {
+      out.append(char(v & 0xff));
+      out.append(char((v >> 8) & 0xff));
+      out.append(char((v >> 16) & 0xff));
+      out.append(char((v >> 24) & 0xff));
+    };
+    QByteArray rawBin(2352, '\0');
+    const char syncHdr[12] = {0x00, char(0xFF), char(0xFF), char(0xFF), char(0xFF), char(0xFF),
+                              char(0xFF), char(0xFF), char(0xFF), char(0xFF), char(0xFF), 0x00};
+    std::memcpy(rawBin.data(), syncHdr, 12);
+    rawBin[15] = 0x01;
+    for (int i = 0; i < 2048; ++i)
+      rawBin[16 + i] = char(0x6D);
+
+    const QByteArray cueData("FILE \"Track01.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n");
+    struct ZipItem { QByteArray name; QByteArray data; };
+    const QList<ZipItem> items = {{"Game.cue", cueData}, {"Track01.bin", rawBin}};
+    QByteArray zipBytes, cdBytes;
+    for (const auto &it : items) {
+      const quint32 off = quint32(zipBytes.size());
+      const quint32 crc = quint32(crc32(0L, reinterpret_cast<const Bytef *>(it.data.constData()), uInt(it.data.size())));
+      appendLe32(zipBytes, 0x04034B50u);
+      appendLe16(zipBytes, 20);
+      appendLe16(zipBytes, 0);
+      appendLe16(zipBytes, 0);
+      appendLe16(zipBytes, 0);
+      appendLe16(zipBytes, 0);
+      appendLe32(zipBytes, crc);
+      appendLe32(zipBytes, quint32(it.data.size()));
+      appendLe32(zipBytes, quint32(it.data.size()));
+      appendLe16(zipBytes, quint16(it.name.size()));
+      appendLe16(zipBytes, 0);
+      zipBytes.append(it.name);
+      zipBytes.append(it.data);
+
+      appendLe32(cdBytes, 0x02014B50u);
+      appendLe16(cdBytes, 20);
+      appendLe16(cdBytes, 20);
+      appendLe16(cdBytes, 0);
+      appendLe16(cdBytes, 0);
+      appendLe16(cdBytes, 0);
+      appendLe16(cdBytes, 0);
+      appendLe32(cdBytes, crc);
+      appendLe32(cdBytes, quint32(it.data.size()));
+      appendLe32(cdBytes, quint32(it.data.size()));
+      appendLe16(cdBytes, quint16(it.name.size()));
+      appendLe16(cdBytes, 0);
+      appendLe16(cdBytes, 0);
+      appendLe16(cdBytes, 0);
+      appendLe16(cdBytes, 0);
+      appendLe32(cdBytes, 0);
+      appendLe32(cdBytes, off);
+      cdBytes.append(it.name);
+    }
+    const quint32 cdOff = quint32(zipBytes.size());
+    zipBytes.append(cdBytes);
+    appendLe32(zipBytes, 0x06054B50u);
+    appendLe16(zipBytes, 0);
+    appendLe16(zipBytes, 0);
+    appendLe16(zipBytes, quint16(items.size()));
+    appendLe16(zipBytes, quint16(items.size()));
+    appendLe32(zipBytes, quint32(cdBytes.size()));
+    appendLe32(zipBytes, cdOff);
+    appendLe16(zipBytes, 0);
+
+    const QString zipFile = tmp.path() + "/pippin-test.zip";
+    const QString isoFile = tmp.path() + "/pippin-test.iso";
+    {
+      QFile zf(zipFile);
+      require(zf.open(QFile::WriteOnly | QFile::Truncate) && zf.write(zipBytes) == zipBytes.size(),
+              "Write synthetic Pippin ZIP fixture");
+    }
+    char zipErr[256] = {0};
+    require(cm_extract_pippin_zip_to_iso(zipFile.toUtf8().constData(), isoFile.toUtf8().constData(),
+                                         nullptr, nullptr, nullptr, zipErr, sizeof(zipErr)),
+            QString("cm_extract_pippin_zip_to_iso failed: ") + QString::fromUtf8(zipErr));
+    {
+      QFile outIso(isoFile);
+      require(outIso.open(QFile::ReadOnly), "Open extracted Pippin ISO");
+      const QByteArray payload = outIso.readAll();
+      require(payload.size() == 2048 && payload == QByteArray(2048, 0x6D),
+              "Extracted Pippin ISO payload mismatch");
+    }
+
+    Pippin::ControlsWidget ctrlWidget(defs);
+    require(ctrlWidget.objectName() == QLatin1String("pippinControlsWidget"),
+            "Pippin::ControlsWidget instantiation failed");
   }
   if (!output.isEmpty())
     Model::writeJSON(output + "/self-test.json",

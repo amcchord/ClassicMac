@@ -3,8 +3,11 @@
 The **Mac OS Library** gives you one-click access to pre-installed, ready-to-boot Macintosh systems—from mid-1990s 68k System 7.5.5 and Mac OS 8.1 machines up through 3D-accelerated Mac OS 9.2.2 collections, PowerPC Mac OS X, and the experimental Copland D11E4 developer preview. Every edition downloads over HTTPS, verifies its cryptographic checksum, extracts into a sparse `.classic` bundle, and automatically captures a `Fresh install` checkpoint so you can experiment freely.
 
 <p align="center">
-  <img src="../screenshots/manual/library-410.png" width="760" alt="ClassicMac 4.10.0 Mac OS Library window showing search, category filter, edition details, and download controls">
+  <img src="../screenshots/manual/library-410.png" width="760" alt="ClassicMac Mac OS Library window showing the Apple Pippin wizard button, search, category filter, edition details, and download controls">
 </p>
+
+> [!TIP]
+> **Looking to play Apple / Bandai Pippin games?** Click the **`Apple Pippin…`** button in the top-right corner of the **Mac OS Library** window on macOS, Windows, or Linux to launch the guided 5-step Pippin Setup Wizard (copyright notices, Kinka 1.3 ROM download, live Archive.org Pippin game browser, keyboard/controller mapping, and automatic `.zip` -> `.iso` extraction). See [Chapter 13: Apple / Bandai Pippin Support](13-apple-bandai-pippin.md#guided-apple-pippin-setup-wizard).
 
 ---
 
@@ -84,7 +87,7 @@ As a result, a clean **Mac OS 9.2.1** download with a `32 GB` logical startup di
 
 ## Complete Guide to Available Editions
 
-The sections below list the downloadable editions served by ClassicMac 5.1.0's dual catalogs, grouped by OS category. Download sizes reflect the active `thinArchive` when provided.
+The sections below list the downloadable editions served by ClassicMac 5.2.0's dual catalogs, grouped by OS category. Download sizes reflect the active `thinArchive` when provided.
 
 ### System 7 (Quadra 800 · Motorola 68040)
 

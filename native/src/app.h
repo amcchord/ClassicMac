@@ -15,6 +15,8 @@ public:
   void addMachine(const QString &);
   void startSelected();
   void showLibrary();
+  void showPippinWizard(QWidget *parent = nullptr);
+  void showPippinControls(Engine *e, QWidget *parent = nullptr);
   void showEditor(bool create = false);
   void showMedia(QWidget *parent = nullptr);
   void showSetup();

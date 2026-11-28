@@ -152,6 +152,7 @@ All `CLASSICMAC_*` variables recognized by the application, emulators, and build
 | :--- | :--- | :--- |
 | `CLASSICMAC_DISABLE_UPDATE_CHECK=1` | macOS, Windows, Linux | Disables automatic 24-hour GitHub Releases update checks. |
 | `CLASSICMAC_PIPPIN_ROM_URL` | macOS, Windows, Linux (`PippinROMDownloader` / `catalog.cpp`) | Overrides the default Archive.org HTTPS mirrors used when downloading the 4 MB Pippin Kinka 1.3 boot ROM to `ROMs/pippin.rom` (must use `https://` and match Kinka 1.3's SHA-256 digest). |
+| `CLASSICMAC_PIPPIN_GAMES_URL` | macOS, Windows, Linux (`PippinGameCatalog` / `pippin.cpp`) | Overrides the Archive.org Pippin game metadata endpoints (`/metadata/bandai-pippin-redump/files` and `non-redump_apple-bandai_pippin`) with a custom HTTPS JSON feed. |
 | `CLASSICMAC_ATI_3D=off` | QEMU (`ati-vga`) | Diagnostic toggle: disables host OpenGL/Metal 3D acceleration while keeping ATI 2D display modes. |
 | `CLASSICMAC_PORTABLE_EXE` | Windows (`updater.cpp`) | Absolute path to the running portable `.exe` enabling in-place self-updates. |
 | `CLASSICMAC_RESOURCES` | macOS (`swift run` dev) | Overrides `AppPaths.resourcesDir` when running unbundled from source. |
@@ -174,10 +175,11 @@ Used with an isolated `HOME` and `CFFIXED_USER_HOME` (see `docs/manual/scripts/c
 | Variable | Purpose |
 | :--- | :--- |
 | `CLASSICMAC_UI_SNAPSHOTS=<folder>` | Enables automated UI tour mode, saves window PNGs (and `*-displays.json` / raw frames) into `<folder>`, and quits when finished. *(Also set `CLASSICMAC_UI_SNAPSHOT=1` or `CLASSICMAC_DISABLE_UPDATE_CHECK=1` to suppress update prompts.)* |
-| `CLASSICMAC_UI_TOUR=<steps>` | Comma-separated actions: `library`, `about`, `newmac`, `pippinrom`, `icons`, `guestwindow`, `settings`, `checkpoints`, `update`, `paste`, `delete`, `media`, `shutdown`, `alert`, `start`, `collapse`, `stop`, `addicons`, `wait:<seconds>`, `shot:<prefix>`, `select:<index>`, `guest-size:<WxH>`, `guest-activate`. |
+| `CLASSICMAC_UI_TOUR=<steps>` | Comma-separated actions: `library`, `about`, `newmac`, `pippinwizard`, `pippinrom`, `icons`, `guestwindow`, `settings`, `checkpoints`, `update`, `paste`, `delete`, `media`, `shutdown`, `alert`, `start`, `collapse`, `stop`, `addicons`, `wait:<seconds>`, `shot:<prefix>`, `select:<index>`, `guest-size:<WxH>`, `guest-activate`. |
 | `CLASSICMAC_UI_STAY=1` | Keeps the app running after the tour instead of stopping VMs and terminating. |
 | `CLASSICMAC_UI_SETTINGS_PANE` | Pre-selects a Get Info tab: `general`, `display`, `controls` (`pippin`), `sharing`, or `printing`. |
 | `CLASSICMAC_UI_NEWMAC_FAMILY` | Pre-selects the **New Mac** machine family during snapshot tours (for example `powerMacG5` or `pippin`). |
+| `CLASSICMAC_UI_PIPPIN_WIZARD_STEP` | Pre-selects a step in the Pippin Setup Wizard during snapshot tours: `welcome`, `rom`, `game`, `controls`, or `ready`. |
 | `CLASSICMAC_UI_PASTE_SAMPLE` | Pre-fills the **Paste Text** dialog text box during snapshot tours. |
 | `CLASSICMAC_UI_ICON_SOURCES` | Pipe-separated (`\|`) paths imported when the `addicons` tour step runs. |
 

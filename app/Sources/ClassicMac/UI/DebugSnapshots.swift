@@ -106,6 +106,7 @@ enum DebugSnapshots {
         case "library": manager.showLibrary()
         case "about": manager.showAbout()
         case "newmac": manager.presentNewMac()
+        case "pippinwizard": manager.presentPippinWizard(parent: manager.libraryWindowRef ?? manager.mainWindow)
         case "pippinrom": manager.presentPippinROMDownload(machineName: "Apple Pippin") { _ in }
         case "icons": manager.presentIconPacks()
         case "guestwindow":

@@ -680,6 +680,7 @@ void Engine::start() {
     log.clear();
     buffer.clear();
     reason.clear();
+    lastPippinButtons = 0;
     stopping = restarting = forced = osxShuttingDown = false;
     auto args = Model::qemuArguments(machine, port, audioOverride, printPorts);
     process.setProgram(binPath);
@@ -808,6 +809,24 @@ void Engine::resume() {
   command("cont");
   paused = false;
   emit changed();
+}
+void Engine::setPippinButtons(quint32 mask) {
+  const quint32 masked = mask & 0x3FF07u;
+  if (!running || paused || process.state() != QProcess::Running)
+    return;
+  if (masked == lastPippinButtons)
+    return;
+  lastPippinButtons = masked;
+  // Fire-and-forget QMP (no "id" field) so real-time controller input never blocks UI.
+  QJsonObject req{
+      {"execute", QStringLiteral("qom-set")},
+      {"arguments", QJsonObject{
+                        {"path", QStringLiteral("/machine/applejack")},
+                        {"property", QStringLiteral("buttons")},
+                        {"value", qint64(masked)},
+                    }},
+  };
+  process.write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
 }
 QImage Engine::currentFrame() const { return vnc.frame; }
 

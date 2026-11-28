@@ -42,6 +42,14 @@ struct LibraryView: View {
                         .platinumText(.small)
                 }
                 Spacer()
+                PlatinumButton {
+                    WindowManager.shared.presentPippinWizard(parent: WindowManager.shared.libraryWindowRef)
+                } label: {
+                    HStack(spacing: 5) {
+                        PlatinumIcon("apple_pippin", size: 16)
+                        Text("Apple Pippin…")
+                    }
+                }
             }
             if model.machines.isEmpty {
                 catalogState
