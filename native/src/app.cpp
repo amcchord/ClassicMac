@@ -1376,9 +1376,9 @@ static bool promptVerifiedROMDownload(
     cancel = true;
     return false;
   };
-  QList<PButton *> buttons;
+  QList<QWidget *> buttons;
   if (chooseBtn)
-    buttons << chooseBtn;
+    buttons << chooseBtn.data();
   buttons << cancelBtn << dlBtn;
   buttonRow(v, buttons);
   d.exec();
