@@ -994,10 +994,24 @@ PWindow *App::guest(Engine *e) {
   const qreal dpi = display ? display->devicePixelRatio() : devicePixelRatioF();
   QSettings viewSettings(Model::dataDirectory() + "/view.ini", QSettings::IniFormat);
   const auto &config = e->machine.config;
-  const bool ppc = e->machine.family() == "powerMacG4";
+  const QString fam = e->machine.family();
+  const bool ppc = fam == "powerMacG4";
+  const bool align8 =
+      ppc || fam == "powerMacOSX" || fam == "powerMacG5";
+  const bool g5BootCD = config["bootFromCD"].toBool();
+  const QString g5Card =
+      g5BootCD ? QStringLiteral("standard") : config["graphicsCard"].toString();
+  QString g57000Rom;
+  if (fam == "powerMacG5" && g5Card == "atiRadeon7000") {
+    g57000Rom = Model::resolveG5GraphicsROM(e->machine, g5Card);
+    if (g57000Rom.isEmpty())
+      g57000Rom = config["g5GraphicsROMPath"].toString();
+  }
+  const bool g5Follows = g5Card != "atiRadeon7000" || g57000Rom.isEmpty();
   const bool followsWindow =
-      ppc || (e->machine.family() == "quadra800" &&
-              config["useEnhancedFramebuffer"].toBool());
+      ppc || fam == "powerMacOSX" ||
+      (fam == "powerMacG5" && g5Follows) ||
+      (fam == "quadra800" && config["useEnhancedFramebuffer"].toBool());
   const QString scaleKey = "display/" + e->machine.id() + "/scale";
   const int savedScale = std::clamp(viewSettings.value(scaleKey, followsWindow ? 0 : 3).toInt(), 0, 3);
   int zoom = savedScale == 1 ? 1 : savedScale == 2 ? 2 : NativeDisplay::preferredZoom(dpi);
@@ -1046,7 +1060,7 @@ PWindow *App::guest(Engine *e) {
     };
   }
   screen->followsWindow = followsWindow;
-  screen->widthAlignment = ppc ? 8 : 1;
+  screen->widthAlignment = align8 ? 8 : 1;
   if (ppc && config["graphicsCard"].toString() == "atiRadeon" && !config["bootFromCD"].toBool()) {
     screen->minimumResolution = {640, 480};
     screen->maximumResolution = {1920, 1440};

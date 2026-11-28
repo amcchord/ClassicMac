@@ -272,6 +272,9 @@ final class OSXReliabilityTests: XCTestCase {
 
         final class Box: @unchecked Sendable {
             var keys: [String] = []
+            var keyEvents: [String] = []
+            var moves: [(Int, Int)] = []
+            var clicks: [(Int, Int)] = []
             var unpaused = false
             var frameIndex = 0
         }
@@ -283,7 +286,7 @@ final class OSXReliabilityTests: XCTestCase {
             OSXShutdownDetector.RGBFrame(width: w, height: h, rgb: conf),
         ]
 
-        // 1. Verified Restart path (wasPaused: true -> unpause + two up keys)
+        // 1. Verified Restart path via Display socket events + type-ahead ("r","e","s")
         let box1 = Box()
         let t1 = OSXShutdownController.Transport(
             sendKey: { box1.keys.append($0); return true },
@@ -293,24 +296,78 @@ final class OSXReliabilityTests: XCTestCase {
                 box1.frameIndex += 1
                 return f
             },
-            sleepMillis: { _ in }
+            sleepMillis: { _ in },
+            sendKeyEvent: { k, d in box1.keyEvents.append("\(k):\(d ? 1 : 0)"); return true },
+            movePointer: { x, y in box1.moves.append((x, y)); return true },
+            clickAt: { x, y in box1.clicks.append((x, y)); return true }
         )
         let outcome1 = await OSXShutdownController.perform(action: .restart, wasPaused: true, transport: t1)
         XCTAssertEqual(outcome1, .confirmed)
         XCTAssertTrue(box1.unpaused)
-        XCTAssertEqual(box1.keys, ["ctrl-f2 100", "down 100", "end 100", "up 100", "up 100", "ret 100", "ret 100"])
+        XCTAssertTrue(box1.keys.isEmpty)
+        XCTAssertEqual(box1.moves.count, 1)
+        XCTAssertEqual(box1.moves.first?.0, 400)
+        XCTAssertEqual(box1.moves.first?.1, 300)
+        XCTAssertEqual(box1.keyEvents, [
+            "ctrl:1", "f2:1", "f2:0", "ctrl:0", "down:1", "down:0",
+            "r:1", "r:0", "e:1", "e:0", "s:1", "s:0",
+            "ret:1", "ret:0", "ret:1", "ret:0"
+        ])
 
-        // 2. Unverified confirmation dialog must NOT send final Return
-        let badFrames = [
-            frames[0], frames[1], frames[2],
-            OSXShutdownDetector.RGBFrame(width: w, height: h, rgb: before),
-        ]
+        // 2. Click fallback at (22, 10) when Ctrl+F2 does not open Apple menu + type-ahead ("s","h","u")
+        let boxClick = Box()
+        let clickFrames = [before] + Array(repeating: before, count: 10) + [menu, sel, conf]
+        let tClick = OSXShutdownController.Transport(
+            sendKey: { boxClick.keys.append($0); return true },
+            unpause: { true },
+            captureFrame: {
+                let f = clickFrames[min(boxClick.frameIndex, clickFrames.count - 1)]
+                boxClick.frameIndex += 1
+                return OSXShutdownDetector.RGBFrame(width: w, height: h, rgb: f)
+            },
+            sleepMillis: { _ in },
+            sendKeyEvent: { k, d in boxClick.keyEvents.append("\(k):\(d ? 1 : 0)"); return true },
+            movePointer: { x, y in boxClick.moves.append((x, y)); return true },
+            clickAt: { x, y in boxClick.clicks.append((x, y)); return true }
+        )
+        let outcomeClick = await OSXShutdownController.perform(action: .shutDown, wasPaused: false, transport: tClick)
+        XCTAssertEqual(outcomeClick, .confirmed)
+        XCTAssertEqual(boxClick.clicks.count, 1)
+        XCTAssertEqual(boxClick.clicks.first?.0, 22)
+        XCTAssertEqual(boxClick.clicks.first?.1, 10)
+        XCTAssertTrue(boxClick.keyEvents.contains("s:1"))
+        XCTAssertTrue(boxClick.keyEvents.contains("h:1"))
+        XCTAssertTrue(boxClick.keyEvents.contains("u:1"))
+
+        // 3. Localized fallback ("end" + "up" + "up" for restart) when type-ahead does not move selection
+        let boxLoc = Box()
+        let locFrames = [before, menu] + Array(repeating: menu, count: 8) + [sel, conf]
+        let tLoc = OSXShutdownController.Transport(
+            sendKey: { boxLoc.keys.append($0); return true },
+            unpause: { true },
+            captureFrame: {
+                let f = locFrames[min(boxLoc.frameIndex, locFrames.count - 1)]
+                boxLoc.frameIndex += 1
+                return OSXShutdownDetector.RGBFrame(width: w, height: h, rgb: f)
+            },
+            sleepMillis: { _ in }
+        )
+        let outcomeLoc = await OSXShutdownController.perform(action: .restart, wasPaused: false, transport: tLoc)
+        XCTAssertEqual(outcomeLoc, .confirmed)
+        XCTAssertEqual(boxLoc.keys, ["ctrl-f2 100", "down 100", "r 100", "e 100", "s 100", "end 100", "up 100", "up 100", "ret 100", "ret 100"])
+
+        // 4. Unverified confirmation dialog must NOT send final Return
+        let badFrames = [frames[0], frames[1], frames[2]]
         let box2 = Box()
         let t2 = OSXShutdownController.Transport(
             sendKey: { box2.keys.append($0); return true },
             unpause: { true },
             captureFrame: {
-                let f = badFrames[min(box2.frameIndex, badFrames.count - 1)]
+                if box2.frameIndex >= badFrames.count {
+                    box2.frameIndex += 1
+                    return OSXShutdownDetector.RGBFrame(width: w, height: h, rgb: before)
+                }
+                let f = badFrames[box2.frameIndex]
                 box2.frameIndex += 1
                 return f
             },
@@ -322,6 +379,6 @@ final class OSXReliabilityTests: XCTestCase {
         } else {
             XCTFail("Expected .unverified, got \(outcome2)")
         }
-        XCTAssertEqual(box2.keys, ["ctrl-f2 100", "down 100", "end 100", "up 100", "ret 100"])
+        XCTAssertEqual(box2.keys, ["ctrl-f2 100", "down 100", "s 100", "h 100", "u 100", "ret 100"])
     }
 }

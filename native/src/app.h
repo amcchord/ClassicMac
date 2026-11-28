@@ -57,7 +57,8 @@ private:
   QJsonArray loadCatalog();
   Model::Machine install(QJsonObject, const QString &name,
                          const QString &destination = {},
-                         const QString &targetFamily = {});
+                         const QString &targetFamily = {},
+                         const QString &targetGraphicsCard = {});
   void showAbout();
   void showUpdateDialog(const Updater::ReleaseInfo &info, bool manual);
   void installUpdate(const Updater::ReleaseInfo &info);

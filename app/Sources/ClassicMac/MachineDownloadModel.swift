@@ -149,6 +149,7 @@ final class MachineDownloadModel: ObservableObject {
 
     func install(_ machine: DownloadableMachine, name: String, directory: URL,
                  targetFamily: MachineFamily? = nil,
+                 targetGraphicsCard: GraphicsCard? = nil,
                  onInstall: @escaping (URL) -> Void) {
         guard !isBusy else { return }
         errorMessage = nil
@@ -220,6 +221,7 @@ final class MachineDownloadModel: ObservableObject {
                     try MachineTemplateInstaller.installVerifiedArchive(
                         file, machine: machine, name: name, in: directory,
                         targetFamily: targetFamily,
+                        targetGraphicsCard: targetGraphicsCard,
                         cancelled: { cancellation.isCancelled },
                         progress: { installReporter.report($0) }
                     )

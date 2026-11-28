@@ -971,19 +971,39 @@ void Engine::shutdown(bool restart) {
         return;
       }
 
+      if (vnc.ready && !vnc.relative)
+        vnc.pointer(bw / 2, bh / 2, 0);
+      waitMs(100);
+
       bool menuOpened = false;
       int mw = 0, mh = 0;
       QByteArray menuRgb;
       for (int attempt = 0; attempt < 2 && !menuOpened; ++attempt) {
         if (!self || !running || forced)
           return;
-        sendKey(QStringLiteral("ctrl-f2"));
-        waitMs(150);
-        if (!self || !running || forced)
-          return;
-        sendKey(QStringLiteral("down"));
-        for (int poll = 0; poll < 10; ++poll) {
+        if (attempt == 1 && vnc.ready && !vnc.relative) {
+          vnc.pointer(22, 10, 0);
+          waitMs(250);
+          if (!self || !running || forced)
+            return;
+          vnc.pointer(22, 10, 1);
+          waitMs(100);
+          if (!self || !running || forced)
+            return;
+          vnc.pointer(22, 10, 0);
+          waitMs(500);
+          if (!self || !running || forced)
+            return;
+          vnc.pointer(bw / 2, bh / 2, 0);
+        } else {
+          sendKey(QStringLiteral("ctrl-f2"));
           waitMs(200);
+          if (!self || !running || forced)
+            return;
+          sendKey(QStringLiteral("down"));
+        }
+        for (int poll = 0; poll < 10; ++poll) {
+          waitMs(250);
           if (!self || !running || forced)
             return;
           menuRgb = captureRgb(mw, mh);
@@ -1005,17 +1025,22 @@ void Engine::shutdown(bool restart) {
         return;
       }
 
-      sendKey(QStringLiteral("end"));
-      waitMs(150);
-      if (!self || !running || forced)
-        return;
-      sendKey(QStringLiteral("up"));
+      const QStringList typeAhead = restart
+          ? QStringList{QStringLiteral("r"), QStringLiteral("e"), QStringLiteral("s")}
+          : QStringList{QStringLiteral("s"), QStringLiteral("h"), QStringLiteral("u")};
+      for (int i = 0; i < typeAhead.size(); ++i) {
+        if (!self || !running || forced)
+          return;
+        sendKey(typeAhead[i]);
+        if (i + 1 < typeAhead.size())
+          waitMs(80);
+      }
 
       bool selMoved = false;
       int sw = 0, sh = 0;
       QByteArray selRgb;
-      for (int poll = 0; poll < 10; ++poll) {
-        waitMs(200);
+      for (int poll = 0; poll < 8; ++poll) {
+        waitMs(250);
         if (!self || !running || forced)
           return;
         selRgb = captureRgb(sw, sh);
@@ -1023,6 +1048,30 @@ void Engine::shutdown(bool restart) {
             detectOsxMenuSelectionMoved(mw, mh, menuRgb, selRgb)) {
           selMoved = true;
           break;
+        }
+      }
+      if (!selMoved) {
+        sendKey(QStringLiteral("end"));
+        waitMs(150);
+        if (!self || !running || forced)
+          return;
+        sendKey(QStringLiteral("up"));
+        if (restart) {
+          waitMs(150);
+          if (!self || !running || forced)
+            return;
+          sendKey(QStringLiteral("up"));
+        }
+        for (int poll = 0; poll < 8; ++poll) {
+          waitMs(250);
+          if (!self || !running || forced)
+            return;
+          selRgb = captureRgb(sw, sh);
+          if (sw == mw && sh == mh &&
+              detectOsxMenuSelectionMoved(mw, mh, menuRgb, selRgb)) {
+            selMoved = true;
+            break;
+          }
         }
       }
       if (!selMoved) {
@@ -1037,15 +1086,14 @@ void Engine::shutdown(bool restart) {
       bool dialogShown = false;
       int dw = 0, dh = 0;
       QByteArray dlgRgb;
-      for (int poll = 0; poll < 15; ++poll) {
+      for (int poll = 0; poll < 20; ++poll) {
         waitMs(200);
-        if (!self || !running || forced)
+        if (!self || !running || forced ||
+            process.state() != QProcess::Running)
           return;
         dlgRgb = captureRgb(dw, dh);
-        if ((dw == bw && dh == bh &&
-             detectOsxConfirmationDialog(bw, bh, beforeRgb, dlgRgb)) ||
-            (dw == mw && dh == mh &&
-             detectOsxConfirmationDialog(mw, mh, menuRgb, dlgRgb))) {
+        if (dw == bw && dh == bh &&
+            detectOsxConfirmationDialog(bw, bh, beforeRgb, dlgRgb)) {
           dialogShown = true;
           break;
         }
@@ -1057,6 +1105,7 @@ void Engine::shutdown(bool restart) {
         return;
       }
 
+      waitMs(150);
       sendKey(QStringLiteral("ret"));
     } catch (...) {
       if (self && running && !forced) {

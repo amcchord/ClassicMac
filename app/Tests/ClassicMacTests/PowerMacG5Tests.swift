@@ -132,6 +132,7 @@ final class PowerMacG5Tests: XCTestCase {
 
         let globals = optionValues("-global", in: args)
         XCTAssertTrue(globals.contains("macio-newworld.audiodev=snd0"))
+        XCTAssertTrue(globals.contains("VGA.host-resize=on"))
         XCTAssertTrue(globals.contains("VGA.vgamem_mb=64"))
         // Regression guard: passing -global VGA.romfile= panics Mac OS X 10.3.9.
         XCTAssertFalse(globals.contains { $0.hasPrefix("VGA.romfile") })
@@ -191,6 +192,11 @@ final class PowerMacG5Tests: XCTestCase {
             optionValues("-device", in: args7000)
                 .contains("ati-vga,model=rv100,bus=pci.0,addr=0x10,agp=on,romfile=/tmp/r7000.rom")
         )
+
+        XCTAssertTrue(GuestWindows.followsWindow(for: makeG5Config(graphicsCard: .standard)))
+        XCTAssertTrue(GuestWindows.followsWindow(for: makeG5Config(graphicsCard: .atiRadeon9800, g5GraphicsROMPath: "/tmp/9800.rom")))
+        XCTAssertFalse(GuestWindows.followsWindow(for: vm7000))
+        XCTAssertTrue(GuestWindows.followsWindow(for: makeG5Config(graphicsCard: .atiRadeon7000, g5GraphicsROMPath: nil)))
     }
 
     func testLeopardTabletAxisInsetRelativeMouseSharePrintingAndBrowser() throws {
@@ -234,6 +240,31 @@ final class PowerMacG5Tests: XCTestCase {
         let relative = makeG5Config(tabletInput: false)
         let relativeArgs = QEMUManager.buildArguments(for: relative)
         XCTAssertFalse(optionValues("-device", in: relativeArgs).contains { $0.hasPrefix("usb-tablet") })
+
+        // Tiger 10.4.11 also enables axis-inset=75 on usb-tablet, while 10.3.9 omits it
+        let tigerMachine = DownloadableMachine(
+            id: "osx-10.4-g5", name: "Mac OS X 10.4", summary: "Tiger",
+            osVersion: "10.4.11", minimumAppVersion: "5.2.0",
+            archiveURL: URL(string: "https://example.com/tiger.tar.gz")!,
+            archiveBytes: 100, installedBytes: 1000,
+            sha256: String(repeating: "c", count: 64),
+            machineFamily: .powerMacG5
+        )
+        try JSONEncoder().encode(VMTemplateMetadata(machine: tigerMachine))
+            .write(to: root.appendingPathComponent(VMTemplateMetadata.fileName))
+        XCTAssertTrue(optionValues("-device", in: QEMUManager.buildArguments(for: vm)).contains("usb-tablet,axis-inset=75"))
+
+        let pantherMachine = DownloadableMachine(
+            id: "osx-10.3-g5", name: "Mac OS X 10.3", summary: "Panther",
+            osVersion: "10.3.9", minimumAppVersion: "5.2.0",
+            archiveURL: URL(string: "https://example.com/panther.tar.gz")!,
+            archiveBytes: 100, installedBytes: 1000,
+            sha256: String(repeating: "d", count: 64),
+            machineFamily: .powerMacG5
+        )
+        try JSONEncoder().encode(VMTemplateMetadata(machine: pantherMachine))
+            .write(to: root.appendingPathComponent(VMTemplateMetadata.fileName))
+        XCTAssertTrue(optionValues("-device", in: QEMUManager.buildArguments(for: vm)).contains("usb-tablet"))
     }
 
     func testG5CheckpointSupportsFreshAllFFNVRAM() throws {

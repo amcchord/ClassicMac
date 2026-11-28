@@ -75,7 +75,7 @@ new file mode 100644
 index 0000000..b5abb10
 --- /dev/null
 +++ b/ui/classicmac-display.c
-@@ -0,0 +1,1623 @@
+@@ -0,0 +1,1626 @@
 +/*
 + * ClassicMac display backend
 + *
@@ -1235,10 +1235,13 @@ index 0000000..b5abb10
 +
 +static void cmd_key(ClassicMacDisplay *cmd, uint32_t qcode, bool down)
 +{
++    KeyValue kv;
++
 +    if (qcode == Q_KEY_CODE_UNMAPPED || qcode >= Q_KEY_CODE__MAX) {
 +        return;
 +    }
-+    qkbd_state_key_event(cmd->kbd, qcode, down);
++    kv = (KeyValue) { .type = KEY_VALUE_KIND_QCODE, .u.qcode.data = qcode };
++    qkbd_state_key_event(cmd->kbd, qemu_input_key_value_to_linux(&kv), down);
 +}
 +
 +/*

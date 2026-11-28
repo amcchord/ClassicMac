@@ -1082,7 +1082,7 @@ final class QEMUManager: ObservableObject {
                 guard let romURL = G5GraphicsROM.resolveROMURL(for: config) else {
                     return AppError(
                         title,
-                        "\(activeCard.label) requires an Apple Mac FCode card ROM. Download it or choose a ROM file in Get Info → Display, or switch to Standard graphics."
+                        "\(activeCard.label) requires an Apple Mac FCode card ROM. Download it or choose a ROM file in Get Info → General Information, or switch to Standard graphics."
                     )
                 }
                 do {
@@ -1090,7 +1090,7 @@ final class QEMUManager: ObservableObject {
                 } catch {
                     return AppError(
                         title,
-                        "\(error.localizedDescription) Choose or download it again in Get Info → Display."
+                        "\(error.localizedDescription) Choose or download it again in Get Info → General Information."
                     )
                 }
             }
@@ -1223,6 +1223,8 @@ final class QEMUManager: ObservableObject {
         if let path = config.cdImagePath, !path.isEmpty {
             cd += ",file=\(qemuEscape(path)),format=raw"
         }
+        let osVersion = VMTemplateMetadata.load(from: config.folder)?.osVersion
+        let tabletInset = usesOSXTabletInset(osVersion: osVersion)
         var args = [
             "-L", firmware.path, "-bios", firmware.appendingPathComponent("openbios-ppc-osx").path,
             "-name", name, "-accel", "tcg,tb-size=512", "-cpu", "7400",
@@ -1235,12 +1237,14 @@ final class QEMUManager: ObservableObject {
             "-global", "macio-nvram.drive=osxnv",
             "-drive", "file=\(disk),format=raw,media=disk,index=0",
             "-drive", cd, "-boot", bootCD ? "d" : "c",
-            "-vga", "std", "-global", "VGA.romfile=",
+            "-vga", "std", "-global", "VGA.host-resize=on", "-global", "VGA.romfile=",
             "-global", "VGA.vgamem_mb=64", "-global", "VGA.xres=\(width)",
             "-global", "VGA.yres=\(height)", "-g", "\(width)x\(height)x32",
             "-prom-env", "output-device=ttya",
             "-device", "pci-ohci,id=osx-usb", "-device", "usb-kbd,bus=osx-usb.0",
-            "-device", config.tabletInput ? "usb-tablet,bus=osx-usb.0" : "usb-mouse,bus=osx-usb.0",
+            "-device", config.tabletInput
+                ? (tabletInset ? "usb-tablet,bus=osx-usb.0,macosx-compat=on" : "usb-tablet,bus=osx-usb.0")
+                : "usb-mouse,bus=osx-usb.0",
             "-nic", nicArgument(model: "sungem", networking: config.networking, printerPorts: printerPorts),
             "-serial", "none", "-action", "reboot=shutdown",
             "-monitor", "unix:\(qemuEscape(monitorSocketURL(for: config.id).path)),server=on,wait=off",
@@ -1249,12 +1253,16 @@ final class QEMUManager: ObservableObject {
         if !bootCD {
             args += ["-global", "screamer.osx-codec=on"]
             args += ["-global", "screamer.dma-lead-us=0"]
-            let osVersion = VMTemplateMetadata.load(from: config.folder)?.osVersion
             if !(osVersion?.hasPrefix("10.2") ?? false) {
                 args += ["-global", "via-pmu.osx-sleep=on"]
             }
         }
         return args + displayArguments(for: config, browser: display)
+    }
+
+    static func usesOSXTabletInset(osVersion: String?) -> Bool {
+        let trimmed = osVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.hasPrefix("10.4") || trimmed.hasPrefix("10.5")
     }
 
     private static func buildG5Arguments(
@@ -1276,7 +1284,7 @@ final class QEMUManager: ObservableObject {
             cd += ",file=\(qemuEscape(path)),format=raw"
         }
         let osVersion = VMTemplateMetadata.load(from: config.folder)?.osVersion
-        let isLeopard = osVersion?.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("10.5") == true
+        let tabletInset = usesOSXTabletInset(osVersion: osVersion)
 
         var args = [
             "-L", firmware.path,
@@ -1306,7 +1314,7 @@ final class QEMUManager: ObservableObject {
                     "-device", "ati-radeon9800,bus=pci.0,addr=0x10,gl=\(config.effectiveG5GLMode.rawValue),romfile=\(qemuEscape(romPath))",
                 ]
             } else {
-                args += ["-vga", "std", "-global", "VGA.vgamem_mb=64", "-g", "\(width)x\(height)x32"]
+                args += ["-vga", "std", "-global", "VGA.host-resize=on", "-global", "VGA.vgamem_mb=64", "-g", "\(width)x\(height)x32"]
             }
         case .atiRadeon7000:
             if let romPath = g5ROMPath, !romPath.isEmpty {
@@ -1315,17 +1323,17 @@ final class QEMUManager: ObservableObject {
                     "-device", "ati-vga,model=rv100,bus=pci.0,addr=0x10,agp=on,romfile=\(qemuEscape(romPath))",
                 ]
             } else {
-                args += ["-vga", "std", "-global", "VGA.vgamem_mb=64", "-g", "\(width)x\(height)x32"]
+                args += ["-vga", "std", "-global", "VGA.host-resize=on", "-global", "VGA.vgamem_mb=64", "-g", "\(width)x\(height)x32"]
             }
         case .standard, .atiRadeon:
             // Standard VGA on G5 uses pc-bios vgabios-stdvga.bin + qemu_vga.ndrv;
             // passing -global VGA.romfile= causes Mac OS X 10.3.9 to panic.
-            args += ["-vga", "std", "-global", "VGA.vgamem_mb=64", "-g", "\(width)x\(height)x32"]
+            args += ["-vga", "std", "-global", "VGA.host-resize=on", "-global", "VGA.vgamem_mb=64", "-g", "\(width)x\(height)x32"]
         }
 
         args += ["-prom-env", "output-device=ttya"]
         if config.tabletInput {
-            args += ["-device", isLeopard ? "usb-tablet,axis-inset=75" : "usb-tablet"]
+            args += ["-device", tabletInset ? "usb-tablet,axis-inset=75" : "usb-tablet"]
         }
         if config.hasSharedFolder && !bootCD, let sharedPath = config.sharedFolderPath {
             args += [

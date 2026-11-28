@@ -13,6 +13,8 @@ struct LibraryView: View {
     @State private var name = ""
     @State private var saveFolder = AppPaths.defaultLibraryDir
     @State private var targetOSXFamily: MachineFamily = .powerMacOSX
+    @State private var targetG5GraphicsCard: GraphicsCard = .standard
+    @State private var romRefreshToken = 0
     @State private var supportsSparse = false
     @State private var progress: PlatinumWindow?
 
@@ -112,6 +114,13 @@ struct LibraryView: View {
             if let selected {
                 name = selected.title
                 targetOSXFamily = selected.machine.family
+                targetG5GraphicsCard = selected.machine.family == .powerMacG5 && selected.graphicsCard.isG5Card
+                    ? selected.graphicsCard : .standard
+            }
+        }
+        .onChange(of: targetOSXFamily) { _, family in
+            if family != .powerMacG5 {
+                targetG5GraphicsCard = .standard
             }
         }
         .onChange(of: model.phase) { _, phase in phaseChanged(phase) }
@@ -206,6 +215,18 @@ struct LibraryView: View {
         .padding(.top, 20)
     }
 
+    private func targetsPowerMacG5(for entry: LibraryEntry) -> Bool {
+        entry.machine.family == .powerMacG5 ||
+            (entry.supportsPowerMacG5 && entry.machine.family == .powerMacOSX && targetOSXFamily == .powerMacG5)
+    }
+
+    private func g5ROMReady(for card: GraphicsCard) -> Bool {
+        guard card.isG5Card else { return true }
+        let probe = VMConfig(name: "ROMProbe", machineFamily: .powerMacG5, graphicsCard: card)
+        guard let url = G5GraphicsROM.resolveROMURL(for: probe) else { return false }
+        return (try? G5GraphicsROM.validateROM(at: url, for: card)) != nil
+    }
+
     // MARK: Download
 
     private var downloadRow: some View {
@@ -215,6 +236,7 @@ struct LibraryView: View {
         let compatible = entry.map { (try? $0.machine.checkCompatibility()) != nil } ?? false
         let validName = (try? MachineTemplateInstaller.normalizedName(name)) != nil
         let actionTitle = completed ? "Create Mac" : partial ? "Resume" : "Download"
+        let showG5Graphics = entry.map { targetsPowerMacG5(for: $0) } ?? false
         return VStack(alignment: .leading, spacing: 6) {
             if let entry, entry.supportsPowerMacG5 && entry.machine.family == .powerMacOSX {
                 HStack(spacing: 8) {
@@ -231,6 +253,47 @@ struct LibraryView: View {
                         .platinumText(.detail)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                }
+            }
+            if showG5Graphics {
+                let _ = romRefreshToken
+                let romReady = g5ROMReady(for: targetG5GraphicsCard)
+                HStack(spacing: 8) {
+                    Text("Graphics:").platinumText(.emphasis)
+                    PlatinumPopUp(
+                        selection: $targetG5GraphicsCard,
+                        options: [
+                            (GraphicsCard.standard, "Standard (64 MB VGA)"),
+                            (GraphicsCard.atiRadeon9800, "ATI Radeon 9800 (AGP)"),
+                            (GraphicsCard.atiRadeon7000, "ATI Radeon 7000 (AGP)"),
+                        ],
+                        width: 220
+                    )
+                    if targetG5GraphicsCard.isG5Card {
+                        if romReady {
+                            Text("Card ROM ready.")
+                                .platinumText(.detail)
+                                .lineLimit(1)
+                        } else {
+                            Text("Needs Mac FCode card ROM.")
+                                .platinumText(.detail)
+                                .lineLimit(1)
+                            PlatinumButton("Download ROM…", minWidth: 106) {
+                                WindowManager.shared.presentG5GraphicsROMDownload(
+                                    card: targetG5GraphicsCard,
+                                    machineName: name,
+                                    parent: WindowManager.shared.libraryWindowRef
+                                ) { _ in
+                                    romRefreshToken += 1
+                                }
+                            }
+                        }
+                    } else {
+                        Text("Works immediately out of the box up to 3840 × 2160.")
+                            .platinumText(.detail)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
             }
             HStack(spacing: 8) {
@@ -278,11 +341,15 @@ struct LibraryView: View {
         let requestedFamily: MachineFamily? = (entry.supportsPowerMacG5 && entry.machine.family == .powerMacOSX)
             ? targetOSXFamily
             : nil
+        let requestedGraphicsCard: GraphicsCard? = targetsPowerMacG5(for: entry)
+            ? targetG5GraphicsCard
+            : nil
         progress = WindowManager.shared.presentDialog(title: "Downloading", size: DownloadProgressView.size,
                                                       parent: WindowManager.shared.libraryWindowRef) { _ in
             DownloadProgressView(model: model, title: title)
         }
-        model.install(entry.machine, name: name, directory: saveFolder, targetFamily: requestedFamily) { url in
+        model.install(entry.machine, name: name, directory: saveFolder,
+                      targetFamily: requestedFamily, targetGraphicsCard: requestedGraphicsCard) { url in
             installed(url, title: title, card: card)
         }
     }

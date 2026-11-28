@@ -6,7 +6,7 @@ import PlatinumKit
 /// pop-up for General, Display and Sharing, then Cancel and OK. Edits apply
 /// when you click OK.
 struct SettingsDialog: View {
-    static let size = NSSize(width: 520, height: 475)
+    static let size = NSSize(width: 540, height: 600)
 
     enum Pane: Hashable { case general, display, controls, sharing, printing }
 
@@ -282,6 +282,81 @@ struct SettingsDialog: View {
                     Text("Mac OS X 10.3 uses at most 2 CPUs.").platinumText(.detail)
                 }
             }
+            if config.machineFamily == .powerMacG4 {
+                HStack(alignment: .top, spacing: 10) {
+                    Text("Graphics card:").platinumText(.emphasis).frame(width: 82, alignment: .trailing)
+                    VStack(alignment: .leading, spacing: 4) {
+                        PlatinumRadioGroup(selection: graphicsCard, options: [
+                            (GraphicsCard.standard, "Standard"),
+                            (GraphicsCard.atiRadeon, "ATI Radeon (3D acceleration)"),
+                        ])
+                        Text(cardExplanation).platinumText(.detail)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(width: 390, alignment: .leading)
+                    }
+                }
+            } else if config.machineFamily == .powerMacG5 {
+                HStack(alignment: .top, spacing: 10) {
+                    Text("Graphics card:").platinumText(.emphasis).frame(width: 82, alignment: .trailing)
+                    VStack(alignment: .leading, spacing: 4) {
+                        PlatinumPopUp(selection: graphicsCard, options: [
+                            (GraphicsCard.standard, "Standard (64 MB VGA)"),
+                            (GraphicsCard.atiRadeon9800, "ATI Radeon 9800 (AGP)"),
+                            (GraphicsCard.atiRadeon7000, "ATI Radeon 7000 (AGP)"),
+                        ], width: 250)
+                        Text(cardExplanation).platinumText(.detail)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(width: 390, alignment: .leading)
+                    }
+                }
+                if config.graphicsCard.isG5Card {
+                    let _ = romRefreshToken
+                    let resolved = G5GraphicsROM.resolveROMURL(for: config)
+                    HStack(spacing: 10) {
+                        Text("Card ROM:").platinumText(.emphasis).frame(width: 82, alignment: .trailing)
+                        HStack(spacing: 6) {
+                            Text(resolved?.lastPathComponent ?? "None chosen")
+                                .platinumText(resolved == nil ? .detail : .body)
+                                .lineLimit(1).truncationMode(.middle)
+                                .frame(maxWidth: 160, alignment: .leading)
+                                .help(resolved?.path ?? "")
+                            PlatinumButton("Choose…", minWidth: 66, action: chooseG5ROM)
+                            PlatinumButton("Download…", minWidth: 78) {
+                                WindowManager.shared.presentG5GraphicsROMDownload(
+                                    card: config.graphicsCard,
+                                    machineName: config.name,
+                                    parent: handle.window
+                                ) { _ in
+                                    errorMessage = nil
+                                    config.g5GraphicsROMPath = nil
+                                    romRefreshToken += 1
+                                }
+                            }
+                            if config.g5GraphicsROMPath != nil {
+                                PlatinumButton("Clear", minWidth: 50) {
+                                    config.g5GraphicsROMPath = nil
+                                    romRefreshToken += 1
+                                }
+                            }
+                        }
+                    }
+                    if let romURL = resolved,
+                       let label = try? G5GraphicsROM.validateROM(at: romURL, for: config.graphicsCard) {
+                        Text(label).platinumText(.detail).padding(.leading, 92)
+                            .id(romRefreshToken)
+                    }
+                    if config.graphicsCard == .atiRadeon9800 {
+                        HStack(spacing: 10) {
+                            Text("3D acceleration:").platinumText(.emphasis).frame(width: 82, alignment: .trailing)
+                            PlatinumPopUp(
+                                selection: g5GLModeBinding,
+                                options: G5GraphicsGLMode.allCases.map { ($0, $0.label) },
+                                width: 190
+                            )
+                        }
+                    }
+                }
+            }
             if pippin {
                 VStack(alignment: .leading, spacing: 9) {
                     PlatinumCheckbox("Play the Pippin's sound", isOn: $config.sound)
@@ -408,81 +483,12 @@ struct SettingsDialog: View {
             }
         } else {
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 9) {
-                if config.machineFamily == .powerMacG4 {
-                    GridRow(alignment: .top) {
+                if config.graphicsCard.isG5Card {
+                    GridRow {
                         Text("Graphics card:").platinumText(.emphasis).gridColumnAlignment(.trailing)
-                        VStack(alignment: .leading, spacing: 4) {
-                            PlatinumRadioGroup(selection: graphicsCard, options: [
-                                (GraphicsCard.standard, "Standard"),
-                                (GraphicsCard.atiRadeon, "ATI Radeon (3D acceleration)"),
-                            ])
-                            Text(cardExplanation).platinumText(.detail)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .frame(width: 300, alignment: .leading)
-                        }
-                    }
-                } else if config.machineFamily == .powerMacG5 {
-                    GridRow(alignment: .top) {
-                        Text("Graphics card:").platinumText(.emphasis).gridColumnAlignment(.trailing)
-                        VStack(alignment: .leading, spacing: 4) {
-                            PlatinumPopUp(selection: graphicsCard, options: [
-                                (GraphicsCard.standard, "Standard (64 MB VGA)"),
-                                (GraphicsCard.atiRadeon9800, "ATI Radeon 9800 (AGP)"),
-                                (GraphicsCard.atiRadeon7000, "ATI Radeon 7000 (AGP)"),
-                            ], width: 250)
-                            Text(cardExplanation).platinumText(.detail)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .frame(width: 300, alignment: .leading)
-                        }
-                    }
-                    if config.graphicsCard.isG5Card {
-                        GridRow {
-                            let _ = romRefreshToken
-                            Text("Card ROM:").platinumText(.emphasis).gridColumnAlignment(.trailing)
-                            let resolved = G5GraphicsROM.resolveROMURL(for: config)
-                            HStack(spacing: 6) {
-                                Text(resolved?.lastPathComponent ?? "None chosen")
-                                    .platinumText(resolved == nil ? .detail : .body)
-                                    .lineLimit(1).truncationMode(.middle)
-                                    .frame(maxWidth: 140, alignment: .leading)
-                                    .help(resolved?.path ?? "")
-                                PlatinumButton("Choose…", minWidth: 66, action: chooseG5ROM)
-                                PlatinumButton("Download…", minWidth: 78) {
-                                    WindowManager.shared.presentG5GraphicsROMDownload(
-                                        card: config.graphicsCard,
-                                        machineName: config.name,
-                                        parent: handle.window
-                                    ) { _ in
-                                        errorMessage = nil
-                                        config.g5GraphicsROMPath = nil
-                                        romRefreshToken += 1
-                                    }
-                                }
-                                if config.g5GraphicsROMPath != nil {
-                                    PlatinumButton("Clear", minWidth: 50) {
-                                        config.g5GraphicsROMPath = nil
-                                        romRefreshToken += 1
-                                    }
-                                }
-                            }
-                        }
-                        if let romURL = G5GraphicsROM.resolveROMURL(for: config),
-                           let label = try? G5GraphicsROM.validateROM(at: romURL, for: config.graphicsCard) {
-                            GridRow {
-                                Color.clear.frame(width: 1, height: 1)
-                                Text(label).platinumText(.detail).id(romRefreshToken)
-                            }
-                        }
-                        if config.graphicsCard == .atiRadeon9800 {
-                            GridRow {
-                                Text("3D acceleration:").platinumText(.emphasis).gridColumnAlignment(.trailing)
-                                PlatinumPopUp(
-                                    selection: g5GLModeBinding,
-                                    options: G5GraphicsGLMode.allCases.map { ($0, $0.label) },
-                                    width: 190
-                                )
-                            }
-                        }
+                        Text("\(config.graphicsCard.label) (configured in General Information)")
+                            .platinumText(.detail)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 if !config.graphicsCard.isG5Card {

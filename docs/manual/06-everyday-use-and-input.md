@@ -24,8 +24,8 @@ Every Mac in your sidebar displays a status light on its icon and a status line 
 
 ClassicMac handles **Shut Down…** differently per OS family so your virtual hard disk stays clean:
 - **System 7, Mac OS 8 & Mac OS 9:** Sends the ADB `power` key followed by `Return` `750 ms` later, triggering classic Mac OS's native Shut Down dialog and flushing HFS/HFS+ caches. If the Mac freezes and does not exit within `15 seconds`, ClassicMac forces the emulator off.
-- **On Power Mac G5 (`powerMacG5`):** `usb-tablet` uses optional `,axis-inset=75` (detected on `qemu-system-ppc64`), with K2 OHCI + NEC uPD720101 EHCI controllers. Turning off **Seamless mouse** switches to captured relative USB mouse motion (`Control-Option` on macOS, `Escape` / `Ctrl+Alt` on Windows/Linux).
-- **Mac OS X (PowerPC):** Offers **Shut Down**, **Force Stop**, and **Cancel** (`OSXShutdownController` drives **Apple menu → Shut Down**; **Force Stop** powers off immediately if OS X hangs). Use **Apple menu → Shut Down** inside Mac OS X whenever possible so the journaled filesystem stays healthy.
+- **On Power Mac G5 (`powerMacG5`):** `usb-tablet` uses `,axis-inset=75` on Mac OS X 10.4–10.5 (`macosx-compat=on` on `powerMacOSX`) so the guest pointer aligns cleanly across the full desktop without an offset band. In QEMU `-display classicmac`, ClassicMac composites hardware cursors on a dedicated scaled `CALayer` (matching `scale` and `cursorHotSpot`) and keeps AGP VRAM cursors (Radeon 7000) visible with the host cursor hidden. Turning off **Seamless mouse** switches to captured relative USB mouse motion (`Control-Option` on macOS, `Escape` / `Ctrl+Alt` on Windows/Linux).
+- **Mac OS X (PowerPC):** Offers **Shut Down**, **Force Stop**, and **Cancel** (`OSXShutdownController` / `Engine::shutdown` drives **Apple menu → Shut Down**, sending staggered `Ctrl+F2` -> `Down` via the Display socket with an Apple-icon click fallback at `(22, 10)`, type-ahead `'s','h','u'` / `'r','e','s'` with `End`+`Up` fallback for non-English systems, and pixel-verified confirmation; **Force Stop** powers off immediately if OS X hangs). Use **Apple menu → Shut Down** inside Mac OS X whenever possible so the journaled filesystem stays healthy.
 - **Copland D11E4:** Choose **Spaz → Shut Down** inside Copland for a graceful exit. ClassicMac's confirmed **Shut Down** command powers off the Copland helper immediately.
 
 When you quit ClassicMac while one or more Macs are running, ClassicMac asks to shut them all down safely first (with a `15-second` timeout per machine on macOS, or **Shut Down All** / **Force Stop All…** on Windows/Linux).
@@ -53,9 +53,11 @@ Along the bottom of each running guest window, the Platinum toolbar gives quick 
 
 | Scale Mode | Behavior |
 | :--- | :--- |
-| **Sharp Pixels** | Default on resizable Macs (`Power Mac G4` and `Enhanced Quadra`). Uses whole-number scaling (`1×`, `2×`, etc.) and asks the guest OS to resize its desktop to match the window. |
+| **Sharp Pixels** | Default on resizable Macs (`Power Mac G4`, `Power Mac G4 OS X`, `Power Mac G5` with Standard VGA or Radeon 9800, and `Enhanced Quadra`). Uses whole-number scaling (`1×`, `2×`, etc.) and asks the guest OS to resize its desktop to match the window. |
 | **1×** / **2×** | Locks pixel scaling to `1×` or `2×` with nearest-neighbor crisp pixels, adding scrollbars if the window is smaller than the scaled screen. |
-| **Fit Window** | Default on fixed-resolution Macs (`Mac OS X`, non-enhanced `Quadra 800`, and `Copland`). Scales the guest framebuffer smoothly to fill the window without changing the guest's resolution. |
+| **Fit Window** | Default on fixed-resolution Macs (`Power Mac G5` with Radeon 7000, non-enhanced `Quadra 800`, and `Copland`). Scales the guest framebuffer smoothly to fill the window without changing the guest's resolution. |
+
+- **Platinum Menus:** Clicking any Platinum drop-down menu (`PlatinumMenu`) once keeps it open until you click an item or click outside—you do not need to hold the mouse button down while browsing menus (though drag-selection still works if you hold and release).
 
 - **Zoom Box:** Clicking the title bar's zoom box expands a `Sharp Pixels` resizable screen to fill your display, or snaps a fixed-resolution screen to the largest whole-number scale that fits.
 - **Full Screen:** Click **Full Screen** or press `Control-Command-F` on macOS (`Ctrl+Alt+F` or `Alt+Return` on Windows/Linux; `Control-F` on Copland). In **Sharp Pixels** mode, resizable Macs automatically adjust the guest resolution to fill the display; **Fit Window**, **1×**, and **2×** keep the configured guest resolution and scale to fit without forcing a desktop resize. Background windowed display updates pause automatically while Full Screen is active, and a brief status pill at the top reminds you how to exit full screen and how to release a captured mouse.

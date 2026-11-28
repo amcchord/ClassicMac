@@ -477,6 +477,19 @@ GraphicsCoreGetConnection(VDDisplayConnectInfoRec *connectInfo)
 	Trace(GraphicsCoreGetConnection);
 
 	CHECK_OPEN( statusErr );
+
+	if (!GLOBAL.hasTimer && GLOBAL.hostResizeIRQAvail) {
+		connectInfo->csDisplayType			= kVGAConnect;
+		connectInfo->csConnectTaggedType	= 0;
+		connectInfo->csConnectTaggedData	= GLOBAL.edidSeq;
+		connectInfo->csConnectFlags		=
+			(1 << kAllModesValid) | (1 << kAllModesSafe) |
+			(1 << kHasDirectConnection) |
+			(1 << kReportsDDCConnection) | (1 << kHasDDCConnection) |
+			(1 << kReportsHotPlugging);
+		connectInfo->csDisplayComponent		= 0;
+		return noErr;
+	}
 		
 	connectInfo->csDisplayType			= kVGAConnect;
 	connectInfo->csConnectTaggedType	= 0;
@@ -493,6 +506,99 @@ GraphicsCoreGetConnection(VDDisplayConnectInfoRec *connectInfo)
 
 	connectInfo->csDisplayComponent		= 0;
 	
+	return noErr;
+}
+
+OSStatus
+GraphicsCoreGetDDCBlock(VDDDCBlockRec *ddcRec)
+{
+	UInt32 modeIdx, w = 1024, h = 768;
+	UInt32 hblank = 160, hfront = 48, hsync = 32;
+	UInt32 vblank, vfront = 3, vsync = 4;
+	UInt32 pclk_10khz, xmm, ymm, sum = 0;
+	UInt8 *edid, *d;
+	UInt32 i;
+	static const UInt8 baseHeader[35] = {
+		0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
+		0x45, 0xb5, 0x11, 0x01, 0x01, 0x00, 0x00, 0x00,
+		0x01, 0x10, 0x01, 0x03, 0x80, 0x20, 0x18, 0x78,
+		0x0a, 0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26,
+		0x0f, 0x50, 0x54
+	};
+
+	Trace(GraphicsCoreGetDDCBlock);
+
+	CHECK_OPEN( statusErr );
+	if (GLOBAL.hasTimer || !GLOBAL.hostResizeIRQAvail)
+		return statusErr;
+	if (ddcRec == NULL || ddcRec->ddcBlockNumber != 1 ||
+	    ddcRec->ddcBlockType != kDDCBlockTypeEDID)
+		return paramErr;
+
+	modeIdx = GLOBAL.hostPendingMode != 0 ? (GLOBAL.hostPendingMode - 1) : GLOBAL.curMode;
+	QemuVga_GetModeInfo(modeIdx, &w, &h);
+
+	edid = (UInt8 *)ddcRec->ddcBlockData;
+	BlockZero(edid, 128);
+	for (i = 0; i < 35; i++)
+		edid[i] = baseHeader[i];
+
+	edid[10] = (UInt8)(((w >> 3) ^ GLOBAL.edidSeq) & 0xff);
+	edid[11] = (UInt8)(((h >> 3) ^ (GLOBAL.edidSeq >> 8)) & 0xff);
+	edid[12] = (UInt8)(GLOBAL.edidSeq & 0xff);
+	edid[13] = (UInt8)((GLOBAL.edidSeq >> 8) & 0xff);
+	for (i = 38; i < 54; i += 2) {
+		edid[i] = 0x01;
+		edid[i + 1] = 0x01;
+	}
+
+	vblank = (h / 32) > 23 ? (h / 32) : 23;
+	pclk_10khz = (60u * (w + hblank) * (h + vblank)) / 10000u;
+	xmm = (w * 254u + 450u) / 900u;
+	ymm = (h * 254u + 450u) / 900u;
+	d = &edid[54];
+	d[0] = (UInt8)(pclk_10khz & 0xff);
+	d[1] = (UInt8)((pclk_10khz >> 8) & 0xff);
+	d[2] = (UInt8)(w & 0xff);
+	d[3] = (UInt8)(hblank & 0xff);
+	d[4] = (UInt8)(((w & 0xf00) >> 4) | ((hblank & 0xf00) >> 8));
+	d[5] = (UInt8)(h & 0xff);
+	d[6] = (UInt8)(vblank & 0xff);
+	d[7] = (UInt8)(((h & 0xf00) >> 4) | ((vblank & 0xf00) >> 8));
+	d[8] = (UInt8)(hfront & 0xff);
+	d[9] = (UInt8)(hsync & 0xff);
+	d[10] = (UInt8)(((vfront & 0x0f) << 4) | (vsync & 0x0f));
+	d[11] = (UInt8)(((hfront & 0x300) >> 2) | ((hsync & 0x300) >> 4) |
+	                ((vfront & 0x30) >> 2) | ((vsync & 0x30) >> 4));
+	d[12] = (UInt8)(xmm & 0xff);
+	d[13] = (UInt8)(ymm & 0xff);
+	d[14] = (UInt8)(((xmm & 0xf00) >> 4) | ((ymm & 0xf00) >> 8));
+	d[17] = 0x18;
+
+	edid[75] = 0xfd;
+	edid[77] = 50;
+	edid[78] = 85;
+	edid[79] = 30;
+	edid[80] = 120;
+	edid[81] = 25;
+	edid[82] = 0x01;
+	edid[83] = '\n';
+	for (i = 84; i < 90; i++)
+		edid[i] = ' ';
+
+	edid[93] = 0xfc;
+	{
+		static const char mon[13] = "ClassicMac\n  ";
+		for (i = 0; i < 13; i++)
+			edid[95 + i] = (UInt8)mon[i];
+	}
+
+	edid[111] = 0x10;
+
+	for (i = 0; i < 127; i++)
+		sum += edid[i];
+	edid[127] = (UInt8)(256u - (sum & 0xffu));
+
 	return noErr;
 }
 

@@ -1,0 +1,154 @@
+diff --git a/hw/display/ati_r350.c b/hw/display/ati_r350.c
+index f7e0b1b..9dd343b 100644
+--- a/hw/display/ati_r350.c
++++ b/hw/display/ati_r350.c
+@@ -1371,8 +1371,97 @@ static bool ati_r350_update_display(void *opaque)
+     return true;
+ }
+ 
++static void ati_r350_update_irq(ATIR350State *s);
++
++static void ati_r350_host_resize_request(ATIR350State *s, uint32_t w, uint32_t h)
++{
++    uint32_t hblank = 160, hfront = 48, hsync = 32;
++    uint32_t vblank, vfront = 3, vsync = 4;
++    uint32_t pclk_10khz, xmm, ymm, sum = 0;
++    uint8_t *d;
++    int i;
++
++    if (w == 0 || h == 0) {
++        return;
++    }
++    w &= ~(uint32_t)7;
++    if (w < 640) {
++        w = 640;
++    } else if (w > 2560) {
++        w = 2560;
++    }
++    if (h < 480) {
++        h = 480;
++    } else if (h > 1600) {
++        h = 1600;
++    }
++
++    s->host_req_width = w;
++    s->host_req_height = h;
++    s->edid_resize_seq++;
++    /*
++     * Bump Product ID + Serial and replace legacy Established/Standard timings
++     * with only the requested DTD so CoreGraphics treats it as a newly
++     * attached display whose preferred (and sole) resolution is w x h.
++     */
++    s->edid[10] = (uint8_t)(((w >> 3) ^ s->edid_resize_seq) & 0xff);
++    s->edid[11] = (uint8_t)(((h >> 3) ^ (s->edid_resize_seq >> 8)) & 0xff);
++    stl_le_p(&s->edid[12], s->edid_resize_seq);
++    memset(&s->edid[35], 0x00, 3);
++    for (i = 38; i < 54; i += 2) {
++        s->edid[i] = 0x01;
++        s->edid[i + 1] = 0x01;
++    }
++
++    vblank = MAX(23u, h / 32);
++    pclk_10khz = ((uint64_t)60 * (w + hblank) * (h + vblank)) / 10000;
++    xmm = (w * 254 + 450) / 900;
++    ymm = (h * 254 + 450) / 900;
++
++    d = &s->edid[54];
++    stw_le_p(d, pclk_10khz);
++    d[2] = w & 0xff;
++    d[3] = hblank & 0xff;
++    d[4] = ((w & 0xf00) >> 4) | ((hblank & 0xf00) >> 8);
++    d[5] = h & 0xff;
++    d[6] = vblank & 0xff;
++    d[7] = ((h & 0xf00) >> 4) | ((vblank & 0xf00) >> 8);
++    d[8] = hfront & 0xff;
++    d[9] = hsync & 0xff;
++    d[10] = ((vfront & 0x0f) << 4) | (vsync & 0x0f);
++    d[11] = ((hfront & 0x300) >> 2) | ((hsync & 0x300) >> 4) |
++            ((vfront & 0x30) >> 2) | ((vsync & 0x30) >> 4);
++    d[12] = xmm & 0xff;
++    d[13] = ymm & 0xff;
++    d[14] = ((xmm & 0xf00) >> 4) | ((ymm & 0xf00) >> 8);
++    d[15] = 0;
++    d[16] = 0;
++    d[17] = 0x18;
++
++    for (i = 0; i < 127; i++) {
++        sum += s->edid[i];
++    }
++    s->edid[127] = (uint8_t)(256 - (sum & 0xff));
++
++    s->regs[R350_GEN_INT_STATUS >> 2] |= R350_FP_DETECT_INT;
++    ati_r350_update_irq(s);
++}
++
++static void ati_r350_ui_info(void *opaque, uint32_t idx, QemuUIInfo *info)
++{
++    ATIR350State *s = opaque;
++
++    if (info->width == 0 || info->height == 0 ||
++        (s->host_req_width == info->width &&
++         s->host_req_height == info->height)) {
++        return;
++    }
++    ati_r350_host_resize_request(s, info->width, info->height);
++}
++
+ static const GraphicHwOps ati_r350_gfx_ops = {
+     .gfx_update = ati_r350_update_display,
++    .ui_info = ati_r350_ui_info,
+ };
+ 
+ /* ---------------------------------------------------------------- */
+@@ -5089,8 +5178,7 @@ static void ati_r350_cursor_apply(ATIR350State *s)
+             } else if (argb) {
+                 uint32_t p = ati_r350_vram_ld32(s, vram_off +
+                                                 row * row_bytes + px * 4);
+-                uint32_t rgb = ((p & 0xff) << 16) | (p & 0xff00) |
+-                               ((p >> 16) & 0xff);
++                uint32_t rgb = p & 0x00ffffffu;
+ 
+                 if (cur_mode == R350_CUR_MODE_ARGB_CODED) {
+                     /*
+@@ -6350,12 +6438,27 @@ static void ati_r350_instance_init(Object *obj)
+     ATI_R350(obj)->cap_arm = true;
+ }
+ 
++static void ati_r350_set_host_resize_request(Object *obj, const char *value,
++                                             Error **errp)
++{
++    unsigned int w, h;
++
++    if (sscanf(value, "%ux%u", &w, &h) != 2 || w == 0 || h == 0) {
++        error_setg(errp, "expected WIDTHxHEIGHT");
++        return;
++    }
++    ati_r350_host_resize_request(ATI_R350(obj), w, h);
++}
++
+ static void ati_r350_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+     ResettableClass *rc = RESETTABLE_CLASS(klass);
+     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+ 
++    object_class_property_add_str(klass, "host-resize-request",
++                                  NULL, ati_r350_set_host_resize_request);
++
+     object_class_property_add_bool(klass, "draw-capture-arm",
+                                    ati_r350_get_cap_arm,
+                                    ati_r350_set_cap_arm);
+diff --git a/hw/display/ati_r350_int.h b/hw/display/ati_r350_int.h
+index 6ca21ac..2b0f2f6 100644
+--- a/hw/display/ati_r350_int.h
++++ b/hw/display/ati_r350_int.h
+@@ -520,6 +520,9 @@ struct ATIR350State {
+      */
+     qemu_edid_info edid_info;
+     uint8_t edid[128];
++    uint32_t edid_resize_seq;
++    uint32_t host_req_width;
++    uint32_t host_req_height;
+     uint8_t i2c_offset;      /* current EDID read offset */
+     uint8_t i2c_data_fifo[16];
+     int i2c_data_len;

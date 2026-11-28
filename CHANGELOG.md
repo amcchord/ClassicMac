@@ -1,5 +1,21 @@
 # Changelog
 
+## 5.2.5 — Power Mac G5 / Mac OS X Polish & Sticky-Click Platinum Menus (2026-11-28)
+
+### Fixed & Improved
+
+- **Power Mac G5 / Mac OS X cursor alignment & AGP cursor visibility:**
+  - Enables `,axis-inset=75` on `usb-tablet` for Power Mac G5 Mac OS X 10.4–10.5 guests (and `macosx-compat=on` on Power Mac G4 OS X) so pointer coordinates match the desktop edge-to-edge without an offset band.
+  - Composites QEMU hardware cursor bitmaps onto a dedicated scaled `cursorLayer` in `GuestScreenView` synchronized with guest pointer coordinates (`GuestDisplaySession`), keeping the host cursor hidden (`invisibleCursor`) over both software and AGP VRAM cursors (Radeon 7000) and fixing 32-bit ARGB Radeon 9800 cursor red/blue channel swapping (`ati_r350.c`).
+- **Live host window resizing on Mac OS X & Power Mac G5:**
+  - Adds PCI resize interrupts (`QEMU_EXT_REG_RESIZE_IRQ`) and dynamic single-DTD `cscGetDDCBlock` EDID synthesis in `ppcvid/qemu_vga.ndrv` (`vga-pci`), plus Radeon 9800 (`ati_r350.c`) EDID hotplug resize, wiring `-global VGA.host-resize=on` and `followsWindow` (`8`-pixel width alignment) across macOS (`GuestWindow`, `QEMURunner`) and Windows/Linux (`native/src/machine.cpp`, `native/src/app.cpp`).
+- **Reliable Mac OS X Shut Down & Restart:**
+  - Fixes Linux keycode translation in `g5/classicmac-display-g5.patch` (`qemu_input_key_value_to_linux`), switches `OSXShutdownController` / `Engine::shutdown` to staggered `Ctrl+F2 -> Down` over the Display socket with `(22, 10)` Apple-icon click fallback, adds `'s','h','u'` / `'r','e','s'` menu type-ahead (with `End`+`Up` localized fallback, including the second `Up` for Restart on Windows/Linux), and compares confirmation dialogs strictly against the clean pre-menu frame.
+- **Graphics card settings in General Information & Library G5 selector:**
+  - Moves **Graphics card** configuration (plus G5 Radeon ROM / GL controls) into **Get Info → General Information** and adds an inline **Graphics:** chooser when selecting Power Mac G5 for Library OS X editions.
+- **Sticky-click Platinum dropdown menus:**
+  - Clicking a `PlatinumMenu` once now keeps the dropdown open so you can move and click an item without holding the mouse button down (`PlatinumQualityTests` regression coverage added).
+
 ## 5.2.1 — Power Mac G5 ATI Radeon 9800 / 7000 ROM Downloads & Pippin Release (2026-11-28)
 
 ### Added

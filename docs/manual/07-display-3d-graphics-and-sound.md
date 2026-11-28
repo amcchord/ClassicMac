@@ -5,14 +5,14 @@ ClassicMac gives every emulated Macintosh a clean desktop window with crisp pixe
 This chapter covers all display settings in **Get Info → Display**, how standard and 3D graphics work under the hood, how to run a Mac in your web browser, and how ClassicMac emulates classic Macintosh audio hardware.
 
 <p align="center">
-  <img src="../screenshots/manual/get-info-display.png" width="540" alt="Get Info Display pane for Mac OS 9.2.2 Mega Deluxe showing Graphics card, Screen size, and Browser Display controls">
+  <img src="../screenshots/manual/get-info-display.png" width="540" alt="Get Info Display pane showing Screen size, Color depth, and Browser Display controls">
 </p>
 
 ---
 
 ## Standard Display Settings
 
-Open a shut-down Mac's **Get Info…** window and choose **Display** from the **Show:** menu to configure its video hardware, resolution, and color depth.
+Open a shut-down Mac's **Get Info…** window and choose **Display** from the **Show:** menu to configure resolution presets, color depth, and Browser Display. **Graphics card** selection (`Standard`, Power Mac G4 `ATI Radeon`, or Power Mac G5 `ATI Radeon 9800` / `ATI Radeon 7000` plus ROM and host GL controls) lives in **Get Info… → General Information**.
 
 ### Resolution Presets and Custom Sizes
 
@@ -25,7 +25,7 @@ ClassicMac includes six standard `ResolutionPreset` sizes, with **1024 × 768** 
 - `1280 × 1024`
 - `1440 × 900`
 
-On machines that support arbitrary resolutions (Power Mac G4 with **Standard** graphics, Power Mac G4 for **Mac OS X**, and Quadra 800 with **Enhanced Quadra video** enabled), choosing **Custom…** in the **Screen size:** menu lets you enter any dimensions between **512 × 384** (`minWidth` × `minHeight`) and **3840 × 2160** (`maxWidth` × `maxHeight`). On macOS, clicking **Match This Display** automatically fills in your main Mac screen's dimensions.
+On machines that support arbitrary resolutions (Power Mac G4 with **Standard** graphics, Power Mac G4 / G5 for **Mac OS X**, and Quadra 800 with **Enhanced Quadra video** enabled), choosing **Custom…** in the **Screen size:** menu lets you enter any dimensions between **512 × 384** (`minWidth` × `minHeight`) and **3840 × 2160** (`maxWidth` × `maxHeight`). On macOS, clicking **Match This Display** automatically fills in your main Mac screen's dimensions.
 
 > [!NOTE]
 > On Power Mac G4 and Mac OS X, screen widths are aligned down to an 8-pixel multiple (`width / 8 * 8`) to satisfy the framebuffer hardware.
@@ -52,9 +52,10 @@ Video hardware and resizing rules differ by machine family:
 | **Quadra 800** (`useEnhancedFramebuffer: false`) | Built-in `macfb` | 256 Colors, Thousands, Millions (`1152 × 870` capped at 256 Colors) | Fixed presets only: `640 × 480`, `800 × 600`, `1152 × 870`; no live window resize |
 | **Power Mac G4 (`Standard`)** | QEMU `-vga std` + `qemu_vga.ndrv` (64 MB VRAM) | Thousands, Millions (plus 1/2/4/8-bit inside guest **Monitors**) | `512 × 384` to `3840 × 2160`; resizes live via `VGA.host-resize=on` |
 | **Power Mac G4 (`ATI Radeon`)** | Emulated ATI Radeon R100 (`ati-vga,model=r100`, 32 MB VRAM) | 256 Colors, Thousands, Millions (inside guest **Monitors**) | `640 × 480` to `1920 × 1440` (within 162 MHz EDID clock); resizes live via `classicmac-display-control` |
-| **Power Mac G4 (Mac OS X)** | QEMU `-vga std` (64 MB VRAM, `VGA.romfile=`) | Millions (`32`-bit fixed) | `512 × 384` to `3840 × 2160` at startup; fixed desktop size (does not live-resize) |
-| **Power Mac G5 (`Standard`)** | QEMU `-vga std` (`64 MB` VRAM, `qemu_vga.ndrv`) | Millions (`32`-bit fixed) | `512 × 384` to `3840 × 2160` at startup; fixed desktop size (does not live-resize) |
-| **Power Mac G5 (`ATI Radeon 9800 / 7000`)** | `ati-radeon9800` (`gl=fast\|on\|off`) or `ati-vga,model=rv100,agp=on` (`pci.0,addr=0x10`, 128 KB Mac FCode ROM) | Millions (`32`-bit fixed) | Native Radeon 9800/7000 Mac FCode ROM resolution & 3D OpenGL/Metal acceleration (`gl`) |
+| **Power Mac G4 (Mac OS X)** | QEMU `-vga std` + `qemu_vga.ndrv` (`64 MB` VRAM, `VGA.romfile=`) | Millions (`32`-bit fixed) | `512 × 384` to `3840 × 2160`; resizes live with the host window via `VGA.host-resize=on` and DDC EDID hotplug |
+| **Power Mac G5 (`Standard`)** | QEMU `-vga std` + `qemu_vga.ndrv` (`64 MB` VRAM) | Millions (`32`-bit fixed) | `512 × 384` to `3840 × 2160`; resizes live with the host window via `VGA.host-resize=on` and DDC EDID hotplug |
+| **Power Mac G5 (`ATI Radeon 9800`)** | `ati-radeon9800` (`gl=fast\|on\|off`, `pci.0,addr=0x10`, 128 KB Mac FCode ROM) | Millions (`32`-bit fixed) | Resizes live with the host window via EDID hotplug (within AGP mode limits) + 3D OpenGL/Metal acceleration (`gl`) + ARGB hardware cursor |
+| **Power Mac G5 (`ATI Radeon 7000`)** | `ati-vga,model=rv100,agp=on` (`pci.0,addr=0x10`, 128 KB Mac FCode ROM) | Millions (`32`-bit fixed) | Fixed resolution per session (switchable in OS X Displays preferences) with visible VRAM cursor |
 | **Apple / Bandai Pippin** | Apple Taos framebuffer (`-M pippin,video-out=ntsc\|pal\|vga`) with dirty-scanline tracking | Thousands (`16`-bit fixed) | `640 × 480` (NTSC / VGA) or `640 × 512` (PAL); fixed console size |
 | **Power Mac 7500 (Copland)** | DingusPPC built-in video | 256 Colors (`8`-bit fixed) | Fixed `640 × 480`; use `Control-+` and `Control-−` to scale window |
 
@@ -127,7 +128,7 @@ ATI's Mac OS 9 driver always initializes at **`640 × 480`** on boot because emu
 
 ### When to Fall Back to `Standard`
 
-Switch **Graphics card:** back to **Standard** in **Get Info → Display** if:
+Switch **Graphics card:** back to **Standard** in **Get Info → General Information** if:
 
 1. You are booting from an **installation CD** (`bootFromCD: true`)—ClassicMac automatically forces `Standard` on CD boots (`effectiveGraphicsCard`).
 2. You need **Black & White / 4 / 16 colors** (`VGA.packed-lowbpp=on`) or resolutions above `1920 × 1440` (up to `3840 × 2160`).

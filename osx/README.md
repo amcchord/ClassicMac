@@ -30,11 +30,7 @@ installation media is supplied by the user.
   This copy comes from the published RetroBoot 2.0.2 product update and
   matches its source-built firmware hash
   `a942695593d47a82e20455dceaf91b2f6a03f881633a4cceef3d7f326f02b73d`.
-- The GPL VGA driver is built from ClassicMac
-  `3e245943fba0d18af875a8a3a50a148a6d865535` with
-  `retroboot-osx-edid.patch`, using the existing Retro68 PowerPC toolchain.
-  Its SHA-256 matches the upstream build lock
-  `9071b3ed97c9316aa2f70fa4b08eb69bf672aa0fc8ceb2ce2b421047bc82a409`.
+- The GPL VGA driver is built from `ppcvid/driver` (`RetroBoot` base plus DDC EDID hotplug and PCI resize interrupt support for Mac OS X live window resizing) using the existing Retro68 PowerPC toolchain (`osx/firmware/qemu_vga.ndrv`, SHA-256 `7a8a6599d8d1622a5a3e9a35472bcd5e16a1f38839251f081dd5aeeb3a468ee2`), paired with `osx/classicmac-osx-vga-resize.patch` (`-global VGA.host-resize=on`).
 - `make_macosx_flash_seed.py` generates the 16 KiB flash template.
   Flash tests exercise the actual device, including erase/program,
   persistence, interrupted-bank recovery and invalid-bank rejection.

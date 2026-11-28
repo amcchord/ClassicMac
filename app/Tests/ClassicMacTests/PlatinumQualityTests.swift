@@ -431,6 +431,21 @@ final class PlatinumQualityTests: XCTestCase {
         XCTAssertEqual(view.currentGuestCursor?.image.size, NSSize(width: 8, height: 8))
         XCTAssertEqual(view.currentGuestCursor?.hotSpot, NSPoint(x: 2, y: 3))
 
+        // Hardware cursor position message drives cursorLayer with hotspot & scaling.
+        session.state.cursorImage = image
+        session.state.cursorHotSpot = CGPoint(x: 4, y: 6)
+        session.state.cursorPosition = CGPoint(x: 200, y: 120)
+        session.state.cursorVisible = true
+        session.state.hasCursorPosition = true
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        XCTAssertFalse(view.isCursorLayerHidden)
+        XCTAssertEqual(view.currentCursorLayerFrame, CGRect(x: 98, y: 57, width: 8, height: 8))
+
+        // Hiding cursor hides cursorLayer cleanly (e.g. VRAM-composited cursors).
+        session.state.cursorVisible = false
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        XCTAssertTrue(view.isCursorLayerHidden)
+
         // mouseUp without prior mouseDown does nothing
         view.mouseUp(with: NSEvent())
         XCTAssertFalse(view.hasActiveMouseButtons)
@@ -467,5 +482,52 @@ final class PlatinumQualityTests: XCTestCase {
     func testNoticesAndLicensesLookupDoesNotCrash() {
         _ = AboutView.thirdPartyNoticesURL()
         _ = IconPacksDialog.licensesDirectoryURL()
+    }
+
+    func testPlatinumMenuStickyClickVsDragSelection() {
+        // Quick click on the button with aligned initial item enters sticky mode.
+        XCTAssertTrue(PlatinumMenu.shouldEnterStickyMode(
+            sticky: false,
+            elapsed: 0.08,
+            anchorContainsMouse: true,
+            draggedOffInitial: false,
+            hit: 1,
+            initial: 1
+        ))
+        // Pull-down click (no hit over button) also enters sticky mode.
+        XCTAssertTrue(PlatinumMenu.shouldEnterStickyMode(
+            sticky: false,
+            elapsed: 0.08,
+            anchorContainsMouse: true,
+            draggedOffInitial: false,
+            hit: nil,
+            initial: nil
+        ))
+        // Dragging onto another item or moving outside commits on release.
+        XCTAssertFalse(PlatinumMenu.shouldEnterStickyMode(
+            sticky: false,
+            elapsed: 0.12,
+            anchorContainsMouse: true,
+            draggedOffInitial: true,
+            hit: 2,
+            initial: 1
+        ))
+        XCTAssertFalse(PlatinumMenu.shouldEnterStickyMode(
+            sticky: false,
+            elapsed: 0.60,
+            anchorContainsMouse: true,
+            draggedOffInitial: false,
+            hit: 1,
+            initial: 1
+        ))
+        // Second click while already sticky commits instead of re-entering sticky.
+        XCTAssertFalse(PlatinumMenu.shouldEnterStickyMode(
+            sticky: true,
+            elapsed: 0.10,
+            anchorContainsMouse: true,
+            draggedOffInitial: false,
+            hit: 1,
+            initial: 1
+        ))
     }
 }

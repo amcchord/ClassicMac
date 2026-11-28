@@ -52,6 +52,7 @@ struct DriverGlobal {
 	Boolean				qdLuminanceMapping;
 
 	Boolean				hasPCIInterrupt;
+	Boolean				hasResizePCIInterrupt;
 	IRQInfo				irqInfo;
 
 	Boolean				hasTimer;
@@ -76,6 +77,7 @@ struct DriverGlobal {
 	 * debounces it, retargets a dynamic mode and asks the Display Manager
 	 * to re-probe us through the VSL connect interrupt service. */
 	Boolean				hostResizeAvail;	/* QEMU channel detected */
+	Boolean				hostResizeIRQAvail;	/* PCI resize IRQ channel detected */
 
 	/* Packed 1/2/4-bpp indexed modes (ClassicMac vga-packed-depths):
 	 * when QEMU advertises the feature we offer the full classic ladder
@@ -99,6 +101,7 @@ struct DriverGlobal {
 	UInt32				dynToggle;			/* alternates the dynamic pair */
 	UInt32				hostPendingMode;	/* 1-based mode DM should adopt, 0=none */
 	UInt32				hostPendingTicks;	/* how long it has gone unadopted */
+	UInt32				edidSeq;			/* bumped per host-resize event for OS X DDC */
 	InterruptServiceIDType	qdConnectInterrupt;	/* VSL connect-change service */
 };
 typedef struct DriverGlobal DriverGlobal, *DriverGlobalPtr;

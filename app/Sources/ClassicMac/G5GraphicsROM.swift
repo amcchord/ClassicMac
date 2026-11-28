@@ -130,9 +130,7 @@ enum G5GraphicsROM {
            let raw = config.g5GraphicsROMPath?.trimmingCharacters(in: .whitespacesAndNewlines),
            !raw.isEmpty {
             let explicit = URL(fileURLWithPath: raw)
-            if isReadableRegularROM(explicit) {
-                return explicit
-            }
+            return isReadableRegularROM(explicit) ? explicit : nil
         }
 
         for name in bundleCandidateNames(for: targetCard) {
@@ -260,7 +258,7 @@ enum G5GraphicsROMDownloader {
 
         let delegate = HTTPSRedirectDelegate()
         var request = URLRequest(url: targetURL)
-        request.setValue("ClassicMac/5.2.1", forHTTPHeaderField: "User-Agent")
+        request.setValue("ClassicMac/5.2.5", forHTTPHeaderField: "User-Agent")
 
         let tempURL = destDir.appendingPathComponent(".\(resolvedDestination.lastPathComponent).part.\(UUID().uuidString)")
         defer { try? fm.removeItem(at: tempURL) }

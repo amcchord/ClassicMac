@@ -12,6 +12,8 @@ repository=https://github.com/cat7/qemu.git
 host="$(uname -s)"
 patches=(
     "$root/g5/classicmac-display-g5.patch"
+    "$root/g5/classicmac-g5-vga-resize.patch"
+    "$root/g5/classicmac-g5-ati-fixes.patch"
 )
 extra_cflags=-O2
 extra_configure_args=()

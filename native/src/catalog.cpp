@@ -856,7 +856,8 @@ QString cleanSummary(const QJsonObject &entry) {
 Model::Machine install(QJsonObject entry, const QString &parent,
                        const QString &name, std::atomic_bool &cancel,
                        const Progress &progress,
-                       const QString &targetFamily) {
+                       const QString &targetFamily,
+                       const QString &targetGraphicsCard) {
   const auto m = resolvedArchiveEntry(entry);
   if (!Model::supportedVersion(m["minimumAppVersion"].toString()))
     fail("Update ClassicMac to install this edition.");
@@ -987,6 +988,18 @@ Model::Machine install(QJsonObject entry, const QString &parent,
     }
   }
 
+  if (effectiveFamily == "powerMacG5" && !targetGraphicsCard.isEmpty()) {
+    if (targetGraphicsCard != "standard" &&
+        targetGraphicsCard != "atiRadeon9800" &&
+        targetGraphicsCard != "atiRadeon7000")
+      fail("Power Mac G5 does not support the selected graphics card.");
+    c["graphicsCard"] = targetGraphicsCard;
+    if (targetGraphicsCard == "atiRadeon9800")
+      c["g5GraphicsGLMode"] = "fast";
+    else
+      c.remove("g5GraphicsGLMode");
+  }
+
   Model::writeJSON(folder + "/config.json", Model::validate(c));
   Model::writeJSON(
       folder + "/template-info.json",
@@ -1003,10 +1016,13 @@ Model::Machine install(QJsonObject entry, const QString &parent,
 QString install(const QJsonObject &entry, const QString &name,
                 std::atomic_bool &cancel, Progress progress,
                 const QString &destinationDir,
-                const QString &targetFamily) {
+                const QString &targetFamily,
+                const QString &targetGraphicsCard) {
   const QString dest =
       destinationDir.isEmpty() ? Model::documents() : destinationDir;
-  return install(entry, dest, name, cancel, progress, targetFamily).folder;
+  return install(entry, dest, name, cancel, progress, targetFamily,
+                 targetGraphicsCard)
+      .folder;
 }
 static QString downloadVerifiedROMFile(const QStringList &urls,
                                        const QString &destPath,

@@ -196,14 +196,28 @@ final class GuestWindows: ObservableObject {
         return NSRect(x: visible.midX - size.width / 2, y: visible.maxY - size.height, width: size.width, height: size.height)
     }
 
-    /// Standard-card Power Macs and enhanced-video Quadras follow the window.
+    /// Standard-card Power Macs, OS X guests, G5 Radeon 9800, and enhanced-video Quadras follow the window.
+    static func followsWindow(for config: VMConfig) -> Bool {
+        switch config.machineFamily {
+        case .powerMacG4, .powerMacOSX:
+            return true
+        case .powerMacG5:
+            let card = QEMUManager.effectiveGraphicsCard(for: config)
+            if card == .atiRadeon7000 {
+                let rom = G5GraphicsROM.resolveROMURL(for: config)?.path ?? config.g5GraphicsROMPath
+                return rom?.isEmpty != false
+            }
+            return true
+        case .quadra800:
+            return config.useEnhancedFramebuffer
+        case .powerMac7500, .pippin:
+            return false
+        }
+    }
+
     func followsWindow(_ id: UUID) -> Bool {
         guard let config = VMStore.shared.vms.first(where: { $0.id == id }) else { return false }
-        switch config.machineFamily {
-        case .powerMacG4: return true
-        case .quadra800: return config.useEnhancedFramebuffer
-        case .powerMacOSX, .powerMacG5, .powerMac7500, .pippin: return false
-        }
+        return Self.followsWindow(for: config)
     }
 
     private func autoResizesGuest(_ id: UUID) -> Bool {
@@ -213,7 +227,9 @@ final class GuestWindows: ObservableObject {
     private func wantedGuestSize(for id: UUID, viewSize: CGSize) -> CGSize? {
         guard let config = VMStore.shared.vms.first(where: { $0.id == id }) else { return nil }
         var width = Int(viewSize.width)
-        if config.machineFamily == .powerMacG4 { width = width / 8 * 8 }
+        if config.machineFamily == .powerMacG4 || config.machineFamily == .powerMacOSX || config.machineFamily == .powerMacG5 {
+            width = width / 8 * 8
+        }
         var height = Int(viewSize.height)
         if QEMUManager.effectiveGraphicsCard(for: config) == .atiRadeon {
             (width, height) = ATIDisplay.windowSize(width: width, height: height)

@@ -99,6 +99,7 @@ enum MachineTemplateInstaller {
     static func installVerifiedArchive(_ archive: URL, machine: DownloadableMachine,
                                        name: String, in directory: URL,
                                        targetFamily: MachineFamily? = nil,
+                                       targetGraphicsCard: GraphicsCard? = nil,
                                        cancelled: () -> Bool = { false },
                                        progress: (Int64) -> Void = { _ in }) throws -> URL {
         try machine.validate()
@@ -184,6 +185,13 @@ enum MachineTemplateInstaller {
         )
         if let recommended {
             applyRecommendedSettings(recommended, to: &fresh)
+        }
+        if effectiveFamily == .powerMacG5, let requestedCard = targetGraphicsCard {
+            guard requestedCard == .standard || requestedCard.isG5Card else {
+                throw MachineDownloadError.unsafeArchive("Power Mac G5 does not support the selected graphics card.")
+            }
+            fresh.graphicsCard = requestedCard
+            fresh.g5GraphicsGLMode = requestedCard == .atiRadeon9800 ? .fast : nil
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

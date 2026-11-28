@@ -821,7 +821,8 @@ QStringList qemuArguments(const Machine &m, int port,
       << "-rtc" << osxRtcBase(m.folder + "/nvram.img")
       << "-drive" << "file=" + disk + ",format=raw,media=disk,index=0"
       << "-drive" << cd << "-boot" << (cdBoot ? "d" : "c")
-      << "-vga" << "std" << "-global" << "VGA.romfile="
+      << "-vga" << "std" << "-global" << "VGA.host-resize=on"
+      << "-global" << "VGA.romfile="
       << "-global" << "VGA.vgamem_mb=64"
       << "-global" << QString("VGA.xres=%1").arg(width)
       << "-global" << QString("VGA.yres=%1").arg(height)
@@ -833,10 +834,16 @@ QStringList qemuArguments(const Machine &m, int port,
       if (!osVersion.trimmed().startsWith(QStringLiteral("10.2")))
         a << "-global" << "via-pmu.osx-sleep=on";
     }
+    const QString trimmedVer = osVersion.trimmed();
+    const bool tabletInset = trimmedVer.startsWith(QStringLiteral("10.4")) ||
+                             trimmedVer.startsWith(QStringLiteral("10.5"));
     a << "-device" << "pci-ohci,id=osx-usb"
       << "-device" << "usb-kbd,bus=osx-usb.0"
-      << "-device" << (b("tabletInput") ? "usb-tablet,bus=osx-usb.0"
-                                       : "usb-mouse,bus=osx-usb.0")
+      << "-device"
+      << (b("tabletInput")
+              ? (tabletInset ? "usb-tablet,bus=osx-usb.0,macosx-compat=on"
+                             : "usb-tablet,bus=osx-usb.0")
+              : "usb-mouse,bus=osx-usb.0")
       << "-nic" << buildNicArg();
     return a;
   }
@@ -855,8 +862,9 @@ QStringList qemuArguments(const Machine &m, int port,
       } catch (...) {
       }
     }
-    const bool isLeopard =
-        osVersion.trimmed().startsWith(QStringLiteral("10.5"));
+    const QString trimmedVer = osVersion.trimmed();
+    const bool tabletInset = trimmedVer.startsWith(QStringLiteral("10.4")) ||
+                             trimmedVer.startsWith(QStringLiteral("10.5"));
     a << "-accel" << "tcg,tb-size=512"
       << "-M" << "mac99,via=pmu"
       << "-cpu" << "970fx"
@@ -884,12 +892,13 @@ QStringList qemuArguments(const Machine &m, int port,
         << QString("ati-vga,model=rv100,bus=pci.0,addr=0x10,agp=on,romfile=%1")
                .arg(opt(romPath));
     } else {
-      a << "-vga" << "std" << "-global" << "VGA.vgamem_mb=64"
+      a << "-vga" << "std" << "-global" << "VGA.host-resize=on"
+        << "-global" << "VGA.vgamem_mb=64"
         << "-g" << QString("%1x%2x32").arg(width).arg(height);
     }
     a << "-prom-env" << "output-device=ttya";
     if (b("tabletInput"))
-      a << "-device" << (isLeopard ? "usb-tablet,axis-inset=75" : "usb-tablet");
+      a << "-device" << (tabletInset ? "usb-tablet,axis-inset=75" : "usb-tablet");
     if (sharing) {
       QString tag = c.value("sharedVolumeName").toString("Shared Files");
       if (tag.contains(QRegularExpression("[\\x00-\\x1f]")))

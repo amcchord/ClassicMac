@@ -513,6 +513,10 @@ DriverStatusCmd( IOCommandID ioCommandID, IOCommandKind ioCommandKind, CntrlPara
 		status = noErr;
 		break;
 
+	case cscGetDDCBlock:
+		status = GraphicsCoreGetDDCBlock((VDDDCBlockRec *) genericPtr);
+		break;
+
 	case cscQemuVgaGetHostResize: {
 		/* Private selector for a task-time guest agent: report the current
 		 * host resize request and the (retargeted) mode ID to switch to,

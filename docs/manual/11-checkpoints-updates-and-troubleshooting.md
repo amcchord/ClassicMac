@@ -122,7 +122,7 @@ flowchart TD
 - **Expected startup behavior:** On `powerMacG4` with `graphicsCard: "atiRadeon"`, QEMU always starts at `640×480` (`ATIDisplay.startupSize`) and relies on `ClassicMacDisplay` / `ClassicMacDisplayInit` in `System Folder/Extensions` to switch to your chosen resolution (widths rounded down to a multiple of `8`, `640×480` up to `1920×1440`, refresh chosen from `75`/`60`/`50 Hz` staying `<= 162 MHz` pixel clock).
 - **CD boot override:** When **Boot from CD** is active, `effectiveGraphicsCard` temporarily forces `"standard"` VGA for installer compatibility. Turn off **Boot from CD** once installed.
 - **Recovery steps:**
-  1. Shut down the Mac, open **Get Info -> Display**, and switch **Graphics** back to **Standard**.
+  1. Shut down the Mac, open **Get Info -> General Information**, and switch **Graphics** back to **Standard**.
   2. If testing whether host OpenGL/Metal 3D is causing a crash while keeping ATI 2D modes, launch ClassicMac with `CLASSICMAC_ATI_3D=off` in the environment.
   3. Ensure your Mac OS 9 System Folder actually has Apple's ATI/QuickDraw 3D/OpenGL extensions installed (Library ATI images include them; custom installs need them or should remain on **Standard**).
 
@@ -134,11 +134,11 @@ flowchart TD
 
 ### 4. Mac OS X Tiger Shutdown Modal or Hung Guest
 
-- Unlike classic Mac OS (which responds directly to the ADB power key), Power Mac OS X (`powerMacOSX` and `powerMacG5`) is shut down cleanly by `OSXShutdownController` (macOS) / `Engine::shutdown` (Qt), which sends `ctrl-f2`, `down`, `end`, `up`, `ret`, visually verifies the Apple menu and confirmation dialog via frame differencing, and presses `ret`.
+- Unlike classic Mac OS (which responds directly to the ADB power key), Power Mac OS X (`powerMacOSX` and `powerMacG5`) is shut down cleanly by `OSXShutdownController` (macOS) / `Engine::shutdown` (Qt), which sends staggered `Ctrl+F2` + `Down` (falling back to clicking the Apple menu at `(22, 10)` if keyboard focus did not open it), types `shu` / `res` (with `End`+`Up` fallback for non-English installations), visually verifies the Apple menu and confirmation dialog against the pre-menu desktop frame, and presses `Return`.
 - If a modal dialog, screensaver, custom menu modifier, or non-standard layout blocks visual detection, ClassicMac shows *"Couldn't Shut Down ... Automatically"*. Open the guest window and choose **Apple -> Shut Down…** manually, or choose **Shut Down -> Force Stop** if the guest is genuinely frozen. (Force Stop marks `.session-state.json` `clean: false` and triggers a `Pre-recovery backup` before the next start if checkpoints exist.)
 - **Power Mac G5 specific notes:**
   - **Mac OS X 10.3 Panther CPU limit:** 10.3.x SMP hangs with more than 2 virtual CPUs; keep **CPUs** at `1` or `2` (`cpuCount <= 2`) when booting Panther on a G5.
-  - **ATI Radeon 9800 / 7000 ROM:** Unlike Power Mac G4 R100 (which boots ROMless via OpenBIOS), G5 Radeon 9800 and 7000 require supplying a Mac FCode card ROM path in **Get Info -> Display** (`g5GraphicsROMPath`). Without a ROM path, preflight blocks launch so the guest will not start to a blank screen.
+  - **ATI Radeon 9800 / 7000 ROM:** Unlike Power Mac G4 R100 (which boots ROMless via OpenBIOS), G5 Radeon 9800 and 7000 require supplying a Mac FCode card ROM path in **Get Info -> General Information** (`g5GraphicsROMPath`). Without a ROM path, ClassicMac prompts to download or select one before starting.
   - **G5 memory >= 2 GB:** `qemu-system-ppc64` automatically maps RAM above `2 GB` at `4 GB` matching real U3 G5 hardware, and initializes blank `0xFF` `nvram.img` on first boot (no strict G4 `OSXNVRAM` validation required).
 
 ### 5. Shared Folder Missing Files or Corrupted Classic Mac Apps

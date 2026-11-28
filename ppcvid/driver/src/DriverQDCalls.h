@@ -44,5 +44,6 @@ OSStatus	GraphicsCoreRetrieveGammaTable(VDRetrieveGammaRec *gammaRec);
 OSStatus	GraphicsCoreSupportsHardwareCursor(VDSupportsHardwareCursorRec *hwCursRec);
 OSStatus	GraphicsCoreGetHardwareCursorDrawState(VDHardwareCursorDrawStateRec *hwCursDStateRec);
 OSStatus	GraphicsCoreGetPowerState(VDPowerStateRec * powerStateRec);
+OSStatus	GraphicsCoreGetDDCBlock(VDDDCBlockRec *ddcRec);
 
 #endif /* DRIVER_QD_CALLS */

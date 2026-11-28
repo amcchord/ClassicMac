@@ -91,6 +91,7 @@ final class GuestScreenNSView: NSView {
     var onCaptureChanged: ((Bool) -> Void)?
 
     private let imageLayer = CALayer()
+    private let cursorLayer = CALayer()
     private nonisolated(unsafe) var displayLinkRef: CADisplayLink?
     private var lastPresentedGeneration: UInt64 = 0
     private var lastCursorScale: CGFloat = 0
@@ -107,6 +108,10 @@ final class GuestScreenNSView: NSView {
     private var button2Down = false
     private var rightButtonAsControl = false
     private var relative = false
+    private var cursorImage: CGImage?
+    private var cursorHotSpot = CGPoint.zero
+    private var cursorPosition = CGPoint.zero
+    private var hasCursorPosition = false
     private var guestCursor: NSCursor?
     private var cursorVisible = true
 
@@ -115,6 +120,8 @@ final class GuestScreenNSView: NSView {
     var currentScale: CGFloat { scale }
     var currentImageRect: CGRect { imageRect }
     var currentGuestCursor: NSCursor? { guestCursor }
+    var currentCursorLayerFrame: CGRect { cursorLayer.frame }
+    var isCursorLayerHidden: Bool { cursorLayer.isHidden }
     var hasActiveMouseButtons: Bool { button0Down || button1Down || button2Down || rightButtonAsControl }
     var isMouseCaptured: Bool { captured }
 
@@ -145,6 +152,12 @@ final class GuestScreenNSView: NSView {
         imageLayer.minificationFilter = .trilinear
         imageLayer.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
         layer?.addSublayer(imageLayer)
+        cursorLayer.contentsGravity = .resize
+        cursorLayer.magnificationFilter = .nearest
+        cursorLayer.minificationFilter = .trilinear
+        cursorLayer.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull(), "hidden": NSNull()]
+        cursorLayer.isHidden = true
+        layer?.addSublayer(cursorLayer)
         bindState()
     }
 
@@ -181,12 +194,33 @@ final class GuestScreenNSView: NSView {
         }.store(in: &subscriptions)
         Publishers.CombineLatest3(state.$cursorImage, state.$cursorHotSpot, state.$cursorVisible)
             .sink { [weak self] image, hot, visible in
-                self?.cursorVisible = visible
-                self?.updateGuestCursor(image, hotSpot: hot)
+                guard let self else { return }
+                let hadPosition = self.hasCursorPosition
+                self.cursorImage = image
+                self.cursorHotSpot = hot
+                self.cursorVisible = visible
+                self.updateCursorLayer()
+                if !hadPosition {
+                    self.updateGuestCursor(image, hotSpot: hot)
+                }
+            }.store(in: &subscriptions)
+        Publishers.CombineLatest(state.$cursorPosition, state.$hasCursorPosition)
+            .sink { [weak self] position, hasPosition in
+                guard let self else { return }
+                let changedMode = self.hasCursorPosition != hasPosition
+                self.cursorPosition = position
+                self.hasCursorPosition = hasPosition
+                self.updateCursorLayer()
+                if changedMode {
+                    self.window?.invalidateCursorRects(for: self)
+                }
             }.store(in: &subscriptions)
         state.$bootCount.sink { [weak self] _ in
-            self?.lastPresentedGeneration = 0
-            self?.imageLayer.contents = nil
+            guard let self else { return }
+            self.lastPresentedGeneration = 0
+            self.imageLayer.contents = nil
+            self.cursorLayer.contents = nil
+            self.cursorLayer.isHidden = true
         }.store(in: &subscriptions)
     }
 
@@ -305,6 +339,7 @@ final class GuestScreenNSView: NSView {
         guard surfaceSize.width > 0, surfaceSize.height > 0 else {
             imageRect = .zero
             imageLayer.frame = bounds
+            updateCursorLayer()
             return
         }
         let viewport = enclosingScrollView?.contentView.bounds.size ?? bounds.size
@@ -318,8 +353,9 @@ final class GuestScreenNSView: NSView {
         CATransaction.setDisableActions(true)
         imageLayer.frame = imageRect
         CATransaction.commit()
+        updateCursorLayer()
         window?.invalidateCursorRects(for: self)
-        if scale != lastCursorScale {
+        if !hasCursorPosition, scale != lastCursorScale {
             updateGuestCursor(session.state.cursorImage, hotSpot: session.state.cursorHotSpot)
         }
     }
@@ -352,8 +388,31 @@ final class GuestScreenNSView: NSView {
         window?.invalidateCursorRects(for: self)
     }
 
+    private func updateCursorLayer() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if hasCursorPosition, cursorVisible, let image = cursorImage, !imageRect.isEmpty, scale > 0 {
+            cursorLayer.contents = image
+            cursorLayer.magnificationFilter = (scaleMode == .fit && scale != floor(scale)) ? .linear : .nearest
+            cursorLayer.frame = CGRect(
+                x: imageRect.minX + (cursorPosition.x - cursorHotSpot.x) * scale,
+                y: imageRect.minY + (cursorPosition.y - cursorHotSpot.y) * scale,
+                width: CGFloat(image.width) * scale,
+                height: CGFloat(image.height) * scale
+            )
+            cursorLayer.isHidden = false
+        } else {
+            cursorLayer.isHidden = true
+        }
+        CATransaction.commit()
+    }
+
     override func resetCursorRects() {
         guard !imageRect.isEmpty else { return }
+        if hasCursorPosition {
+            addCursorRect(imageRect, cursor: Self.invisibleCursor)
+            return
+        }
         // ATI draws its own cursor into the screen: hide the Mac's arrow then.
         let cursor = cursorVisible ? (guestCursor ?? Self.invisibleCursor) : Self.invisibleCursor
         addCursorRect(imageRect, cursor: cursor)

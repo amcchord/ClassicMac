@@ -378,6 +378,7 @@ static void QemuVga_PollHostResize(void)
 
 	GLOBAL.hostPendingMode = id;
 	GLOBAL.hostPendingTicks = 0;
+	GLOBAL.edidSeq++;
 	if (GLOBAL.qdConnectInterrupt)
 		VSLDoInterruptService(GLOBAL.qdConnectInterrupt);
 }
@@ -397,6 +398,42 @@ static InterruptMemberNumber PCIInterruptHandler(InterruptSetMember ISTmember,
 	return kIsrIsComplete;
 }
 #endif
+
+static InterruptMemberNumber PCIResizeInterruptHandler(InterruptSetMember ISTmember,
+													   void *refCon, UInt32 theIntCount)
+{
+	UInt32 reg, serial, width, height, id;
+
+	reg = ExtReadL(QEMU_EXT_REG_RESIZE_IRQ);
+	if (!(reg & 1))
+		return kIsrIsNotComplete;
+	/* Acknowledge bit 0 (write-1-to-clear) and keep bit 1 (IRQ enable) set. */
+	ExtWriteL(QEMU_EXT_REG_RESIZE_IRQ, 3);
+
+	if (!GLOBAL.hostResizeAvail || !GLOBAL.isOpen)
+		return kIsrIsComplete;
+
+	serial = ExtReadL(QEMU_EXT_REG_REQ_SERIAL);
+	if (serial == GLOBAL.lastReqSerial)
+		return kIsrIsComplete;
+
+	width = ExtReadL(QEMU_EXT_REG_REQ_WIDTH);
+	height = ExtReadL(QEMU_EXT_REG_REQ_HEIGHT);
+	GLOBAL.lastReqSerial = serial;
+	if (width == 0 || height == 0)
+		return kIsrIsComplete;
+
+	id = QemuVga_PrepareHostModeSwitch(width, height);
+	if (id == 0)
+		return kIsrIsComplete;
+
+	GLOBAL.hostPendingMode = id;
+	GLOBAL.hostPendingTicks = 0;
+	GLOBAL.edidSeq++;
+	if (GLOBAL.qdConnectInterrupt)
+		VSLDoInterruptService(GLOBAL.qdConnectInterrupt);
+	return kIsrIsComplete;
+}
 
 
 OSStatus QemuVga_Init(void)
@@ -453,6 +490,14 @@ OSStatus QemuVga_Init(void)
 		(GLOBAL.boardRegMappedSize >= 0x600 + QEMU_EXT_SIZE_CURSOR) &&
 		(ExtReadL(QEMU_EXT_REG_SIZE) >= QEMU_EXT_SIZE_CURSOR) &&
 		((ExtReadL(QEMU_EXT_REG_FEATURES) & QEMU_EXT_FEATURE_GAMMA_LUT) != 0);
+	GLOBAL.hostResizeIRQAvail =
+		GLOBAL.hostResizeAvail &&
+		(GLOBAL.boardRegMappedSize >= 0x600 + QEMU_EXT_SIZE_RESIZE_IRQ) &&
+		(ExtReadL(QEMU_EXT_REG_SIZE) >= QEMU_EXT_SIZE_RESIZE_IRQ) &&
+		(GLOBAL.boardRegMappedSize >= 0x600 + QEMU_EXT_SIZE_FEATURES) &&
+		((ExtReadL(QEMU_EXT_REG_FEATURES) & QEMU_EXT_FEATURE_RESIZE_IRQ) != 0);
+	GLOBAL.hasPCIInterrupt = false;
+	GLOBAL.hasResizePCIInterrupt = false;
 	GLOBAL.cursorSet = false;
 	GLOBAL.cursorVisible = false;
 	GLOBAL.cursorX = 0;
@@ -527,9 +572,15 @@ OSStatus QemuVga_Open(void)
 
 		if (GLOBAL.hasTimer)
 			lprintf("Using timer to simulate VBL.\n");	
-		else
+		else {
 			lprintf("No timer service (OS X ?), VBL not registered.\n");	
-
+			if (GLOBAL.hostResizeIRQAvail &&
+				SetupPCIInterrupt(&GLOBAL.deviceEntry, &GLOBAL.irqInfo,
+								  PCIResizeInterruptHandler, NULL) == noErr) {
+				GLOBAL.hasResizePCIInterrupt = true;
+				lprintf("Host resize registered using PCI interrupt.\n");
+			}
+		}
 	}
 
 	/* Create VBL if we have a PCI interrupt or timer works */
@@ -538,9 +589,13 @@ OSStatus QemuVga_Open(void)
 
 	/* Connect-change service used to make the Display Manager re-probe us
 	 * when the host window is resized (needs the timer/IRQ to poll). */
-	if (GLOBAL.hostResizeAvail && (GLOBAL.hasPCIInterrupt || GLOBAL.hasTimer))
+	if (GLOBAL.hostResizeAvail &&
+		(GLOBAL.hasPCIInterrupt || GLOBAL.hasTimer || GLOBAL.hasResizePCIInterrupt))
 		VSLNewInterruptService(&GLOBAL.deviceEntry, kFBConnectInterruptServiceType,
 							   &GLOBAL.qdConnectInterrupt);
+
+	if (GLOBAL.hasResizePCIInterrupt)
+		QemuVga_EnableInterrupts();
 
 	return noErr;
 }
@@ -579,6 +634,9 @@ void QemuVga_EnableInterrupts(void)
 	else if (GLOBAL.hasPCIInterrupt) {
 		GLOBAL.irqInfo.enableFunction(GLOBAL.irqInfo.interruptSetMember, GLOBAL.irqInfo.refCon);
 		ExtWriteL(2, 3);
+	} else if (GLOBAL.hasResizePCIInterrupt) {
+		GLOBAL.irqInfo.enableFunction(GLOBAL.irqInfo.interruptSetMember, GLOBAL.irqInfo.refCon);
+		ExtWriteL(QEMU_EXT_REG_RESIZE_IRQ, 3);
 	}
 }
 
@@ -591,6 +649,9 @@ void QemuVga_DisableInterrupts(void)
 		CancelTimer(GLOBAL.VBLTimerID, &remaining);
 	else if (GLOBAL.hasPCIInterrupt) {
 		ExtWriteL(2, 1);
+		GLOBAL.irqInfo.disableFunction(GLOBAL.irqInfo.interruptSetMember, GLOBAL.irqInfo.refCon);
+	} else if (GLOBAL.hasResizePCIInterrupt) {
+		ExtWriteL(QEMU_EXT_REG_RESIZE_IRQ, 1);
 		GLOBAL.irqInfo.disableFunction(GLOBAL.irqInfo.interruptSetMember, GLOBAL.irqInfo.refCon);
 	}
 }

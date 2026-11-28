@@ -406,7 +406,7 @@ enum PippinGameCatalog {
             try Task.checkCancellation()
             do {
                 var request = URLRequest(url: feed.url)
-                request.setValue("ClassicMac/5.2.1", forHTTPHeaderField: "User-Agent")
+                request.setValue("ClassicMac/5.2.5", forHTTPHeaderField: "User-Agent")
                 let (data, response) = try await activeSession.data(for: request)
                 guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                     throw PippinError.downloadFailed("Archive.org returned an unexpected status.")
@@ -561,7 +561,7 @@ enum PippinGameDownloader {
         onPhase(.connecting)
         let delegate = HTTPSRedirectDelegate()
         var request = URLRequest(url: url)
-        request.setValue("ClassicMac/5.2.1", forHTTPHeaderField: "User-Agent")
+        request.setValue("ClassicMac/5.2.5", forHTTPHeaderField: "User-Agent")
         if existingOffset > 0 {
             request.setValue("bytes=\(existingOffset)-", forHTTPHeaderField: "Range")
         }

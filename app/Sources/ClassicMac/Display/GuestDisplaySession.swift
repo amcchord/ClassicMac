@@ -28,6 +28,8 @@ final class GuestDisplayState: ObservableObject {
     @Published var pointerRelative = false
     @Published var cursorImage: CGImage?
     @Published var cursorHotSpot = CGPoint.zero
+    @Published var cursorPosition = CGPoint.zero
+    @Published var hasCursorPosition = false
     @Published var cursorVisible = true
     /// Bumped on every new guest connection (each start or restart).
     @Published var bootCount = 0
@@ -195,6 +197,8 @@ final class GuestDisplaySession: @unchecked Sendable {
             state.cursorVisible = true
             state.cursorImage = nil
             state.cursorHotSpot = .zero
+            state.cursorPosition = .zero
+            state.hasCursorPosition = false
         }
     }
 
@@ -294,6 +298,8 @@ final class GuestDisplaySession: @unchecked Sendable {
                 state.cursorVisible = true
                 state.cursorImage = nil
                 state.cursorHotSpot = .zero
+                state.cursorPosition = .zero
+                state.hasCursorPosition = false
                 state.bootCount += 1
             }
         case .surface:
@@ -371,8 +377,14 @@ final class GuestDisplaySession: @unchecked Sendable {
             }
         case .mouse:
             guard p.count >= 12 else { return }
+            let x = Int(Int32(bitPattern: read32(p, 0)))
+            let y = Int(Int32(bitPattern: read32(p, 4)))
             let visible = read32(p, 8) != 0
-            Task { @MainActor [state] in state.cursorVisible = visible }
+            Task { @MainActor [state] in
+                state.cursorPosition = CGPoint(x: x, y: y)
+                state.hasCursorPosition = true
+                state.cursorVisible = visible
+            }
         default:
             break
         }

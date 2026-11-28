@@ -68,6 +68,7 @@
 #define QEMU_EXT_FEATURE_PACKED_LOWBPP   0x1
 #define QEMU_EXT_FEATURE_HARDWARE_CURSOR 0x2
 #define QEMU_EXT_FEATURE_GAMMA_LUT       0x4
+#define QEMU_EXT_FEATURE_RESIZE_IRQ      0x8
 
 /* Host-composited 16x16 ARGB cursor registers. */
 #define QEMU_EXT_REG_CURSOR_WIDTH        0x6
@@ -84,6 +85,8 @@
 #define QEMU_EXT_REG_GAMMA_VALUE         0xf
 #define QEMU_EXT_REG_GAMMA_COMMAND       0x10
 #define QEMU_EXT_GAMMA_APPLY             0x1
+#define QEMU_EXT_REG_RESIZE_IRQ          0x11
+#define QEMU_EXT_SIZE_RESIZE_IRQ         (18 * 4)
 #define QEMU_EXT_CURSOR_DATA_REG         (0x100 / 4)
 #define QEMU_EXT_CURSOR_WIDTH            16
 #define QEMU_EXT_CURSOR_HEIGHT           16

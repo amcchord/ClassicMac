@@ -290,7 +290,8 @@ QJsonArray App::loadCatalog() {
 
 Model::Machine App::install(QJsonObject entry, const QString &name,
                             const QString &destination,
-                            const QString &targetFamily) {
+                            const QString &targetFamily,
+                            const QString &targetGraphicsCard) {
   const auto target = destination.isEmpty() ? Model::documents() : destination;
   auto owner = QApplication::activeWindow();
   const auto title = name.isEmpty() ? Library::displayTitle(entry) : name;
@@ -301,7 +302,7 @@ Model::Machine App::install(QJsonObject entry, const QString &name,
       owner ? owner : this, cachedComplete ? "Create Mac" : "Download Mac", title,
       [=](std::atomic_bool &cancel, Library::Progress progress) {
         return Library::install(entry, target, name, cancel, progress,
-                                targetFamily);
+                                targetFamily, targetGraphicsCard);
       },
       true, cachedComplete);
   registerMachine(machine);
@@ -423,6 +424,16 @@ void App::showLibrary() {
   modelChoice->addItem("Power Mac G5 (970FX)", "powerMacG5");
   modelRow->addWidget(modelCaption);
   modelRow->addWidget(modelChoice, 1);
+  auto graphicsRow = new QHBoxLayout;
+  graphicsRow->setSpacing(8);
+  auto graphicsCaption = label("Graphics:", content, "small");
+  auto graphicsChoice = new PCombo(content);
+  graphicsChoice->setObjectName("libraryG5GraphicsChoice");
+  graphicsChoice->addItem("Standard (64 MB VGA)", "standard");
+  graphicsChoice->addItem("ATI Radeon 9800 (AGP)", "atiRadeon9800");
+  graphicsChoice->addItem("ATI Radeon 7000 (AGP)", "atiRadeon7000");
+  graphicsRow->addWidget(graphicsCaption);
+  graphicsRow->addWidget(graphicsChoice, 1);
   auto saveRow = new QHBoxLayout;
   saveRow->setSpacing(8);
   auto saveCaption = label("Save in:", content, "small");
@@ -445,6 +456,7 @@ void App::showLibrary() {
   detail->addWidget(nameCaption);
   detail->addWidget(name);
   detail->addLayout(modelRow);
+  detail->addLayout(graphicsRow);
   detail->addLayout(saveRow);
   detail->addWidget(diskHint);
   detail->addStretch();
@@ -504,12 +516,20 @@ void App::showLibrary() {
     const bool available = exists && compatible(entry);
     name->setVisible(available);
     nameCaption->setVisible(available);
+    const QString entryFamily = entry.value("machineFamily").toString();
     const bool allowG5Choice =
         available &&
-        entry.value("machineFamily").toString() == QLatin1String("powerMacOSX") &&
+        entryFamily == QLatin1String("powerMacOSX") &&
         Model::supportsG5OS(entry["osVersion"].toString());
     modelCaption->setVisible(allowG5Choice);
     modelChoice->setVisible(allowG5Choice);
+    const bool targetsG5 =
+        available && (entryFamily == QLatin1String("powerMacG5") ||
+                      (allowG5Choice &&
+                       modelChoice->currentData().toString() ==
+                           QLatin1String("powerMacG5")));
+    graphicsCaption->setVisible(targetsG5);
+    graphicsChoice->setVisible(targetsG5);
     saveCaption->setVisible(available);
     saveLocation->setVisible(available);
     chooseFolder->setVisible(available);
@@ -540,6 +560,7 @@ void App::showLibrary() {
     if (detailID != entry["id"].toString()) {
       name->setText(display);
       modelChoice->setCurrentIndex(0);
+      graphicsChoice->setCurrentIndex(0);
     }
     detailID = entry["id"].toString();
     updateActionButtons();
@@ -610,6 +631,16 @@ void App::showLibrary() {
   };
   connect(editions, &QListWidget::currentRowChanged, &d,
           [&](int) { updateDetails(); });
+  connect(modelChoice, qOverload<int>(&QComboBox::currentIndexChanged), &d,
+          [&](int) {
+            const bool g5 =
+                modelChoice->currentData().toString() ==
+                QLatin1String("powerMacG5");
+            if (!g5)
+              graphicsChoice->setCurrentIndex(0);
+            graphicsCaption->setVisible(g5);
+            graphicsChoice->setVisible(g5);
+          });
   connect(search, &QLineEdit::textChanged, &d,
           [&](const QString &) { rebuild(); });
   connect(filter, qOverload<int>(&QComboBox::currentIndexChanged), &d,
@@ -657,8 +688,12 @@ void App::showLibrary() {
       const QString chosenModel =
           (modelChoice->isVisible() ? modelChoice->currentData().toString()
                                     : QString());
-      const auto machine =
-          install(entry, machineName, saveFolder, chosenModel);
+      const QString chosenGraphics =
+          (graphicsChoice->isVisible()
+               ? graphicsChoice->currentData().toString()
+               : QString());
+      const auto machine = install(entry, machineName, saveFolder, chosenModel,
+                                   chosenGraphics);
       readyMachineID = machine.id();
       readyEditionID = entry["id"].toString();
       readyName = machine.name();

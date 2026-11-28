@@ -71,11 +71,42 @@ final class QEMURunnerArgumentTests: XCTestCase {
         let tiger = VMConfig(name: "Tiger", machineFamily: .powerMacOSX, bootFromCD: false, bundleURL: root)
         let tigerArgs = QEMUManager.buildArguments(for: tiger)
         let globals = optionValues("-global", in: tigerArgs)
+        XCTAssertTrue(globals.contains("VGA.host-resize=on"))
         XCTAssertTrue(globals.contains("screamer.osx-codec=on"))
+        XCTAssertTrue(GuestWindows.followsWindow(for: tiger))
         XCTAssertTrue(globals.contains("screamer.dma-lead-us=0"))
         XCTAssertTrue(globals.contains("via-pmu.osx-sleep=on"))
+        XCTAssertTrue(optionValues("-device", in: tigerArgs).contains("usb-tablet,bus=osx-usb.0"))
         XCTAssertTrue(optionValues("-rtc", in: tigerArgs).first?.hasPrefix("base=") == true)
         XCTAssertNotEqual(optionValues("-rtc", in: tigerArgs).first, "base=utc")
+
+        // Tiger 10.4.11 & Leopard 10.5 enable macosx-compat=on on G4 OS X tablet
+        let tiger104 = DownloadableMachine(
+            id: "osx-10.4", name: "Mac OS X 10.4", summary: "Tiger",
+            osVersion: "10.4.11", minimumAppVersion: "4.8.0",
+            archiveURL: URL(string: "https://example.com/tiger.tar.gz")!,
+            archiveBytes: 100, installedBytes: 1000,
+            sha256: String(repeating: "a", count: 64),
+            machineFamily: .powerMacOSX
+        )
+        try JSONEncoder().encode(VMTemplateMetadata(machine: tiger104))
+            .write(to: root.appendingPathComponent(VMTemplateMetadata.fileName))
+        let tiger104Args = QEMUManager.buildArguments(for: tiger)
+        XCTAssertTrue(optionValues("-device", in: tiger104Args).contains("usb-tablet,bus=osx-usb.0,macosx-compat=on"))
+
+        // Panther 10.3.9 keeps plain usb-tablet without macosx-compat
+        let pantherMachine = DownloadableMachine(
+            id: "osx-10.3", name: "Mac OS X 10.3", summary: "Panther",
+            osVersion: "10.3.9", minimumAppVersion: "4.8.0",
+            archiveURL: URL(string: "https://example.com/panther.tar.gz")!,
+            archiveBytes: 100, installedBytes: 1000,
+            sha256: String(repeating: "a", count: 64),
+            machineFamily: .powerMacOSX
+        )
+        try JSONEncoder().encode(VMTemplateMetadata(machine: pantherMachine))
+            .write(to: root.appendingPathComponent(VMTemplateMetadata.fileName))
+        let pantherArgs = QEMUManager.buildArguments(for: tiger)
+        XCTAssertTrue(optionValues("-device", in: pantherArgs).contains("usb-tablet,bus=osx-usb.0"))
 
         // Jaguar 10.2 omits via-pmu.osx-sleep=on
         let jaguarMachine = DownloadableMachine(

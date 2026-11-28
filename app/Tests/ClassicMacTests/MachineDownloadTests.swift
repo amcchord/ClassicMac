@@ -1054,6 +1054,41 @@ final class MachineDownloadTests: XCTestCase {
             physicalMemory: 8 * 1_073_741_824
         )
         XCTAssertEqual(osxConfig.ramMB, 256)
+
+        // G5 installation preserves selected graphics card and Radeon 9800 GL mode.
+        let tigerSource = VMConfig(name: "Tiger", machineFamily: .powerMacOSX, ramMB: 1024)
+        let tigerConfigData = try JSONEncoder().encode(tigerSource)
+        let tigerArchive = try makeArchive([
+            Entry("config.json", data: tigerConfigData),
+            Entry("disk.img", data: Data(repeating: 0, count: 512)),
+            Entry("nvram.img", data: Data(repeating: 0xFF, count: OSXNVRAM.byteCount)),
+        ])
+        let tigerBytes = try Data(contentsOf: tigerArchive)
+        let tigerMachine = DownloadableMachine(
+            id: "tiger-g5-gfx-v1", name: "Tiger", summary: "Tiger", osVersion: "10.4.11",
+            minimumAppVersion: "5.0.1", archiveURL: source,
+            archiveBytes: Int64(tigerBytes.count),
+            installedBytes: Int64(tigerConfigData.count + 512 + OSXNVRAM.byteCount),
+            sha256: SHA256.hash(data: tigerBytes).map { String(format: "%02x", $0) }.joined(),
+            machineFamily: .powerMacOSX
+        )
+        let g5Bundle9800 = try MachineTemplateInstaller.installVerifiedArchive(
+            tigerArchive, machine: tigerMachine, name: "Tiger G5 9800", in: directory,
+            targetFamily: .powerMacG5, targetGraphicsCard: .atiRadeon9800
+        )
+        let g5Config9800 = try JSONDecoder().decode(VMConfig.self, from: Data(contentsOf: g5Bundle9800.appendingPathComponent("config.json")))
+        XCTAssertEqual(g5Config9800.machineFamily, .powerMacG5)
+        XCTAssertEqual(g5Config9800.graphicsCard, .atiRadeon9800)
+        XCTAssertEqual(g5Config9800.g5GraphicsGLMode, .fast)
+
+        let g5Bundle7000 = try MachineTemplateInstaller.installVerifiedArchive(
+            tigerArchive, machine: tigerMachine, name: "Tiger G5 7000", in: directory,
+            targetFamily: .powerMacG5, targetGraphicsCard: .atiRadeon7000
+        )
+        let g5Config7000 = try JSONDecoder().decode(VMConfig.self, from: Data(contentsOf: g5Bundle7000.appendingPathComponent("config.json")))
+        XCTAssertEqual(g5Config7000.machineFamily, .powerMacG5)
+        XCTAssertEqual(g5Config7000.graphicsCard, .atiRadeon7000)
+        XCTAssertNil(g5Config7000.g5GraphicsGLMode)
     }
 
     func testTransferMeterSlidingWindowResumeAndFormatting() {

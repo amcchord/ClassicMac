@@ -18,11 +18,13 @@ bool supportsSparse(const QString &dir);
 Model::Machine install(QJsonObject entry, const QString &parent,
                        const QString &name, std::atomic_bool &cancel,
                        const Progress &progress,
-                       const QString &targetFamily = {});
+                       const QString &targetFamily = {},
+                       const QString &targetGraphicsCard = {});
 QString install(const QJsonObject &entry, const QString &name,
                 std::atomic_bool &cancel, Progress progress,
                 const QString &destinationDir = {},
-                const QString &targetFamily = {});
+                const QString &targetFamily = {},
+                const QString &targetGraphicsCard = {});
 QString downloadPippinROM(std::atomic_bool &cancel, const Progress &progress);
 QString downloadG5GraphicsROM(const QString &card, std::atomic_bool &cancel,
                               const Progress &progress);

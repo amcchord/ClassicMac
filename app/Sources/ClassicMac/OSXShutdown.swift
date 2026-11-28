@@ -454,13 +454,26 @@ enum OSXShutdownController {
         var unpause: @Sendable () -> Bool
         var captureFrame: @Sendable () async -> OSXShutdownDetector.RGBFrame?
         var sleepMillis: @Sendable (UInt64) async -> Void
+        var sendKeyEvent: (@Sendable (String, Bool) async -> Bool)? = nil
+        var movePointer: (@Sendable (Int, Int) async -> Bool)? = nil
+        var clickAt: (@Sendable (Int, Int) async -> Bool)? = nil
+
+        private static let qcodeMap: [String: UInt32] = [
+            "ctrl": 5, "f2": 63, "down": 101, "up": 100, "end": 98,
+            "esc": 8, "ret": 35, "s": 37, "h": 41, "u": 29, "r": 26, "e": 25,
+        ]
 
         static func qemu(
             vmID: UUID,
             socketPath: String,
             sessionProvider: @escaping @Sendable () async -> GuestDisplaySession?
         ) -> Transport {
-            Transport(
+            @Sendable func connectedSession() async -> GuestDisplaySession? {
+                guard let session = await sessionProvider() else { return nil }
+                let connected = await MainActor.run { session.state.connected }
+                return connected ? session : nil
+            }
+            return Transport(
                 sendKey: { key in
                     HMPClient.send("sendkey \(key)", socketPath: socketPath)
                 },
@@ -484,6 +497,28 @@ enum OSXShutdownController {
                 },
                 sleepMillis: { ms in
                     try? await Task.sleep(nanoseconds: ms * 1_000_000)
+                },
+                sendKeyEvent: { keyName, down in
+                    guard let session = await connectedSession(),
+                          let qcode = qcodeMap[keyName] else {
+                        return false
+                    }
+                    session.key(qcode, down: down)
+                    return true
+                },
+                movePointer: { x, y in
+                    guard let session = await connectedSession() else { return false }
+                    session.pointer(x: x, y: y)
+                    return true
+                },
+                clickAt: { x, y in
+                    guard let session = await connectedSession() else { return false }
+                    session.pointer(x: x, y: y)
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    session.button(0, down: true)
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    session.button(0, down: false)
+                    return true
                 }
             )
         }
@@ -494,75 +529,189 @@ enum OSXShutdownController {
         wasPaused: Bool,
         transport: Transport
     ) async -> Outcome {
+        func tapKey(_ name: String) async -> Bool {
+            if let sendKeyEvent = transport.sendKeyEvent, await sendKeyEvent(name, true) {
+                await transport.sleepMillis(60)
+                _ = await sendKeyEvent(name, false)
+                return true
+            }
+            return transport.sendKey("\(name) 100")
+        }
+
         if wasPaused {
             _ = transport.unpause()
-            await transport.sleepMillis(100)
+            await transport.sleepMillis(150)
         }
 
         guard let before = await transport.captureFrame(), before.isValid else {
             return .unverified("Could not capture the Mac OS X screen before shutting down.")
         }
 
-        guard transport.sendKey("ctrl-f2 100"),
-              transport.sendKey("down 100") else {
-            return .monitorFailed
+        if let movePointer = transport.movePointer {
+            _ = await movePointer(before.width / 2, before.height / 2)
+            await transport.sleepMillis(100)
         }
-        await transport.sleepMillis(250)
 
-        guard let menuFrame = await transport.captureFrame(),
-              OSXShutdownDetector.detectMenuOpened(
+        // Attempt 1: Ctrl+F2 (staggered modifiers over Display socket when connected) + Down.
+        if let sendKeyEvent = transport.sendKeyEvent, await sendKeyEvent("ctrl", true) {
+            await transport.sleepMillis(60)
+            guard await sendKeyEvent("f2", true) else { return .monitorFailed }
+            await transport.sleepMillis(80)
+            _ = await sendKeyEvent("f2", false)
+            await transport.sleepMillis(60)
+            _ = await sendKeyEvent("ctrl", false)
+            await transport.sleepMillis(200)
+            guard await tapKey("down") else { return .monitorFailed }
+        } else {
+            guard transport.sendKey("ctrl-f2 100") else { return .monitorFailed }
+            await transport.sleepMillis(200)
+            guard transport.sendKey("down 100") else { return .monitorFailed }
+        }
+
+        var menuFrame: OSXShutdownDetector.RGBFrame?
+        for _ in 0..<10 {
+            await transport.sleepMillis(250)
+            if let current = await transport.captureFrame(),
+               OSXShutdownDetector.detectMenuOpened(
                 width: before.width,
                 height: before.height,
                 before: before.rgb,
-                current: menuFrame.rgb
-              ) else {
+                current: current.rgb
+               ) {
+                menuFrame = current
+                break
+            }
+        }
+
+        // Attempt 2: click the Apple menu icon when keyboard focus didn't open it;
+        // otherwise retry Ctrl+F2 + Down.
+        if menuFrame == nil {
+            guard await tapKey("esc") else { return .monitorFailed }
+            await transport.sleepMillis(150)
+            var retried = false
+            if let clickAt = transport.clickAt, await clickAt(22, 10) {
+                retried = true
+                await transport.sleepMillis(500)
+                if let movePointer = transport.movePointer {
+                    _ = await movePointer(before.width / 2, before.height / 2)
+                }
+            } else if transport.clickAt == nil {
+                retried = true
+                if let sendKeyEvent = transport.sendKeyEvent, await sendKeyEvent("ctrl", true) {
+                    await transport.sleepMillis(60)
+                    guard await sendKeyEvent("f2", true) else { return .monitorFailed }
+                    await transport.sleepMillis(80)
+                    _ = await sendKeyEvent("f2", false)
+                    await transport.sleepMillis(60)
+                    _ = await sendKeyEvent("ctrl", false)
+                    await transport.sleepMillis(200)
+                    guard await tapKey("down") else { return .monitorFailed }
+                } else {
+                    guard transport.sendKey("ctrl-f2 100") else { return .monitorFailed }
+                    await transport.sleepMillis(200)
+                    guard transport.sendKey("down 100") else { return .monitorFailed }
+                }
+            }
+            if retried {
+                for _ in 0..<10 {
+                    await transport.sleepMillis(250)
+                    if let current = await transport.captureFrame(),
+                       OSXShutdownDetector.detectMenuOpened(
+                        width: before.width,
+                        height: before.height,
+                        before: before.rgb,
+                        current: current.rgb
+                       ) {
+                        menuFrame = current
+                        break
+                    }
+                }
+            }
+        }
+
+        guard let openMenuFrame = menuFrame else {
             return .unverified("The Apple menu did not open cleanly.")
         }
 
-        guard transport.sendKey("end 100") else {
-            return .monitorFailed
-        }
-        await transport.sleepMillis(150)
-
-        guard transport.sendKey("up 100") else {
-            return .monitorFailed
-        }
-        if action == .restart {
-            await transport.sleepMillis(150)
-            guard transport.sendKey("up 100") else {
-                return .monitorFailed
+        // Select Shut Down / Restart: type-ahead first, with localized End + Up fallback.
+        let typeAhead = action == .restart ? ["r", "e", "s"] : ["s", "h", "u"]
+        for (idx, key) in typeAhead.enumerated() {
+            guard await tapKey(key) else { return .monitorFailed }
+            if idx + 1 < typeAhead.count {
+                await transport.sleepMillis(80)
             }
         }
-        await transport.sleepMillis(250)
 
-        guard let selectionFrame = await transport.captureFrame(),
-              OSXShutdownDetector.detectMenuSelectionMoved(
-                width: menuFrame.width,
-                height: menuFrame.height,
-                prevMenu: menuFrame.rgb,
-                current: selectionFrame.rgb
-              ) else {
-            return .unverified("Could not select Shut Down in the Apple menu.")
+        var selectionMoved = false
+        for _ in 0..<8 {
+            await transport.sleepMillis(250)
+            if let current = await transport.captureFrame(),
+               OSXShutdownDetector.detectMenuSelectionMoved(
+                width: openMenuFrame.width,
+                height: openMenuFrame.height,
+                prevMenu: openMenuFrame.rgb,
+                current: current.rgb
+               ) {
+                selectionMoved = true
+                break
+            }
         }
 
-        guard transport.sendKey("ret 100") else {
-            return .monitorFailed
+        if !selectionMoved {
+            guard await tapKey("end") else { return .monitorFailed }
+            await transport.sleepMillis(150)
+            guard await tapKey("up") else { return .monitorFailed }
+            if action == .restart {
+                await transport.sleepMillis(150)
+                guard await tapKey("up") else { return .monitorFailed }
+            }
+            for _ in 0..<8 {
+                await transport.sleepMillis(250)
+                if let current = await transport.captureFrame(),
+                   OSXShutdownDetector.detectMenuSelectionMoved(
+                    width: openMenuFrame.width,
+                    height: openMenuFrame.height,
+                    prevMenu: openMenuFrame.rgb,
+                    current: current.rgb
+                   ) {
+                    selectionMoved = true
+                    break
+                }
+            }
         }
-        await transport.sleepMillis(350)
 
-        guard let confirmationFrame = await transport.captureFrame(),
-              OSXShutdownDetector.detectConfirmationDialog(
+        guard selectionMoved else {
+            _ = await tapKey("esc")
+            let label = action == .restart ? "Restart" : "Shut Down"
+            return .unverified("Could not select \(label) in the Apple menu.")
+        }
+
+        guard await tapKey("ret") else { return .monitorFailed }
+
+        var confirmedDialog = false
+        for _ in 0..<16 {
+            await transport.sleepMillis(250)
+            guard let frame = await transport.captureFrame() else {
+                // Guest exited cleanly without showing the dialog (already powered off).
+                return .confirmed
+            }
+            if OSXShutdownDetector.detectConfirmationDialog(
                 width: before.width,
                 height: before.height,
                 before: before.rgb,
-                current: confirmationFrame.rgb
-              ) else {
+                current: frame.rgb
+               ) {
+                confirmedDialog = true
+                break
+            }
+        }
+
+        guard confirmedDialog else {
             return .unverified("The Mac OS X confirmation dialog did not appear.")
         }
 
-        guard transport.sendKey("ret 100") else {
-            return .monitorFailed
-        }
+        await transport.sleepMillis(150)
+        guard await tapKey("ret") else { return .monitorFailed }
         return .confirmed
     }
 }

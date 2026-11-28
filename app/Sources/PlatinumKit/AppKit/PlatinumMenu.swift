@@ -89,6 +89,20 @@ public enum PlatinumMenu {
                      event: event, parent: parent, initial: nil)
     }
 
+    static func shouldEnterStickyMode(
+        sticky: Bool,
+        elapsed: TimeInterval,
+        anchorContainsMouse: Bool,
+        draggedOffInitial: Bool,
+        hit: Int?,
+        initial: Int?
+    ) -> Bool {
+        guard !sticky, elapsed < 0.45, anchorContainsMouse, !draggedOffInitial else {
+            return false
+        }
+        return hit == nil || hit == initial
+    }
+
     private static func track(view: MenuView, frame: NSRect, anchor: NSRect, event: NSEvent?,
                               parent: NSWindow?, initial: Int?) -> Int? {
         let panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
@@ -117,7 +131,9 @@ public enum PlatinumMenu {
         view.display()
 
         let opened = event?.timestamp ?? ProcessInfo.processInfo.systemUptime
+        let downPoint = NSEvent.mouseLocation
         var sticky = event == nil || event?.type != .leftMouseDown
+        var draggedOffInitial = false
         var result: Int?
         tracking: while true {
             let autoDir = view.scrollArrowDirection(at: localPoint(NSEvent.mouseLocation))
@@ -134,7 +150,14 @@ public enum PlatinumMenu {
             }
             switch e.type {
             case .leftMouseDragged, .mouseMoved:
-                let hit = index(at: NSEvent.mouseLocation)
+                let loc = NSEvent.mouseLocation
+                let hit = index(at: loc)
+                if e.type == .leftMouseDragged {
+                    let moved = hypot(loc.x - downPoint.x, loc.y - downPoint.y)
+                    if hit != initial || !anchor.contains(loc) || moved > 4 {
+                        draggedOffInitial = true
+                    }
+                }
                 if hit != view.highlighted {
                     view.highlighted = hit
                     view.display()
@@ -146,15 +169,24 @@ public enum PlatinumMenu {
                     view.display()
                 }
             case .leftMouseUp:
-                let hit = index(at: NSEvent.mouseLocation)
+                let loc = NSEvent.mouseLocation
+                let hit = index(at: loc)
+                // A quick click on the button opens the menu and leaves it up, even when
+                // the pop-up's initially selected row sits directly beneath the pointer.
+                if shouldEnterStickyMode(
+                    sticky: sticky,
+                    elapsed: e.timestamp - opened,
+                    anchorContainsMouse: anchor.contains(loc),
+                    draggedOffInitial: draggedOffInitial,
+                    hit: hit,
+                    initial: initial
+                ) {
+                    sticky = true
+                    continue
+                }
                 if let hit, view.items[hit].enabled, !view.items[hit].separator {
                     result = hit
                     break tracking
-                }
-                // A quick click on the button opens the menu and leaves it up.
-                if !sticky && e.timestamp - opened < 0.45 && anchor.contains(NSEvent.mouseLocation) {
-                    sticky = true
-                    continue
                 }
                 break tracking
             case .leftMouseDown, .rightMouseDown:
