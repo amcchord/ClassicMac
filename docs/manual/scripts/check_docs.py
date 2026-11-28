@@ -248,6 +248,7 @@ def main() -> int:
         "10-creating-and-serving-images.md",
         "11-checkpoints-updates-and-troubleshooting.md",
         "12-configuration-and-cli-reference.md",
+        "13-apple-bandai-pippin.md",
     ]
     for chap in expected_chapters:
         if not (MANUAL_DIR / chap).exists():

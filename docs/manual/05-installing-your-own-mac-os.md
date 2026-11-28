@@ -148,7 +148,7 @@ ClassicMac 5.1.0 emulates the PowerPC 603 **Apple / Bandai Pippin** (`qemu-syste
   <img src="../screenshots/manual/pippin-new-mac-dialog.png" width="500" alt="New Mac dialog configured for Apple / Bandai Pippin with NTSC video output and Boot ROM selected">
 </p>
 
-1. **Supply or Download a Pippin Boot ROM:** Select **Apple / Bandai Pippin — Pippin OS** in **New Mac…** and either click **Choose…** next to **Boot ROM** to pick an existing 4 MB Pippin ROM (or place it at `~/Library/Application Support/ClassicMac/ROMs/pippin.rom` / `AppData\Roaming\ClassicMac\ROMs\pippin.rom`), or click **Download…** (or simply click **Start Up** when no ROM is configured) to review the **Copyright & Software License Notice** and automatically download & SHA-256 verify **Pippin Kinka 1.3** (`4 MB`) from the Internet Archive (`archive.org`).
+1. **Supply or Download a Pippin Boot ROM:** Select **Apple / Bandai Pippin — Pippin OS** in **New Mac…** and either click **Choose…** next to **Boot ROM** to pick an existing 4 MB Pippin ROM (or place `pippin.rom` in `~/Library/Application Support/ClassicMac/ROMs/` on macOS, `%APPDATA%\classicmac-desktop\ROMs\` on Windows, or `~/.config/classicmac-desktop/ROMs/` on Linux), or click **Download…** (or simply click **Start Up** when no ROM is configured) to review the **Copyright & Software License Notice** and automatically download & SHA-256 verify **Pippin Kinka 1.3** (`4 MB`) from the Internet Archive (`archive.org`).
 
 <p align="center">
   <img src="../screenshots/manual/pippin-rom-download.png" width="500" alt="Download Pippin Boot ROM dialog showing Copyright and Software License Notice checkbox before fetching Kinka 1.3 from Archive.org">
@@ -159,7 +159,7 @@ ClassicMac 5.1.0 emulates the PowerPC 603 **Apple / Bandai Pippin** (`qemu-syste
   <img src="../screenshots/manual/pippin-get-info-general.png" width="520" alt="Get Info General Information pane for Apple / Bandai Pippin showing Memory, Save Flash, sound toggle, and Kinka 1.3 Boot ROM">
 </p>
 
-3. **Start & Swap Discs:** Pippin discs self-boot directly from the CD-ROM; without a disc inserted, the console displays its animated *Insert CD* prompt. You can eject or swap Pippin discs live in **Media…**.
+3. **Start & Swap Discs:** Pippin discs self-boot directly from the CD-ROM; without a disc inserted, the console displays its animated *Insert CD* prompt. You can attach, replace, or eject Pippin discs in **Media…** (changes take effect on the next restart or startup, and raw `.bin`/`.cue` images convert automatically to `.iso`). See **[Chapter 13: Apple / Bandai Pippin Support](13-apple-bandai-pippin.md)** for full details on AppleJack controls, gamepads, Save Flash Checkpoints, and troubleshooting.
 
 <p align="center">
   <img src="../screenshots/manual/guest-pippin-navigator.png" width="680" alt="Pippin Navigator 1.1 booted inside ClassicMac 5.1.0's Platinum window">

@@ -193,6 +193,7 @@ Audio hardware emulation is toggled per machine via **Play the Mac's sound** (`"
 | **Power Mac G4 (Mac OS X)** | **Screamer (AWACS)** (`screamer.osx-codec=on`, `screamer.dma-lead-us=0` on disk boots) | 44.1 kHz stereo PCM tuned for OS X Jaguar/Panther/Tiger audio drivers. | Same as Power Mac G4 |
 | **Power Mac G5** | **K2 I2S (TAS3004 codec)** (`-global macio-newworld.audiodev=snd0`) | 44.1 kHz stereo PCM routed through K2 KeyLargo/Shasta I2S on `mac99,via=pmu`. | Same as Power Mac G4 |
 | **Quadra 800** | **Apple Sound Chip (ASC)** (`q800,audiodev=snd0`) | 22 kHz audio. Patched (`asc-silence.patch`) to feed digital silence when idle, eliminating background hum/buzz, with a 50 ms output buffer to prevent underrun crackle. | Same as Power Mac G4 |
+| **Apple / Bandai Pippin** | **Screamer (AWACS)** (`-M pippin,audiodev=snd0`) | 44.1 kHz stereo PCM routed through GrandCentral MacIO (with I2C TDA7433 audio processor hooks). | Same as Power Mac G4 |
 | **Power Mac 7500 (Copland)** | DingusPPC audio | Experimental Copland profile (`sound` toggle is hidden/disabled). | Managed by `dingusppc` |
 
 > [!TIP]

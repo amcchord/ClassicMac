@@ -18,17 +18,17 @@ Accepted image formats are **uncompressed raw** images: `.iso`, `.toast`, `.cdr`
   <img src="../screenshots/manual/media-powermac.png" width="400" alt="Media window for a Power Mac G4 showing CD, ClassicMac Tools, and Hard disk or CD startup choices">
 </p>
 
-### Quadra 800 vs. Power Mac G4 vs. Mac OS X
+### Quadra 800 vs. Power Mac G4 vs. Mac OS X vs. Pippin
 
-Because real New World Power Macs dropped the floppy drive and Mac OS 9 handles IDE hot-plugging differently from 68k SCSI, the **Media** window adapts to each machine family:
+Because real New World Power Macs dropped the floppy drive, Mac OS 9 handles IDE hot-plugging differently from 68k SCSI, and the Pippin is a diskless CD console, the **Media** window adapts to each machine family:
 
-| Feature | Quadra 800 | Power Mac G4 (Mac OS 8.5–9.2.2) | Power Mac G4 (Mac OS X) |
-| :--- | :--- | :--- | :--- |
-| **User CD-ROM (`cd0`)** | SCSI CD-ROM (`scsi-cd,scsi-id=3`) | IDE CD-ROM (`if=ide,index=3` on disk boot; `index=2` on CD boot; Virtio-mirrored on G3 legacy profile) | IDE CD-ROM (`if=ide,index=2`) |
-| **ClassicMac Tools (`tools0`)** | Dedicated second SCSI CD-ROM (`scsi-id=4`) | Read-only Virtio block disk (`virtio-blk-pci`, node `classicmac-tools`) via `ndrvloader` (IDE `tools0` tray kept empty) | Not available |
-| **Floppy Drive (`fd0`)** | Removable writable Virtio floppy (`nubus-virtio-mmio` + `virtio-blk-device,removable=on`) | Not available (New World Power Macs have no floppy controller) | Not available |
-| **Startup Options** | **Hard disk**, **CD**, or **Floppy** (written to Quadra PRAM `DefStartRec` bytes `0x78..0x7B`) | **Hard disk** or **CD** | **Hard disk** or **CD** |
-| **Changes While Running** | **Live hot-swap** via HMP `classicmac-media` | **Staged for next startup** (restart or shut down and start to apply) | **Staged for next startup** |
+| Feature | Quadra 800 | Power Mac G4 (Mac OS 8.5–9.2.2) | Power Mac G4 (Mac OS X) | Apple / Bandai Pippin |
+| :--- | :--- | :--- | :--- | :--- |
+| **User CD-ROM (`cd0`)** | SCSI CD-ROM (`scsi-cd,scsi-id=3`) | IDE CD-ROM (`if=ide,index=3` on disk boot; `index=2` on CD boot; Virtio-mirrored on G3 legacy profile) | IDE CD-ROM (`if=ide,index=2`) | MESH SCSI `scsi-cd` (`SONY CDU-8003A 1.9a`, ID `3`); auto-converts `.bin`/`.cue` -> `.iso` ([Ch. 13](13-apple-bandai-pippin.md)) |
+| **ClassicMac Tools (`tools0`)** | Dedicated second SCSI CD-ROM (`scsi-id=4`) | Read-only Virtio block disk (`virtio-blk-pci`, node `classicmac-tools`) via `ndrvloader` (IDE `tools0` tray kept empty) | Not available | Not available |
+| **Floppy Drive (`fd0`)** | Removable writable Virtio floppy (`nubus-virtio-mmio` + `virtio-blk-device,removable=on`) | Not available (New World Power Macs have no floppy controller) | Not available | Not available |
+| **Startup Options** | **Hard disk**, **CD**, or **Floppy** (written to Quadra PRAM `DefStartRec` bytes `0x78..0x7B`) | **Hard disk** or **CD** | **Hard disk** or **CD** | Always boots from ROM / CD (`bootFromCD` toggled automatically when inserting/ejecting) |
+| **Changes While Running** | **Live hot-swap** via HMP `classicmac-media` | **Staged for next startup** (restart or shut down and start to apply) | **Staged for next startup** | **Staged for next startup** (restart or shut down and start to apply) |
 
 ### Boot from CD / Floppy & Installer Auto-Switch
 

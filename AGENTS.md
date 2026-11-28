@@ -13,7 +13,7 @@ ClassicMac (`VERSION`: `5.1.0`) runs classic 68k Macintosh (Quadra 800), PowerPC
 - `copland/`, `osx/`, & `g5/` — Dedicated Copland D11E4 (`qemu-system-ppc-copland`), PowerPC Mac OS X G4 (`qemu-system-ppc-osx`), and Power Mac G5 (`qemu-system-ppc64`) engines, firmware, and patches.
 - `guestcd/` — Source manifest (`manifest.tsv`) and builder assets for `ClassicMac Tools.iso`.
 - `scripts/` — Template preparation (`prepare-os9-template.py`) and GNU sparse 1.0 archive packaging (`package-machine-template.py`).
-- `docs/manual/` — Full ClassicMac User Manual (`README.md`, `01`–`12`, `MAINTENANCE.md`, `scripts/check_docs.py`, `scripts/capture_manual_shots.py`).
+- `docs/manual/` — Full ClassicMac User Manual (`README.md`, `01`–`13`, `MAINTENANCE.md`, `scripts/check_docs.py`, `scripts/capture_manual_shots.py`).
 
 ## Mandatory User Manual & Documentation Maintenance
 

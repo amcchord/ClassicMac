@@ -18,6 +18,7 @@ This guide governs how **ClassicMac** keeps its documentation accurate, visual, 
 | `scripts/prepare-os9-template.py`, `scripts/package-machine-template.py`, `docs/downloadable-machines.md`, `docs/operations/classicmac-downloads.md` | [10-creating-and-serving-images.md](10-creating-and-serving-images.md), [12-configuration-and-cli-reference.md](12-configuration-and-cli-reference.md) | Verify `catalog-v2.json` and `ThinArchive` field names match Swift & C++ |
 | `VMCheckpoint.swift`, `CheckpointsDialog.swift`, `AppUpdater.swift`, `UpdateDialog.swift`, `native/src/checkpoint.cpp`, `native/src/updater.cpp` | [11-checkpoints-updates-and-troubleshooting.md](11-checkpoints-updates-and-troubleshooting.md) | Re-capture `checkpoints-dialog.png` / `software-update.png` |
 | `VMConfig.swift` (`CodingKeys`, defaults, `sanitize()`, `relaunchReasons`), `native/src/machine.cpp`, `DebugSnapshots.swift` | [12-configuration-and-cli-reference.md](12-configuration-and-cli-reference.md) | `check_docs.py` fails automatically if any `CodingKeys` key is missing from Ch. 12 |
+| `pippin/`, `PippinMachine.swift`, `PippinControls.swift`, `PippinControllerManager.swift`, `PippinROMDownloadDialog.swift` | [13-apple-bandai-pippin.md](13-apple-bandai-pippin.md), [12-configuration-and-cli-reference.md](12-configuration-and-cli-reference.md) | Re-capture Pippin screenshots with `capture_manual_shots.py --only-pippin --pippin-rom ... --pippin-iso ...` |
 
 ## Documentation & Asset Standards
 

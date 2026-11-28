@@ -2,6 +2,8 @@
 
 ClassicMac integrates native **Apple / Bandai Pippin** support directly inside `qemu-system-ppc` (`-M pippin`, rebuilt from mainline QEMU v11.0.2 by `scripts/build-qemu.sh`) without requiring an external DingusPPC binary.
 
+> For the complete user guide with step-by-step screenshots, ROM download verification, AppleJack controller mapping, Save Flash Checkpoints, and troubleshooting, see **[Chapter 13: Apple / Bandai Pippin Support](../docs/manual/13-apple-bandai-pippin.md)**.
+
 ## Hardware Architecture
 
 - **CPU:** PowerPC 603 @ 66 MHz (`CONFIG_PPC603` + `qemu-pippin-ppc603-rfi.patch`).

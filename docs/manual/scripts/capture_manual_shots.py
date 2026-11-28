@@ -322,6 +322,7 @@ def main() -> int:
     parser.add_argument("--source-os9", type=Path, default=DEFAULT_SOURCE_OS9)
     parser.add_argument("--skip-tiger", action="store_true")
     parser.add_argument("--only-os9", action="store_true")
+    parser.add_argument("--only-pippin", action="store_true")
     parser.add_argument("--no-refresh-readme", action="store_true")
     parser.add_argument("--pippin-rom", type=Path, default=None, help="Optional 4 MB Pippin boot ROM for Pippin captures")
     parser.add_argument("--pippin-iso", type=Path, default=None, help="Optional Pippin CD image for Super Marathon capture")
@@ -332,7 +333,7 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
     raw_dir = REPO / "output/manual-shots-work/raw"
 
-    if not args.only_os9:
+    if not args.only_pippin and not args.only_os9:
         # Tour 1: Empty home -> First-run welcome wizard
         if SYNTH_HOME.exists():
             shutil.rmtree(SYNTH_HOME)
@@ -408,132 +409,156 @@ def main() -> int:
         )
         shutil.copy2(find_shot(raw_dir / "t3-update", "upd", "Software Update"), out / "software-update.png")
 
-    # Tour 4: Live Mac OS 9.2.2 Mega Deluxe boot -> guest window, running home, paste text, shutdown alert, clean stop
-    # Use default clean Sharing/Printing off for Tour 4 so Finder desktop & Launcher boot rapidly in headless automation.
-    os9_bundle = SYNTH_HOME / "Documents/ClassicMac/Mac OS 9.2.2 Mega Deluxe.classic"
-    os9_cfg_path = os9_bundle / "config.json"
-    os9_cfg = json.loads(os9_cfg_path.read_text(encoding="utf-8"))
-    os9_cfg["printingEnabled"] = False
-    os9_cfg.pop("sharedFolderPath", None)
-    os9_cfg.pop("printerName", None)
-    write_json(os9_cfg_path, os9_cfg)
-    ss_path = os9_bundle / ".session-state.json"
-    if ss_path.exists():
-        ss_path.unlink()
+    if not args.only_pippin:
+        # Tour 4: Live Mac OS 9.2.2 Mega Deluxe boot -> guest window, running home, paste text, shutdown alert, clean stop
+        # Use default clean Sharing/Printing off for Tour 4 so Finder desktop & Launcher boot rapidly in headless automation.
+        os9_bundle = SYNTH_HOME / "Documents/ClassicMac/Mac OS 9.2.2 Mega Deluxe.classic"
+        os9_cfg_path = os9_bundle / "config.json"
+        os9_cfg = json.loads(os9_cfg_path.read_text(encoding="utf-8"))
+        os9_cfg["printingEnabled"] = False
+        os9_cfg.pop("sharedFolderPath", None)
+        os9_cfg.pop("printerName", None)
+        write_json(os9_cfg_path, os9_cfg)
+        ss_path = os9_bundle / ".session-state.json"
+        if ss_path.exists():
+            ss_path.unlink()
 
-    run_tour(
-        args.app,
-        "select:2,start,wait:32,guest-activate,wait:1,shot:os9boot,"
-        "paste,wait:1,shot:paste,"
-        "shutdown,wait:1,shot:shut,"
-        "stop",
-        raw_dir / "t4-os9-live",
-        extra_env={
-            "CLASSICMAC_UI_PASTE_SAMPLE": "Hello from ClassicMac 4.10.0!\nPaste Text types safely via the US keyboard layout (café, 1999)."
-        },
-        timeout=240,
-    )
-    shutil.copy2(find_shot(raw_dir / "t4-os9-live", "os9boot", "Mac OS 9.2.2 Mega Deluxe"), out / "guest-os9-mega-deluxe.png")
-    shutil.copy2(find_shot(raw_dir / "t4-os9-live", "os9boot", "ClassicMac"), out / "main-home-running.png")
-    shutil.copy2(find_shot(raw_dir / "t4-os9-live", "paste", "Paste Text"), out / "paste-text-dialog.png")
-    shutil.copy2(find_shot(raw_dir / "t4-os9-live", "shut", "window"), out / "shutdown-dialog.png")
-
-    # Capture Home after clean OS 9 shutdown so the saved preview.png appears in ScreenPreview!
-    run_tour(args.app, "select:2,wait:1,shot:home", raw_dir / "t4b-home", timeout=60)
-    shutil.copy2(find_shot(raw_dir / "t4b-home", "home", "ClassicMac"), out / "main-home-410.png")
-
-    if not args.only_os9:
-        # Tour 5: Live Mac OS 8.1 (Quadra 800) boot
         run_tour(
             args.app,
-            "select:1,start,wait:22,guest-activate,wait:1,shot:os81,stop",
-            raw_dir / "t5-os81-live",
-            timeout=180,
+            "select:2,start,wait:32,guest-activate,wait:1,shot:os9boot,"
+            "paste,wait:1,shot:paste,"
+            "shutdown,wait:1,shot:shut,"
+            "stop",
+            raw_dir / "t4-os9-live",
+            extra_env={
+                "CLASSICMAC_UI_PASTE_SAMPLE": "Hello from ClassicMac 4.10.0!\nPaste Text types safely via the US keyboard layout (café, 1999)."
+            },
+            timeout=240,
         )
-        shutil.copy2(find_shot(raw_dir / "t5-os81-live", "os81", "Mac OS 8.1"), out / "guest-os81-quadra800.png")
+        shutil.copy2(find_shot(raw_dir / "t4-os9-live", "os9boot", "Mac OS 9.2.2 Mega Deluxe"), out / "guest-os9-mega-deluxe.png")
+        shutil.copy2(find_shot(raw_dir / "t4-os9-live", "os9boot", "ClassicMac"), out / "main-home-running.png")
+        shutil.copy2(find_shot(raw_dir / "t4-os9-live", "paste", "Paste Text"), out / "paste-text-dialog.png")
+        shutil.copy2(find_shot(raw_dir / "t4-os9-live", "shut", "window"), out / "shutdown-dialog.png")
 
-        # Tour 6: Live System 7.5.5 (Quadra 800) boot
-        s7_idx = 3 if args.skip_tiger else 4
-        run_tour(
-            args.app,
-            f"select:{s7_idx},start,wait:20,guest-activate,wait:1,shot:s755,stop",
-            raw_dir / "t6-s755-live",
-            timeout=180,
-        )
-        shutil.copy2(find_shot(raw_dir / "t6-s755-live", "s755", "System 7.5.5"), out / "guest-sys755-quadra800.png")
+        # Capture Home after clean OS 9 shutdown so the saved preview.png appears in ScreenPreview!
+        run_tour(args.app, "select:2,wait:1,shot:home", raw_dir / "t4b-home", timeout=60)
+        shutil.copy2(find_shot(raw_dir / "t4b-home", "home", "ClassicMac"), out / "main-home-410.png")
 
-        # Tour 7: Live Mac OS X 10.4.11 Tiger boot (use CLASSICMAC_UI_STAY=1 and clean process termination after capture)
-        if not args.skip_tiger:
-            t7_dir = raw_dir / "t7-tiger-live"
-            if t7_dir.exists():
-                shutil.rmtree(t7_dir)
-            t7_dir.mkdir(parents=True, exist_ok=True)
-            binary = args.app / "Contents/MacOS/ClassicMac"
-            env = os.environ.copy()
-            env["HOME"] = str(SYNTH_HOME)
-            env["CFFIXED_USER_HOME"] = str(SYNTH_HOME)
-            env["CLASSICMAC_UI_SNAPSHOTS"] = str(t7_dir)
-            env["CLASSICMAC_UI_TOUR"] = "select:3,start,wait:48,guest-activate,wait:1,shot:tiger"
-            env["CLASSICMAC_UI_STAY"] = "1"
-            env["CLASSICMAC_DISABLE_UPDATE_CHECK"] = "1"
-            print(f"Running tour [{env['CLASSICMAC_UI_TOUR']}] -> t7-tiger-live")
-            proc = subprocess.Popen([str(binary)], env=env)
-            try:
-                deadline = time.time() + 120
-                captured_path: Path | None = None
-                while time.time() < deadline:
-                    matches = sorted(t7_dir.glob("tiger-*Mac OS X Tiger*.png"))
-                    if matches and matches[-1].stat().st_size > 0:
-                        captured_path = matches[-1]
-                        break
-                    time.sleep(0.5)
-                if captured_path is None:
-                    raise TimeoutError("Timed out waiting for Mac OS X Tiger screenshot")
-                shutil.copy2(captured_path, out / "guest-osx-tiger.png")
-            finally:
-                proc.terminate()
+        if not args.only_os9:
+            # Tour 5: Live Mac OS 8.1 (Quadra 800) boot
+            run_tour(
+                args.app,
+                "select:1,start,wait:22,guest-activate,wait:1,shot:os81,stop",
+                raw_dir / "t5-os81-live",
+                timeout=180,
+            )
+            shutil.copy2(find_shot(raw_dir / "t5-os81-live", "os81", "Mac OS 8.1"), out / "guest-os81-quadra800.png")
+
+            # Tour 6: Live System 7.5.5 (Quadra 800) boot
+            s7_idx = 3 if args.skip_tiger else 4
+            run_tour(
+                args.app,
+                f"select:{s7_idx},start,wait:20,guest-activate,wait:1,shot:s755,stop",
+                raw_dir / "t6-s755-live",
+                timeout=180,
+            )
+            shutil.copy2(find_shot(raw_dir / "t6-s755-live", "s755", "System 7.5.5"), out / "guest-sys755-quadra800.png")
+
+            # Tour 7: Live Mac OS X 10.4.11 Tiger boot (use CLASSICMAC_UI_STAY=1 and clean process termination after capture)
+            if not args.skip_tiger:
+                t7_dir = raw_dir / "t7-tiger-live"
+                if t7_dir.exists():
+                    shutil.rmtree(t7_dir)
+                t7_dir.mkdir(parents=True, exist_ok=True)
+                binary = args.app / "Contents/MacOS/ClassicMac"
+                env = os.environ.copy()
+                env["HOME"] = str(SYNTH_HOME)
+                env["CFFIXED_USER_HOME"] = str(SYNTH_HOME)
+                env["CLASSICMAC_UI_SNAPSHOTS"] = str(t7_dir)
+                env["CLASSICMAC_UI_TOUR"] = "select:3,start,wait:48,guest-activate,wait:1,shot:tiger"
+                env["CLASSICMAC_UI_STAY"] = "1"
+                env["CLASSICMAC_DISABLE_UPDATE_CHECK"] = "1"
+                print(f"Running tour [{env['CLASSICMAC_UI_TOUR']}] -> t7-tiger-live")
+                proc = subprocess.Popen([str(binary)], env=env)
                 try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                subprocess.run(["pkill", "-f", str(SYNTH_HOME)], check=False)
+                    deadline = time.time() + 120
+                    captured_path: Path | None = None
+                    while time.time() < deadline:
+                        matches = sorted(t7_dir.glob("tiger-*Mac OS X Tiger*.png"))
+                        if matches and matches[-1].stat().st_size > 0:
+                            captured_path = matches[-1]
+                            break
+                        time.sleep(0.5)
+                    if captured_path is None:
+                        raise TimeoutError("Timed out waiting for Mac OS X Tiger screenshot")
+                    shutil.copy2(captured_path, out / "guest-osx-tiger.png")
+                finally:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    subprocess.run(["pkill", "-f", str(SYNTH_HOME)], check=False)
 
-    # Refresh outdated README / Platinum screenshots
-    if not args.no_refresh_readme:
-        shutil.copy2(out / "guest-os9-mega-deluxe.png", PLATINUM_SHOTS_DIR / "running-ati.png")
-        shutil.copy2(out / "guest-os9-mega-deluxe.png", PLATINUM_SHOTS_DIR / "guest-window.png")
-        shutil.copy2(out / "main-home-410.png", PLATINUM_SHOTS_DIR / "main-window.png")
-        shutil.copy2(out / "library-410.png", PLATINUM_SHOTS_DIR / "library.png")
-        shutil.copy2(out / "get-info-display.png", PLATINUM_SHOTS_DIR / "get-info-display.png")
-        shutil.copy2(out / "media-quadra.png", PLATINUM_SHOTS_DIR / "media.png")
-        shutil.copy2(out / "windowshade.png", PLATINUM_SHOTS_DIR / "windowshade.png")
-        shutil.copy2(out / "guest-os81-quadra800.png", ROOT_SHOTS_DIR / "quadra800-macos81.png")
-        shutil.copy2(out / "guest-os9-mega-deluxe.png", ROOT_SHOTS_DIR / "powermacg4-macos92.png")
+        # Refresh outdated README / Platinum screenshots
+        if not args.no_refresh_readme:
+            shutil.copy2(out / "guest-os9-mega-deluxe.png", PLATINUM_SHOTS_DIR / "running-ati.png")
+            shutil.copy2(out / "guest-os9-mega-deluxe.png", PLATINUM_SHOTS_DIR / "guest-window.png")
+            shutil.copy2(out / "main-home-410.png", PLATINUM_SHOTS_DIR / "main-window.png")
+            shutil.copy2(out / "library-410.png", PLATINUM_SHOTS_DIR / "library.png")
+            shutil.copy2(out / "get-info-display.png", PLATINUM_SHOTS_DIR / "get-info-display.png")
+            shutil.copy2(out / "media-quadra.png", PLATINUM_SHOTS_DIR / "media.png")
+            shutil.copy2(out / "windowshade.png", PLATINUM_SHOTS_DIR / "windowshade.png")
+            shutil.copy2(out / "guest-os81-quadra800.png", ROOT_SHOTS_DIR / "quadra800-macos81.png")
+            shutil.copy2(out / "guest-os9-mega-deluxe.png", ROOT_SHOTS_DIR / "powermacg4-macos92.png")
 
     if args.pippin_rom and args.pippin_rom.is_file():
+        if args.only_pippin and SYNTH_HOME.exists():
+            shutil.rmtree(SYNTH_HOME)
         pip_docs = SYNTH_HOME / "Documents/ClassicMac"
         sup_dir = SYNTH_HOME / "Library/Application Support/ClassicMac"
         roms_dir = sup_dir / "ROMs"
-        roms_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(args.pippin_rom, roms_dir / "pippin.rom")
+        media_dir = sup_dir / "Media"
+        prefs_dir = SYNTH_HOME / "Library/Preferences"
+        for d in (pip_docs, roms_dir, media_dir, prefs_dir):
+            d.mkdir(parents=True, exist_ok=True)
 
-        def seed_pippin_bundle(name: str, uid: str, iso_path: Path | None) -> Path:
+        staged_iso: Path | None = None
+        if args.pippin_iso and args.pippin_iso.is_file():
+            staged_iso = media_dir / "Super Marathon (Pippin).iso"
+            cp_res = subprocess.run(["cp", "-c", str(args.pippin_iso), str(staged_iso)], check=False)
+            if cp_res.returncode != 0:
+                shutil.copy2(args.pippin_iso, staged_iso)
+
+        staged_nav_iso: Path | None = None
+        if args.pippin_nav_iso and args.pippin_nav_iso.is_file():
+            staged_nav_iso = media_dir / "Pippin Navigator.iso"
+            cp_res = subprocess.run(["cp", "-c", str(args.pippin_nav_iso), str(staged_nav_iso)], check=False)
+            if cp_res.returncode != 0:
+                shutil.copy2(args.pippin_nav_iso, staged_nav_iso)
+
+        def seed_pippin_bundle(
+            name: str,
+            uid: str,
+            iso_path: Path | None,
+            rom_path: Path | None,
+            seed_checkpoints: bool = False,
+        ) -> Path:
             dst = pip_docs / f"{name}.classic"
             dst.mkdir(parents=True, exist_ok=True)
-            for fname, size in [("disk.img", 1024 * 1024), ("pram.img", 256), ("nvram.img", 8192)]:
+            for fname, size in [("pram.img", 256), ("nvram.img", 8192)]:
                 with open(dst / fname, "wb") as fh:
                     fh.truncate(size)
             (dst / "flash.img").write_bytes(b"\xff" * 131072)
-            cfg = {
+            cfg: dict[str, object] = {
                 "id": uid,
                 "name": name,
                 "machineFamily": "pippin",
                 "ramMB": 13,
-                "diskSizeGB": 1,
+                "diskSizeGB": 0,
                 "diskImageName": "disk.img",
                 "pramImageName": "pram.img",
                 "flashImageName": "flash.img",
-                "pippinROMPath": str(roms_dir / "pippin.rom"),
                 "bootFromCD": iso_path is not None,
                 "pippinVideoOut": "ntsc",
                 "width": 640,
@@ -546,31 +571,99 @@ def main() -> int:
                 "legacyMouseTracking": True,
                 "tabletInput": False,
             }
+            if rom_path is not None:
+                cfg["pippinROMPath"] = str(rom_path)
             if iso_path is not None:
                 cfg["cdImagePath"] = str(iso_path)
             write_json(dst / "config.json", cfg)
+
+            if seed_checkpoints:
+                cp_root = dst / "Checkpoints"
+                cp_root.mkdir(exist_ok=True)
+                for cp_id, label, created_at in [
+                    ("20261126T180000Z", "Clean Save Flash", "2026-11-26T18:00:00Z"),
+                    ("20261127T201500Z", "Before Marathon 2 campaign", "2026-11-27T20:15:00Z"),
+                ]:
+                    cp_dir = cp_root / cp_id
+                    cp_dir.mkdir(exist_ok=True)
+                    for fname in ("flash.img", "nvram.img", "pram.img"):
+                        cp_res = subprocess.run(["cp", "-c", str(dst / fname), str(cp_dir / fname)], check=False)
+                        if cp_res.returncode != 0:
+                            shutil.copy2(dst / fname, cp_dir / fname)
+                    write_json(
+                        cp_dir / "checkpoint.json",
+                        {
+                            "id": cp_id,
+                            "label": label,
+                            "kind": "manual",
+                            "createdAt": created_at,
+                            "diskBytes": 131072,
+                            "allocatedBytes": 131072,
+                            "method": "clonefile",
+                        },
+                    )
             return dst
 
-        pip_bundles = [seed_pippin_bundle("Apple Pippin", "33333333-3333-4333-8333-000000000001", args.pippin_iso)]
-        if args.pippin_nav_iso and args.pippin_nav_iso.is_file():
-            pip_bundles.append(seed_pippin_bundle("Pippin Navigator", "33333333-3333-4333-8333-000000000002", args.pippin_nav_iso))
+        # First capture the Home window before any Pippin ROM is installed (caution banner).
+        empty_pippin = seed_pippin_bundle("Apple Pippin", "33333333-3333-4333-8333-000000000001", None, None)
+        marathon_pippin = seed_pippin_bundle(
+            "Super Marathon (Pippin)",
+            "33333333-3333-4333-8333-000000000002",
+            staged_iso,
+            None,
+            seed_checkpoints=True,
+        )
+        pip_bundles = [empty_pippin, marathon_pippin]
+        if staged_nav_iso is not None:
+            pip_bundles.append(
+                seed_pippin_bundle("Pippin Navigator", "33333333-3333-4333-8333-000000000003", staged_nav_iso, None)
+            )
         write_json(sup_dir / "library.json", [str(b) for b in pip_bundles])
+
+        run_tour(args.app, "select:1,wait:1,shot:pnorom", raw_dir / "tp-norom")
+        shutil.copy2(find_shot(raw_dir / "tp-norom", "pnorom", "ClassicMac"), out / "pippin-home-no-rom.png")
+
+        # Install the Pippin Kinka ROM into the isolated home and link it in each bundle.
+        installed_rom = roms_dir / "pippin.rom"
+        shutil.copy2(args.pippin_rom, installed_rom)
+        for b in pip_bundles:
+            cfg = json.loads((b / "config.json").read_text(encoding="utf-8"))
+            cfg["pippinROMPath"] = str(installed_rom)
+            write_json(b / "config.json", cfg)
 
         run_tour(args.app, "pippinrom,wait:1,shot:promdl", raw_dir / "tp-romdl")
         shutil.copy2(find_shot(raw_dir / "tp-romdl", "promdl", "Download Pippin Boot ROM"), out / "pippin-rom-download.png")
         run_tour(args.app, "newmac,wait:1,shot:pnew", raw_dir / "tp-newmac", extra_env={"CLASSICMAC_UI_NEWMAC_FAMILY": "pippin"})
         shutil.copy2(find_shot(raw_dir / "tp-newmac", "pnew", "New Mac"), out / "pippin-new-mac-dialog.png")
-        run_tour(args.app, "select:0,settings,wait:1,shot:pgen", raw_dir / "tp-gen", extra_env={"CLASSICMAC_UI_SETTINGS_PANE": "general"})
+        run_tour(args.app, "select:1,settings,wait:1,shot:pgen", raw_dir / "tp-gen", extra_env={"CLASSICMAC_UI_SETTINGS_PANE": "general"})
         shutil.copy2(find_shot(raw_dir / "tp-gen", "pgen", "Info"), out / "pippin-get-info-general.png")
-        run_tour(args.app, "select:0,settings,wait:1,shot:pctl", raw_dir / "tp-ctl", extra_env={"CLASSICMAC_UI_SETTINGS_PANE": "controls"})
+        run_tour(args.app, "select:1,settings,wait:1,shot:pdisp", raw_dir / "tp-disp", extra_env={"CLASSICMAC_UI_SETTINGS_PANE": "display"})
+        shutil.copy2(find_shot(raw_dir / "tp-disp", "pdisp", "Info"), out / "pippin-get-info-display.png")
+        run_tour(args.app, "select:1,settings,wait:1,shot:pctl", raw_dir / "tp-ctl", extra_env={"CLASSICMAC_UI_SETTINGS_PANE": "controls"})
         shutil.copy2(find_shot(raw_dir / "tp-ctl", "pctl", "Info"), out / "pippin-get-info-controls.png")
-        if args.pippin_iso and args.pippin_iso.is_file():
-            run_tour(args.app, "select:0,start,wait:23,guest-activate,wait:2,shot:pmarathon,stop", raw_dir / "tp-marathon", timeout=120)
-            shutil.copy2(find_shot(raw_dir / "tp-marathon", "pmarathon", "Apple Pippin"), out / "guest-pippin-marathon.png")
+        run_tour(args.app, "select:1,media,wait:1,shot:pmedia", raw_dir / "tp-media")
+        shutil.copy2(find_shot(raw_dir / "tp-media", "pmedia", "Media"), out / "pippin-media.png")
+        run_tour(args.app, "select:1,checkpoints,wait:1,shot:pcp", raw_dir / "tp-cp")
+        shutil.copy2(find_shot(raw_dir / "tp-cp", "pcp", "Checkpoints"), out / "pippin-checkpoints.png")
+
+        run_tour(args.app, "select:0,start,wait:18,guest-activate,wait:2,shot:pinsertcd,stop", raw_dir / "tp-insertcd", timeout=120)
+        shutil.copy2(find_shot(raw_dir / "tp-insertcd", "pinsertcd", "Apple Pippin"), out / "guest-pippin-insert-cd.png")
+
+        if staged_iso is not None:
+            run_tour(args.app, "select:1,start,wait:32,guest-activate,wait:4,shot:pmarathon,stop", raw_dir / "tp-marathon", timeout=180)
+            shutil.copy2(find_shot(raw_dir / "tp-marathon", "pmarathon", "Super Marathon (Pippin)"), out / "guest-pippin-marathon.png")
+            shutil.copy2(find_shot(raw_dir / "tp-marathon", "pmarathon", "ClassicMac"), out / "pippin-home-running.png")
             if not args.no_refresh_readme:
                 shutil.copy2(out / "guest-pippin-marathon.png", ROOT_SHOTS_DIR / "pippin-super-marathon.png")
-        if args.pippin_nav_iso and args.pippin_nav_iso.is_file():
-            run_tour(args.app, "select:1,start,wait:24,guest-activate,wait:2,shot:pnav,stop", raw_dir / "tp-nav", timeout=120)
+
+            raw_frames = sorted((raw_dir / "tp-marathon").glob("pmarathon-*-raw.png"))
+            if raw_frames:
+                shutil.copy2(raw_frames[-1], marathon_pippin / "preview.png")
+            run_tour(args.app, "select:1,wait:1,shot:phome", raw_dir / "tp-home", timeout=60)
+            shutil.copy2(find_shot(raw_dir / "tp-home", "phome", "ClassicMac"), out / "pippin-home-preview.png")
+
+        if staged_nav_iso is not None:
+            run_tour(args.app, "select:2,start,wait:24,guest-activate,wait:2,shot:pnav,stop", raw_dir / "tp-nav", timeout=120)
             shutil.copy2(find_shot(raw_dir / "tp-nav", "pnav", "Pippin Navigator"), out / "guest-pippin-navigator.png")
 
     print(f"\nCaptured screenshots in {out}:")

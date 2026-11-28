@@ -36,6 +36,7 @@ flowchart LR
 | Package sparse `.tar.gz` templates and host your own HTTPS catalog | [10. Creating, Packaging & Serving Custom Images](10-creating-and-serving-images.md) |
 | Snapshot with Checkpoints, recover crashes, verify updates, and troubleshoot | [11. Checkpoints, Updates & Troubleshooting](11-checkpoints-updates-and-troubleshooting.md) |
 | Look up every `config.json` key, bundle file, and `CLASSICMAC_*` variable | [12. Configuration, Bundles & Environment Reference](12-configuration-and-cli-reference.md) |
+| Emulate Apple / Bandai Pippin consoles, Kinka ROMs, AppleJack pads & Save Flash | [13. Apple / Bandai Pippin Support](13-apple-bandai-pippin.md) |
 
 ## Complete Table of Contents
 
@@ -51,6 +52,7 @@ flowchart LR
 10. [Creating, Packaging & Serving Custom Images](10-creating-and-serving-images.md) — Preparing clean templates with `prepare-os9-template.py`, creating GNU sparse 1.0 PAX `.tar.gz` archives with `package-machine-template.py`, `catalog-v2.json` schema, and CDN/HTTP server requirements.
 11. [Checkpoints, Updates & Troubleshooting](11-checkpoints-updates-and-troubleshooting.md) — Copy-on-write APFS `clonefile` / Linux `FICLONE` checkpoints, `Fresh install` & crash recovery backups, Developer ID signed self-updates, and symptom-by-symptom diagnostics.
 12. [Configuration, Bundles & Environment Reference](12-configuration-and-cli-reference.md) — Exhaustive schema for `config.json`, `template.json`, `.session-state.json`, `library.json`, `CLASSICMAC_*` environment variables, snapshot tour automation, and helper scripts.
+13. [Apple / Bandai Pippin Support](13-apple-bandai-pippin.md) — Native `-M pippin` console setup, automated Kinka 1.3 Archive.org ROM verification, `.bin`/`.cue` conversion, NTSC/PAL/VGA Taos video, 13-button AppleJack & `GameController` mapping, Save Flash Checkpoints, and troubleshooting.
 
 ## Visual & Keyboard Conventions
 
