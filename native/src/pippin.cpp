@@ -16,6 +16,7 @@
 #include <QtNetwork>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -716,16 +717,16 @@ struct GamepadPoller::Impl {
     bool buttons[32]{};
     double axes[16]{};
   };
-  JsSlot slots[4];
+  JsSlot jsSlots[4];
   QElapsedTimer rescanTimer;
 
   void closeSlot(int i) {
-    if (slots[i].fd >= 0) {
-      ::close(slots[i].fd);
-      slots[i].fd = -1;
-      slots[i].name.clear();
-      std::fill(std::begin(slots[i].buttons), std::end(slots[i].buttons), false);
-      std::fill(std::begin(slots[i].axes), std::end(slots[i].axes), 0.0);
+    if (jsSlots[i].fd >= 0) {
+      ::close(jsSlots[i].fd);
+      jsSlots[i].fd = -1;
+      jsSlots[i].name.clear();
+      std::fill(std::begin(jsSlots[i].buttons), std::end(jsSlots[i].buttons), false);
+      std::fill(std::begin(jsSlots[i].axes), std::end(jsSlots[i].axes), 0.0);
     }
   }
   void scanIfNeeded() {
@@ -733,7 +734,7 @@ struct GamepadPoller::Impl {
       return;
     rescanTimer.restart();
     for (int i = 0; i < 4; ++i) {
-      if (slots[i].fd >= 0)
+      if (jsSlots[i].fd >= 0)
         continue;
       const QByteArray devPath = QString("/dev/input/js%1").arg(i).toLocal8Bit();
       int fd = ::open(devPath.constData(), O_RDONLY | O_NONBLOCK);
@@ -741,10 +742,10 @@ struct GamepadPoller::Impl {
         char nameBuf[128] = "Game Controller";
         if (::ioctl(fd, JSIOCGNAME(sizeof(nameBuf)), nameBuf) < 0)
           std::strncpy(nameBuf, "Game Controller", sizeof(nameBuf) - 1);
-        slots[i].fd = fd;
-        slots[i].name = QString::fromUtf8(nameBuf).trimmed();
-        if (slots[i].name.isEmpty())
-          slots[i].name = QStringLiteral("Game Controller");
+        jsSlots[i].fd = fd;
+        jsSlots[i].name = QString::fromUtf8(nameBuf).trimmed();
+        if (jsSlots[i].name.isEmpty())
+          jsSlots[i].name = QStringLiteral("Game Controller");
       }
     }
   }
@@ -772,8 +773,8 @@ QStringList GamepadPoller::connectedNames() {
 #elif defined(Q_OS_LINUX)
   impl->scanIfNeeded();
   for (int i = 0; i < 4; ++i) {
-    if (impl->slots[i].fd >= 0)
-      names << impl->slots[i].name;
+    if (impl->jsSlots[i].fd >= 0)
+      names << impl->jsSlots[i].name;
   }
 #endif
   return names;
@@ -879,17 +880,17 @@ GamepadPoller::PollResult GamepadPoller::poll(const Controls &controls) {
 #elif defined(Q_OS_LINUX)
   impl->scanIfNeeded();
   for (int i = 0; i < 4; ++i) {
-    if (impl->slots[i].fd < 0)
+    if (impl->jsSlots[i].fd < 0)
       continue;
     struct js_event ev{};
     for (;;) {
-      const ssize_t n = ::read(impl->slots[i].fd, &ev, sizeof(ev));
+      const ssize_t n = ::read(impl->jsSlots[i].fd, &ev, sizeof(ev));
       if (n == sizeof(ev)) {
         const unsigned int type = ev.type & ~JS_EVENT_INIT;
         if (type == JS_EVENT_BUTTON && ev.number < 32)
-          impl->slots[i].buttons[ev.number] = (ev.value != 0);
+          impl->jsSlots[i].buttons[ev.number] = (ev.value != 0);
         else if (type == JS_EVENT_AXIS && ev.number < 16)
-          impl->slots[i].axes[ev.number] = std::clamp(double(ev.value) / 32767.0, -1.0, 1.0);
+          impl->jsSlots[i].axes[ev.number] = std::clamp(double(ev.value) / 32767.0, -1.0, 1.0);
       } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
         break;
       } else {
@@ -897,10 +898,10 @@ GamepadPoller::PollResult GamepadPoller::poll(const Controls &controls) {
         break;
       }
     }
-    if (impl->slots[i].fd < 0)
+    if (impl->jsSlots[i].fd < 0)
       continue;
-    const auto &bt = impl->slots[i].buttons;
-    const auto &ax = impl->slots[i].axes;
+    const auto &bt = impl->jsSlots[i].buttons;
+    const auto &ax = impl->jsSlots[i].axes;
     QSet<GamepadInput> pressed;
     if (bt[0]) pressed.insert(GamepadInput::ButtonA);
     if (bt[1]) pressed.insert(GamepadInput::ButtonB);
