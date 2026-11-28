@@ -142,7 +142,7 @@ During startup, the engine holds `Caps Lock` for `500 ms` (until your first real
 
 ### 5. Apple / Bandai Pippin Console (Pippin OS & Games)
 
-ClassicMac 5.2.0 emulates the PowerPC 603 **Apple / Bandai Pippin** (`qemu-system-ppc -M pippin`) directly inside QEMU with Apple Taos 16-bit graphics (`ntsc`, `pal`, `vga`), AppleJack trackball/gamepad ADB input, Save Flash storage (`128 KB` `flash.img`), `8 KB` NVRAM (`nvram.img`), `256 B` PRAM (`pram.img`), and genuine Sony/Apple SCSI CD-ROM timing.
+ClassicMac 5.2.1 emulates the PowerPC 603 **Apple / Bandai Pippin** (`qemu-system-ppc -M pippin`) directly inside QEMU with Apple Taos 16-bit graphics (`ntsc`, `pal`, `vga`), AppleJack trackball/gamepad ADB input, Save Flash storage (`128 KB` `flash.img`), `8 KB` NVRAM (`nvram.img`), `256 B` PRAM (`pram.img`), and genuine Sony/Apple SCSI CD-ROM timing.
 
 <p align="center">
   <img src="../screenshots/manual/pippin-new-mac-dialog.png" width="500" alt="New Mac dialog configured for Apple / Bandai Pippin with NTSC video output and Boot ROM selected">
@@ -162,7 +162,7 @@ ClassicMac 5.2.0 emulates the PowerPC 603 **Apple / Bandai Pippin** (`qemu-syste
 3. **Start & Swap Discs:** Pippin discs self-boot directly from the CD-ROM; without a disc inserted, the console displays its animated *Insert CD* prompt. You can attach, replace, or eject Pippin discs in **Media…** (changes take effect on the next restart or startup, and raw `.bin`/`.cue` images convert automatically to `.iso`). See **[Chapter 13: Apple / Bandai Pippin Support](13-apple-bandai-pippin.md)** for full details on AppleJack controls, gamepads, Save Flash Checkpoints, and troubleshooting.
 
 <p align="center">
-  <img src="../screenshots/manual/guest-pippin-navigator.png" width="680" alt="Pippin Navigator 1.1 booted inside ClassicMac 5.2.0's Platinum window">
+  <img src="../screenshots/manual/guest-pippin-navigator.png" width="680" alt="Pippin Navigator 1.1 booted inside ClassicMac 5.2.1's Platinum window">
 </p>
 
 ---

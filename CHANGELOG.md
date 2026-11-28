@@ -1,5 +1,15 @@
 # Changelog
 
+## 5.2.1 — Power Mac G5 ATI Radeon 9800 / 7000 ROM Downloads & Pippin Release (2026-11-28)
+
+### Added
+
+- **Power Mac G5 ATI Radeon 9800 & 7000 opt-in ROM downloader (macOS, Windows, Linux):**
+  - Hosts qualified Mac FCode ROMs for **ATI Radeon 9800** (`ati-radeon-9800-g5-v1.rom`, Apple OEM 9800 XT 1.23) and **ATI Radeon 7000** (`ati-radeon-7000-g5-v1.rom`, Retail 7000 2.26) on `mcchord.net` so Power Mac G5 machines can enable emulated Radeon 9800 3D acceleration or Radeon 7000 graphics without hunting for card ROM files manually.
+  - Adds a mandatory **Copyright & Software License Notice** confirmation dialog (`G5GraphicsROMDownloadDialog` on macOS, matching Platinum dialog in `native/src/app.cpp` on Windows/Linux) before downloading, with HTTPS verification, exact `131,072`-byte size and SHA-256 verification, atomic installation into `ROMs/`, and `CLASSICMAC_G5_RADEON_9800_ROM_URL` / `CLASSICMAC_G5_RADEON_7000_ROM_URL` overrides.
+  - Automatically prompts to download or choose a local ROM when starting a G5 configured for Radeon 9800 or 7000 with no ROM present, and adds **Download…** buttons in **Get Info → Display** (macOS) and **Get Info** (Windows/Linux).
+- **Includes all ClassicMac 5.2.0 Apple / Bandai Pippin enhancements:** Guided 5-step **Apple Pippin Setup Wizard**, searchable Archive.org Pippin game disc downloader with resumable HTTP `Range` + streaming ZIP/BIN->ISO extraction (`pippin_zip.c`), and cross-OS AppleJack keyboard + physical gamepad support (`GameController` on macOS, `XInput` on Windows, `/dev/input/js*` on Linux).
+
 ## 5.2.0 — Guided Apple / Bandai Pippin Setup Wizard, Archive.org Game Downloader & Cross-OS Controller Support (2026-11-28)
 
 ### Added
