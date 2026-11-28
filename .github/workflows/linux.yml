@@ -6,47 +6,226 @@ on:
         description: Boot a disposable Mac OS X 10.4.11 guest in the final package
         type: boolean
         default: false
+      use_github_runner:
+        description: Run on GitHub-hosted ubuntu-24.04 instead of self-hosted runners
+        type: boolean
+        default: false
 concurrency:
   group: linux-${{ github.ref }}
   cancel-in-progress: true
+env:
+  CLASSICMAC_BUILD_JOBS: ${{ inputs.use_github_runner && '4' || '8' }}
+  CLASSICMAC_OSX_JOBS: ${{ inputs.use_github_runner && '4' || '8' }}
+  CLASSICMAC_G5_JOBS: ${{ inputs.use_github_runner && '4' || '8' }}
 jobs:
-  linux:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+  engine-main:
+    runs-on: ${{ fromJSON(inputs.use_github_runner && '"ubuntu-24.04"' || '["self-hosted", "linux", "x64", "classicmac"]') }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache/restore@v4
-        id: engine
+        id: cache
         with:
           path: |
-            output/desktop/runtime
-            output/desktop/ClassicMac-Linux-QEMU-source.tar.gz
-          key: linux-engine-${{ hashFiles('ati/*.c', 'ati/*.h', '**/*.patch','osx/**','g5/**','scripts/build-osx-qemu.sh','scripts/build-g5-qemu.sh','qfb/*','screamer/*','shared/*','pippin/*','display/*','ppcvid/qemu_vga.ndrv','scripts/build-qemu.sh','desktop/scripts/build-linux.sh','desktop/scripts/stage-linux.py','.github/workflows/linux.yml') }}
-      - name: Install build and desktop dependencies
+            vendor/qemu/build-linux/qemu-system-m68k
+            vendor/qemu/build-linux/qemu-system-ppc
+            vendor/qemu/build-linux/qemu-img
+            vendor/qemu/pc-bios/mac_qfb.rom
+            vendor/qemu/pc-bios/openbios-ppc
+            vendor/qemu/pc-bios/vgabios-stdvga.bin
+            vendor/qemu/pc-bios/qemu_vga.ndrv
+            vendor/qemu/pc-bios/keymaps
+            vendor/qemu/COPYING
+            vendor/qemu/COPYING.LIB
+            vendor/qemu/LICENSE
+            output/desktop/source-main.tar.gz
+          key: linux-engine-main-${{ hashFiles('ati/*.c', 'ati/*.h', 'ati/*.patch', 'qfb/*', 'screamer/*', 'shared/*', 'pippin/*', 'display/*', 'powermac/*', 'cpu/*', 'timers/*', 'startup/*', 'ppcvid/qemu_vga.ndrv', 'scripts/build-qemu.sh', 'desktop/scripts/build-linux.sh') }}
+      - name: Install build dependencies
+        if: inputs.use_github_runner && steps.cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential ninja-build pkg-config python3-venv python3-pip libglib2.0-dev libpixman-1-dev libslirp-dev libgcrypt20-dev libfdt-dev libpng-dev libzstd-dev libattr1-dev libcap-ng-dev libpulse-dev libasound2-dev libegl1-mesa-dev libgles2-mesa-dev patchelf xvfb libgtk-3-0t64 libnss3 libgbm1 libasound2t64 libatk-bridge2.0-0t64 libfuse2t64 fuse3
-      - name: Build Linux engines
-        if: steps.engine.outputs.cache-hit != 'true'
+          sudo apt-get install -y build-essential ninja-build pkg-config python3-venv python3-pip libglib2.0-dev libpixman-1-dev libslirp-dev libgcrypt20-dev libfdt-dev libpng-dev libzstd-dev libattr1-dev libcap-ng-dev libpulse-dev libasound2-dev libegl1-mesa-dev libgles2-mesa-dev
+      - name: Build main Linux QEMU engine
+        if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          QEMU_REPO=https://github.com/qemu/qemu.git desktop/scripts/build-linux.sh
-          tar --exclude=.git --exclude=build --exclude=build-linux -czf output/desktop/ClassicMac-Linux-QEMU-source.tar.gz -C vendor qemu qemu-osx qemu-g5
+          QEMU_REPO=https://github.com/qemu/qemu.git CLASSICMAC_ENGINE=main desktop/scripts/build-linux.sh
+          mkdir -p output/desktop
+          tar --exclude=.git --exclude=build --exclude=build-linux -czf output/desktop/source-main.tar.gz -C vendor qemu
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            vendor/qemu/build-linux/qemu-system-m68k
+            vendor/qemu/build-linux/qemu-system-ppc
+            vendor/qemu/build-linux/qemu-img
+            vendor/qemu/pc-bios/mac_qfb.rom
+            vendor/qemu/pc-bios/openbios-ppc
+            vendor/qemu/pc-bios/vgabios-stdvga.bin
+            vendor/qemu/pc-bios/qemu_vga.ndrv
+            vendor/qemu/pc-bios/keymaps
+            vendor/qemu/COPYING
+            vendor/qemu/COPYING.LIB
+            vendor/qemu/LICENSE
+            output/desktop/source-main.tar.gz
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-engine-main
+          path: |
+            vendor/qemu/build-linux/qemu-system-m68k
+            vendor/qemu/build-linux/qemu-system-ppc
+            vendor/qemu/build-linux/qemu-img
+            vendor/qemu/pc-bios/mac_qfb.rom
+            vendor/qemu/pc-bios/openbios-ppc
+            vendor/qemu/pc-bios/vgabios-stdvga.bin
+            vendor/qemu/pc-bios/qemu_vga.ndrv
+            vendor/qemu/pc-bios/keymaps
+            vendor/qemu/COPYING
+            vendor/qemu/COPYING.LIB
+            vendor/qemu/LICENSE
+            output/desktop/source-main.tar.gz
+          retention-days: 1
+
+  engine-osx:
+    runs-on: ${{ fromJSON(inputs.use_github_runner && '"ubuntu-24.04"' || '["self-hosted", "linux", "x64", "classicmac"]') }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        id: cache
+        with:
+          path: |
+            vendor/qemu-osx/build/qemu-system-ppc
+            vendor/qemu-osx/pc-bios/keymaps
+            output/desktop/source-osx.tar.gz
+          key: linux-engine-osx-${{ hashFiles('osx/**', 'scripts/build-osx-qemu.sh') }}
+      - name: Install build dependencies
+        if: inputs.use_github_runner && steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential ninja-build pkg-config python3-venv python3-pip libglib2.0-dev libpixman-1-dev libslirp-dev libgcrypt20-dev libfdt-dev libpng-dev libzstd-dev libpulse-dev libasound2-dev libegl1-mesa-dev libgles2-mesa-dev
+      - name: Build PowerPC OS X Linux engine
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          CLASSICMAC_ENGINE=osx desktop/scripts/build-linux.sh
+          mkdir -p output/desktop
+          tar --exclude=.git --exclude=build --exclude=build-linux -czf output/desktop/source-osx.tar.gz -C vendor qemu-osx
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            vendor/qemu-osx/build/qemu-system-ppc
+            vendor/qemu-osx/pc-bios/keymaps
+            output/desktop/source-osx.tar.gz
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-engine-osx
+          path: |
+            vendor/qemu-osx/build/qemu-system-ppc
+            vendor/qemu-osx/pc-bios/keymaps
+            output/desktop/source-osx.tar.gz
+          retention-days: 1
+
+  engine-g5:
+    runs-on: ${{ fromJSON(inputs.use_github_runner && '"ubuntu-24.04"' || '["self-hosted", "linux", "x64", "classicmac"]') }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        id: cache
+        with:
+          path: |
+            vendor/qemu-g5/build/qemu-system-ppc64
+            vendor/qemu-g5/pc-bios/keymaps
+            output/desktop/source-g5.tar.gz
+          key: linux-engine-g5-${{ hashFiles('g5/**', 'scripts/build-g5-qemu.sh') }}
+      - name: Install build dependencies
+        if: inputs.use_github_runner && steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential ninja-build pkg-config python3-venv python3-pip libglib2.0-dev libpixman-1-dev libslirp-dev libgcrypt20-dev libfdt-dev libpng-dev libzstd-dev libattr1-dev libcap-ng-dev libpulse-dev libasound2-dev libegl1-mesa-dev libgles2-mesa-dev
+      - name: Build Power Mac G5 Linux engine
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          CLASSICMAC_ENGINE=g5 desktop/scripts/build-linux.sh
+          mkdir -p output/desktop
+          tar --exclude=.git --exclude=build --exclude=build-linux -czf output/desktop/source-g5.tar.gz -C vendor qemu-g5
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            vendor/qemu-g5/build/qemu-system-ppc64
+            vendor/qemu-g5/pc-bios/keymaps
+            output/desktop/source-g5.tar.gz
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-engine-g5
+          path: |
+            vendor/qemu-g5/build/qemu-system-ppc64
+            vendor/qemu-g5/pc-bios/keymaps
+            output/desktop/source-g5.tar.gz
+          retention-days: 1
+
+  package:
+    needs: [engine-main, engine-osx, engine-g5]
+    runs-on: ${{ fromJSON(inputs.use_github_runner && '"ubuntu-24.04"' || '["self-hosted", "linux", "x64", "classicmac"]') }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clean previous build outputs
+        run: rm -rf output/desktop output/native-build output/native-package output/native-pixels
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-engine-main
+          path: .
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-engine-osx
+          path: .
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-engine-g5
+          path: .
+      - name: Install desktop, test, and packaging dependencies
+        if: inputs.use_github_runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential ninja-build python3-venv python3-pip libglib2.0-dev libpixman-1-dev libslirp-dev libgcrypt20-dev libpng-dev libzstd-dev libpulse-dev libasound2-dev libegl1-mesa-dev libgles2-mesa-dev patchelf xvfb libgtk-3-0t64 libnss3 libgbm1 libasound2t64 libatk-bridge2.0-0t64 libfuse2t64 fuse3 qt6-base-dev qt6-base-dev-tools qt6-qpa-plugins qt6-wayland libssl-dev zlib1g-dev cmake p7zip-full
+      - name: Stage Linux runtime and combined QEMU source archive
+        run: |
+          chmod +x \
+            vendor/qemu/build-linux/qemu-system-m68k \
+            vendor/qemu/build-linux/qemu-system-ppc \
+            vendor/qemu/build-linux/qemu-img \
+            vendor/qemu-osx/build/qemu-system-ppc \
+            vendor/qemu-g5/build/qemu-system-ppc64
+          CLASSICMAC_ENGINE=stage desktop/scripts/build-linux.sh
+          rm -rf output/desktop/src-merge
+          mkdir -p output/desktop/src-merge
+          tar -xzf output/desktop/source-main.tar.gz -C output/desktop/src-merge
+          tar -xzf output/desktop/source-osx.tar.gz -C output/desktop/src-merge
+          tar -xzf output/desktop/source-g5.tar.gz -C output/desktop/src-merge
+          tar -czf output/desktop/ClassicMac-Linux-QEMU-source.tar.gz -C output/desktop/src-merge qemu qemu-osx qemu-g5
+          rm -rf output/desktop/src-merge
+      - uses: actions/cache@v4
+        id: tools-cd
+        with:
+          path: output/desktop/tools/ClassicMacTools.iso
+          key: tools-cd-v4.6.1-23a42184
       - name: Include qualified Tools CD
-        if: steps.engine.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download v4.6.1 --repo amcchord/ClassicMac -p ClassicMac-4.6.1.zip -D output/desktop/tools
-          echo '6a29d2b05bb51eedae12ab02ab048ca98ce77fc5c8dc5d3b6ff16ce0a0f29350  output/desktop/tools/ClassicMac-4.6.1.zip' | sha256sum -c
-          unzip -p output/desktop/tools/ClassicMac-4.6.1.zip ClassicMac.app/Contents/Resources/ClassicMacTools.iso > output/desktop/runtime/ClassicMacTools.iso
+          if [ ! -f output/desktop/tools/ClassicMacTools.iso ]; then
+            gh release download v4.6.1 --repo amcchord/ClassicMac -p ClassicMac-4.6.1.zip -D output/desktop/tools
+            echo '6a29d2b05bb51eedae12ab02ab048ca98ce77fc5c8dc5d3b6ff16ce0a0f29350  output/desktop/tools/ClassicMac-4.6.1.zip' | sha256sum -c
+            unzip -p output/desktop/tools/ClassicMac-4.6.1.zip ClassicMac.app/Contents/Resources/ClassicMacTools.iso > output/desktop/tools/ClassicMacTools.iso
+            rm -f output/desktop/tools/ClassicMac-4.6.1.zip
+          fi
+          cp output/desktop/tools/ClassicMacTools.iso output/desktop/runtime/ClassicMacTools.iso
           echo '23a42184811c7e1ad8718b6746e061c3a1c3e3dd43af25c9c828b3fa326fca22  output/desktop/runtime/ClassicMacTools.iso' | sha256sum -c
-      - uses: actions/cache/save@v4
-        if: steps.engine.outputs.cache-hit != 'true'
-        with:
-          path: |
-            output/desktop/runtime
-            output/desktop/ClassicMac-Linux-QEMU-source.tar.gz
-          key: ${{ steps.engine.outputs.cache-primary-key }}
       - name: Check Python packaging and template tests
         run: |
           python3 -m unittest discover -s scripts -p 'test_*.py' -v
@@ -63,15 +242,13 @@ jobs:
         run: python3 screamer/tests/qtest_screamer.py --qemu output/desktop/runtime/bin/qemu-system-ppc --share output/desktop/runtime/qemu/pc-bios --run output/desktop/screamer-timing
       - name: Build native C++ frontend
         run: |
-          sudo apt-get install -y qt6-base-dev qt6-base-dev-tools qt6-qpa-plugins qt6-wayland libssl-dev zlib1g-dev cmake
           cmake -S native -B output/native-build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build output/native-build -j 4
+          cmake --build output/native-build -j "${CLASSICMAC_BUILD_JOBS}"
           QT_QPA_PLATFORM=offscreen output/native-build/classicmac --self-test app/Tests/ClassicMacTests/Fixtures/Platinum output/native-pixels
           python3 native/scripts/package-linux.py output/native-build
       - name: Boot Tiger in the packaged AppImage
         if: inputs.test_tiger
         run: |
-          sudo apt-get install -y p7zip-full
           python3 osx/tests/fetch_tiger_fixture.py output/osx-qa/Tiger.classic \
             --qemu-img output/desktop/runtime/bin/qemu-img
           VERSION="$(tr -d '[:space:]' < VERSION)"

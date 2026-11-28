@@ -9,22 +9,41 @@ on:
         description: Boot a disposable Mac OS X 10.4.11 guest in the final package
         type: boolean
         default: false
+      use_github_runner:
+        description: Run on GitHub-hosted windows-latest instead of self-hosted runners
+        type: boolean
+        default: false
+env:
+  CLASSICMAC_BUILD_JOBS: ${{ inputs.use_github_runner && '3' || '8' }}
+  CLASSICMAC_OSX_JOBS: ${{ inputs.use_github_runner && '3' || '8' }}
+  CLASSICMAC_G5_JOBS: ${{ inputs.use_github_runner && '3' || '8' }}
 jobs:
-  windows:
-    runs-on: windows-latest
-    timeout-minutes: 60
+  engine-main:
+    runs-on: ${{ fromJSON(inputs.use_github_runner && '"windows-latest"' || '["self-hosted", "windows", "x64", "classicmac"]') }}
+    timeout-minutes: 45
     steps:
       - name: Preserve source line endings
         run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: actions/cache/restore@v4
-        id: engine-cache
+        id: cache
         with:
           path: |
-            output/desktop/runtime
-            output/desktop/ClassicMac-Windows-QEMU-source.tar.gz
-          key: windows-engine-${{ hashFiles('ati/*.c', 'ati/*.h', '**/*.patch','osx/**','g5/**','scripts/build-osx-qemu.sh','scripts/build-g5-qemu.sh', 'qfb/*.c', 'qfb/*.h', 'qfb/*.rom', 'screamer/*', 'ppcvid/qemu_vga.ndrv', 'shared/*', 'pippin/*', 'display/*', 'scripts/build-qemu.sh', 'desktop/ati_gl_windows.inc', 'desktop/scripts/build-engine.sh', 'desktop/scripts/stage-runtime.py', 'desktop/scripts/prepare-windows-gl.py', 'native/scripts/package_common.py', '.github/workflows/windows.yml') }}
+            vendor/qemu/build-windows/qemu-system-m68k.exe
+            vendor/qemu/build-windows/qemu-system-ppc.exe
+            vendor/qemu/build-windows/qemu-img.exe
+            vendor/qemu/pc-bios/mac_qfb.rom
+            vendor/qemu/pc-bios/openbios-ppc
+            vendor/qemu/pc-bios/vgabios-stdvga.bin
+            vendor/qemu/pc-bios/qemu_vga.ndrv
+            vendor/qemu/pc-bios/keymaps
+            vendor/qemu/COPYING
+            vendor/qemu/COPYING.LIB
+            vendor/qemu/LICENSE
+            output/desktop/source-main.tar.gz
+          key: windows-engine-main-${{ hashFiles('ati/*.c', 'ati/*.h', 'ati/*.patch', 'qfb/*', 'screamer/*', 'shared/*', 'pippin/*', 'display/*', 'powermac/*', 'cpu/*', 'timers/*', 'startup/*', 'ppcvid/qemu_vga.ndrv', 'scripts/build-qemu.sh', 'desktop/ati_gl_windows.inc', 'desktop/scripts/prepare-windows-gl.py', 'desktop/scripts/build-engine.sh') }}
       - uses: msys2/setup-msys2@v2
+        if: inputs.use_github_runner && steps.cache.outputs.cache-hit != 'true'
         with:
           msystem: UCRT64
           update: true
@@ -36,29 +55,287 @@ jobs:
             mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-glib2
             mingw-w64-ucrt-x86_64-pixman mingw-w64-ucrt-x86_64-libpng
             mingw-w64-ucrt-x86_64-libslirp mingw-w64-ucrt-x86_64-dtc
-            mingw-w64-ucrt-x86_64-libgcrypt
-            mingw-w64-ucrt-x86_64-zstd
+            mingw-w64-ucrt-x86_64-libgcrypt mingw-w64-ucrt-x86_64-zstd
+      - name: Configure pre-installed MSYS2 shell shim
+        if: ${{ !inputs.use_github_runner && steps.cache.outputs.cache-hit != 'true' }}
+        shell: pwsh
+        run: |
+          $shimDir = Join-Path $env:RUNNER_TEMP 'msys2-shim'
+          New-Item -ItemType Directory -Force -Path $shimDir | Out-Null
+          @(
+            '@echo off'
+            'setlocal'
+            'set MSYSTEM=UCRT64'
+            'set CHERE_INVOKING=1'
+            'set MSYS2_PATH_TYPE=inherit'
+            '"C:\msys64\usr\bin\bash.exe" -leo pipefail "%~1"'
+          ) | Set-Content -Path (Join-Path $shimDir 'msys2.cmd') -Encoding ASCII
+          Add-Content -Path $env:GITHUB_PATH -Value $shimDir
+      - name: Build main Windows QEMU engine
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          QEMU_REPO=https://github.com/qemu/qemu.git CLASSICMAC_ENGINE=main desktop/scripts/build-engine.sh
+          mkdir -p output/desktop
+          tar --exclude=.git --exclude=build --exclude=build-windows -czf output/desktop/source-main.tar.gz -C vendor qemu
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            vendor/qemu/build-windows/qemu-system-m68k.exe
+            vendor/qemu/build-windows/qemu-system-ppc.exe
+            vendor/qemu/build-windows/qemu-img.exe
+            vendor/qemu/pc-bios/mac_qfb.rom
+            vendor/qemu/pc-bios/openbios-ppc
+            vendor/qemu/pc-bios/vgabios-stdvga.bin
+            vendor/qemu/pc-bios/qemu_vga.ndrv
+            vendor/qemu/pc-bios/keymaps
+            vendor/qemu/COPYING
+            vendor/qemu/COPYING.LIB
+            vendor/qemu/LICENSE
+            output/desktop/source-main.tar.gz
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-engine-main
+          path: |
+            vendor/qemu/build-windows/qemu-system-m68k.exe
+            vendor/qemu/build-windows/qemu-system-ppc.exe
+            vendor/qemu/build-windows/qemu-img.exe
+            vendor/qemu/pc-bios/mac_qfb.rom
+            vendor/qemu/pc-bios/openbios-ppc
+            vendor/qemu/pc-bios/vgabios-stdvga.bin
+            vendor/qemu/pc-bios/qemu_vga.ndrv
+            vendor/qemu/pc-bios/keymaps
+            vendor/qemu/COPYING
+            vendor/qemu/COPYING.LIB
+            vendor/qemu/LICENSE
+            output/desktop/source-main.tar.gz
+          retention-days: 1
+
+  engine-osx:
+    runs-on: ${{ fromJSON(inputs.use_github_runner && '"windows-latest"' || '["self-hosted", "windows", "x64", "classicmac"]') }}
+    timeout-minutes: 45
+    steps:
+      - name: Preserve source line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        id: cache
+        with:
+          path: |
+            vendor/qemu-osx/build/qemu-system-ppc.exe
+            vendor/qemu-osx/pc-bios/keymaps
+            output/desktop/source-osx.tar.gz
+          key: windows-engine-osx-${{ hashFiles('osx/**', 'scripts/build-osx-qemu.sh') }}
+      - uses: msys2/setup-msys2@v2
+        if: inputs.use_github_runner && steps.cache.outputs.cache-hit != 'true'
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git make diffutils mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-python-pip
+            mingw-w64-ucrt-x86_64-python-distlib mingw-w64-ucrt-x86_64-python-packaging
+            mingw-w64-ucrt-x86_64-meson mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-glib2
+            mingw-w64-ucrt-x86_64-pixman mingw-w64-ucrt-x86_64-libpng
+            mingw-w64-ucrt-x86_64-libslirp mingw-w64-ucrt-x86_64-dtc
+            mingw-w64-ucrt-x86_64-libgcrypt mingw-w64-ucrt-x86_64-zstd
+      - name: Configure pre-installed MSYS2 shell shim
+        if: ${{ !inputs.use_github_runner && steps.cache.outputs.cache-hit != 'true' }}
+        shell: pwsh
+        run: |
+          $shimDir = Join-Path $env:RUNNER_TEMP 'msys2-shim'
+          New-Item -ItemType Directory -Force -Path $shimDir | Out-Null
+          @(
+            '@echo off'
+            'setlocal'
+            'set MSYSTEM=UCRT64'
+            'set CHERE_INVOKING=1'
+            'set MSYS2_PATH_TYPE=inherit'
+            '"C:\msys64\usr\bin\bash.exe" -leo pipefail "%~1"'
+          ) | Set-Content -Path (Join-Path $shimDir 'msys2.cmd') -Encoding ASCII
+          Add-Content -Path $env:GITHUB_PATH -Value $shimDir
+      - name: Build PowerPC OS X Windows engine
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          CLASSICMAC_ENGINE=osx desktop/scripts/build-engine.sh
+          mkdir -p output/desktop
+          tar --exclude=.git --exclude=build --exclude=build-windows -czf output/desktop/source-osx.tar.gz -C vendor qemu-osx
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            vendor/qemu-osx/build/qemu-system-ppc.exe
+            vendor/qemu-osx/pc-bios/keymaps
+            output/desktop/source-osx.tar.gz
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-engine-osx
+          path: |
+            vendor/qemu-osx/build/qemu-system-ppc.exe
+            vendor/qemu-osx/pc-bios/keymaps
+            output/desktop/source-osx.tar.gz
+          retention-days: 1
+
+  engine-g5:
+    runs-on: ${{ fromJSON(inputs.use_github_runner && '"windows-latest"' || '["self-hosted", "windows", "x64", "classicmac"]') }}
+    timeout-minutes: 45
+    steps:
+      - name: Preserve source line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        id: cache
+        with:
+          path: |
+            vendor/qemu-g5/build/qemu-system-ppc64.exe
+            vendor/qemu-g5/pc-bios/keymaps
+            output/desktop/source-g5.tar.gz
+          key: windows-engine-g5-${{ hashFiles('g5/**', 'scripts/build-g5-qemu.sh') }}
+      - uses: msys2/setup-msys2@v2
+        if: inputs.use_github_runner && steps.cache.outputs.cache-hit != 'true'
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git make diffutils mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-python-pip
+            mingw-w64-ucrt-x86_64-python-distlib mingw-w64-ucrt-x86_64-python-packaging
+            mingw-w64-ucrt-x86_64-meson mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-glib2
+            mingw-w64-ucrt-x86_64-pixman mingw-w64-ucrt-x86_64-libpng
+            mingw-w64-ucrt-x86_64-libslirp mingw-w64-ucrt-x86_64-dtc
+            mingw-w64-ucrt-x86_64-libgcrypt mingw-w64-ucrt-x86_64-zstd
+      - name: Configure pre-installed MSYS2 shell shim
+        if: ${{ !inputs.use_github_runner && steps.cache.outputs.cache-hit != 'true' }}
+        shell: pwsh
+        run: |
+          $shimDir = Join-Path $env:RUNNER_TEMP 'msys2-shim'
+          New-Item -ItemType Directory -Force -Path $shimDir | Out-Null
+          @(
+            '@echo off'
+            'setlocal'
+            'set MSYSTEM=UCRT64'
+            'set CHERE_INVOKING=1'
+            'set MSYS2_PATH_TYPE=inherit'
+            '"C:\msys64\usr\bin\bash.exe" -leo pipefail "%~1"'
+          ) | Set-Content -Path (Join-Path $shimDir 'msys2.cmd') -Encoding ASCII
+          Add-Content -Path $env:GITHUB_PATH -Value $shimDir
+      - name: Build Power Mac G5 Windows engine
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          CLASSICMAC_ENGINE=g5 desktop/scripts/build-engine.sh
+          mkdir -p output/desktop
+          tar --exclude=.git --exclude=build --exclude=build-windows -czf output/desktop/source-g5.tar.gz -C vendor qemu-g5
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            vendor/qemu-g5/build/qemu-system-ppc64.exe
+            vendor/qemu-g5/pc-bios/keymaps
+            output/desktop/source-g5.tar.gz
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-engine-g5
+          path: |
+            vendor/qemu-g5/build/qemu-system-ppc64.exe
+            vendor/qemu-g5/pc-bios/keymaps
+            output/desktop/source-g5.tar.gz
+          retention-days: 1
+
+  package:
+    needs: [engine-main, engine-osx, engine-g5]
+    runs-on: ${{ fromJSON(inputs.use_github_runner && '"windows-latest"' || '["self-hosted", "windows", "x64", "classicmac"]') }}
+    timeout-minutes: 45
+    steps:
+      - name: Preserve source line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Clean previous build outputs
+        shell: pwsh
+        run: Remove-Item -Recurse -Force -ErrorAction SilentlyContinue output/desktop, output/native-build, output/native-package, output/native-pixels
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-engine-main
+          path: .
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-engine-osx
+          path: .
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-engine-g5
+          path: .
+      - uses: msys2/setup-msys2@v2
+        if: inputs.use_github_runner
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git make diffutils mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-python-pip
+            mingw-w64-ucrt-x86_64-python-distlib mingw-w64-ucrt-x86_64-python-packaging
+            mingw-w64-ucrt-x86_64-meson mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-glib2
+            mingw-w64-ucrt-x86_64-pixman mingw-w64-ucrt-x86_64-libpng
+            mingw-w64-ucrt-x86_64-libslirp mingw-w64-ucrt-x86_64-dtc
+            mingw-w64-ucrt-x86_64-libgcrypt mingw-w64-ucrt-x86_64-zstd
             mingw-w64-ucrt-x86_64-qt6-base mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-openssl mingw-w64-ucrt-x86_64-zlib
             mingw-w64-ucrt-x86_64-nsis
-      - name: Build patched Windows engines
-        if: steps.engine-cache.outputs.cache-hit != 'true'
+      - name: Configure pre-installed MSYS2 shell shim
+        if: ${{ !inputs.use_github_runner }}
+        shell: pwsh
+        run: |
+          $shimDir = Join-Path $env:RUNNER_TEMP 'msys2-shim'
+          New-Item -ItemType Directory -Force -Path $shimDir | Out-Null
+          @(
+            '@echo off'
+            'setlocal'
+            'set MSYSTEM=UCRT64'
+            'set CHERE_INVOKING=1'
+            'set MSYS2_PATH_TYPE=inherit'
+            '"C:\msys64\usr\bin\bash.exe" -leo pipefail "%~1"'
+          ) | Set-Content -Path (Join-Path $shimDir 'msys2.cmd') -Encoding ASCII
+          Add-Content -Path $env:GITHUB_PATH -Value $shimDir
+      - name: Stage Windows runtime and combined QEMU source archive
         shell: msys2 {0}
         run: |
-          QEMU_REPO=https://github.com/qemu/qemu.git desktop/scripts/build-engine.sh
+          CLASSICMAC_ENGINE=stage desktop/scripts/build-engine.sh
           python3 ati/tests/test_qemu_ati.py --gl-optional output/desktop/runtime/bin/qemu-system-ppc.exe output/desktop/runtime/qemu/pc-bios
-          tar --exclude=.git --exclude=build --exclude=build-windows -czf output/desktop/ClassicMac-Windows-QEMU-source.tar.gz -C vendor qemu qemu-osx qemu-g5
+          rm -rf output/desktop/src-merge
+          mkdir -p output/desktop/src-merge
+          tar -xzf output/desktop/source-main.tar.gz -C output/desktop/src-merge
+          tar -xzf output/desktop/source-osx.tar.gz -C output/desktop/src-merge
+          tar -xzf output/desktop/source-g5.tar.gz -C output/desktop/src-merge
+          tar -czf output/desktop/ClassicMac-Windows-QEMU-source.tar.gz -C output/desktop/src-merge qemu qemu-osx qemu-g5
+          rm -rf output/desktop/src-merge
+      - uses: actions/cache@v4
+        id: tools-cd
+        with:
+          path: output/desktop/tools/ClassicMacTools.iso
+          key: tools-cd-v4.6.1-23a42184
       - name: Include the qualified Tools CD
-        if: steps.engine-cache.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh release download v4.6.1 --repo amcchord/ClassicMac --pattern 'ClassicMac-4.6.1.zip' --dir output/desktop/tools
-          $archive = 'output/desktop/tools/ClassicMac-4.6.1.zip'
-          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLower() -ne '6a29d2b05bb51eedae12ab02ab048ca98ce77fc5c8dc5d3b6ff16ce0a0f29350') { throw 'Tools source archive checksum mismatch' }
-          Expand-Archive $archive output/desktop/tools/extracted
-          Copy-Item 'output/desktop/tools/extracted/ClassicMac.app/Contents/Resources/ClassicMacTools.iso' 'output/desktop/runtime/ClassicMacTools.iso'
+          if (-not (Test-Path 'output/desktop/tools/ClassicMacTools.iso')) {
+            New-Item -ItemType Directory -Force -Path output/desktop/tools | Out-Null
+            gh release download v4.6.1 --repo amcchord/ClassicMac --pattern 'ClassicMac-4.6.1.zip' --dir output/desktop/tools
+            $archive = 'output/desktop/tools/ClassicMac-4.6.1.zip'
+            if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLower() -ne '6a29d2b05bb51eedae12ab02ab048ca98ce77fc5c8dc5d3b6ff16ce0a0f29350') { throw 'Tools source archive checksum mismatch' }
+            Expand-Archive $archive output/desktop/tools/extracted
+            Copy-Item 'output/desktop/tools/extracted/ClassicMac.app/Contents/Resources/ClassicMacTools.iso' 'output/desktop/tools/ClassicMacTools.iso'
+            Remove-Item -Recurse -Force $archive, output/desktop/tools/extracted
+          }
+          Copy-Item 'output/desktop/tools/ClassicMacTools.iso' 'output/desktop/runtime/ClassicMacTools.iso'
           if ((Get-FileHash 'output/desktop/runtime/ClassicMacTools.iso' -Algorithm SHA256).Hash.ToLower() -ne '23a42184811c7e1ad8718b6746e061c3a1c3e3dd43af25c9c828b3fa326fca22') { throw 'Tools CD checksum mismatch' }
       - name: Check Python template tests
         shell: msys2 {0}
@@ -75,13 +352,6 @@ jobs:
           name: ClassicMac-Windows-runtime
           path: output/desktop/runtime
           retention-days: 14
-      - uses: actions/cache/save@v4
-        if: steps.engine-cache.outputs.cache-hit != 'true' && success()
-        with:
-          path: |
-            output/desktop/runtime
-            output/desktop/ClassicMac-Windows-QEMU-source.tar.gz
-          key: ${{ steps.engine-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@v4
         with:
           name: ClassicMac-Windows-QEMU-source
@@ -91,7 +361,7 @@ jobs:
         shell: msys2 {0}
         run: |
           cmake -S native -B output/native-build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build output/native-build -j 4
+          cmake --build output/native-build -j "${CLASSICMAC_BUILD_JOBS}"
           QT_QPA_PLATFORM=offscreen output/native-build/classicmac.exe --self-test app/Tests/ClassicMacTests/Fixtures/Platinum output/native-pixels
           python3 native/scripts/package-windows.py output/native-build
       - name: Boot Tiger in the packaged Windows executable

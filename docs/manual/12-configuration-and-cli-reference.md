@@ -203,7 +203,7 @@ On Windows and Linux, the `ClassicMac` binary accepts:
 | `docs/manual/scripts/capture_manual_shots.py` | Regenerate all manual screenshots in an isolated `/tmp/cm-manual-home` synthetic library. | `python3 docs/manual/scripts/capture_manual_shots.py --app /path/to/ClassicMac.app` |
 | `docs/manual/scripts/check_docs.py` | Validate all Markdown links, `#anchors`, image existence/widths (`<= 840px`), Mermaid syntax, privacy, and `VMConfig` key coverage. | `python3 docs/manual/scripts/check_docs.py` |
 
-*(For QEMU/iPadOS/build-time environment variables such as `CLASSICMAC_PREPARE_ONLY`, `CLASSICMAC_ATI_GL_OPTIONAL`, `CLASSICMAC_IOS_BUILD_DIR`, and `CLASSICMAC_OPENBIOS_DATE`, see `scripts/build-qemu.sh`, `scripts/build-osx-qemu.sh`, `scripts/build-g5-qemu.sh`, `scripts/build-g5-openbios.sh`, `scripts/build-ipad.sh`, and `scripts/build-openbios.sh`.)*
+*(For QEMU/desktop/iPadOS/build-time environment variables such as `CLASSICMAC_ENGINE`, `CLASSICMAC_BUILD_JOBS`, `CLASSICMAC_OSX_JOBS`, `CLASSICMAC_G5_JOBS`, `CLASSICMAC_PREPARE_ONLY`, `CLASSICMAC_ATI_GL_OPTIONAL`, `CLASSICMAC_IOS_BUILD_DIR`, and `CLASSICMAC_OPENBIOS_DATE`, see `desktop/scripts/build-linux.sh`, `desktop/scripts/build-engine.sh`, `scripts/build-qemu.sh`, `scripts/build-osx-qemu.sh`, `scripts/build-g5-qemu.sh`, `scripts/build-g5-openbios.sh`, `scripts/build-ipad.sh`, and `scripts/build-openbios.sh`.)*
 
 ---
 
