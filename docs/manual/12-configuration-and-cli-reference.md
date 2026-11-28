@@ -54,7 +54,7 @@ Every virtual machine stores its settings in `<Machine>.classic/config.json`. Al
 | JSON Key | Type | Default | Valid Values / Bounds (`sanitize` / `validate`) | Restart / Platform Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | `graphicsCard` | String | `"standard"` | `"standard"` (`-vga std`), `"atiRadeon"` (`ati-vga,model=r100` on `powerMacG4`, forced `"standard"` when `bootFromCD` is active), or G5-only `"atiRadeon9800"` (`ati-radeon9800`) and `"atiRadeon7000"` (`ati-vga,model=rv100,agp=on`). | Must stop VM to change. G4 ATI requires Mac OS 9 ATI/OpenGL extensions; G5 ATI requires a Mac card ROM (`g5GraphicsROMPath`). |
-| `g5GraphicsROMPath` | String? | `null` | Absolute path to a Mac FCode card ROM for G5 Radeon 9800 / 7000 (`powerMacG5` with ATI only; `null` otherwise). | Required when `machineFamily == "powerMacG5"` and `graphicsCard` is `"atiRadeon9800"` or `"atiRadeon7000"`. |
+| `g5GraphicsROMPath` | String? | `null` | Absolute path to a Mac FCode card ROM for G5 Radeon 9800 / 7000 (`powerMacG5` with ATI only; `null` otherwise). | When `null`, ClassicMac resolves bundle `ati-radeon-{9800,7000}.rom` or shared `ROMs/ati-radeon-{9800,7000}.rom` (downloadable after copyright confirmation). |
 | `g5GraphicsGLMode` | String | `"fast"` | `"fast"`, `"on"`, or `"off"` (`powerMacG5` with `"atiRadeon9800"` only; forced `"fast"` otherwise). | Passed as `,gl=<mode>` on `ati-radeon9800`. |
 | `width` | Int | `1024` | Clamped `512–3840` on macOS (`480–3840` on Qt). Fixed `640` on `powerMac7500`. Clamped to `640–1920` (multiple of 8) for `atiRadeon`. | Must stop VM to change. |
 | `height` | Int | `768` | Clamped `384–2160`. Fixed `480` on `powerMac7500`. Clamped to `480–1440` for `atiRadeon`. | Must stop VM to change. |
@@ -152,6 +152,8 @@ All `CLASSICMAC_*` variables recognized by the application, emulators, and build
 | :--- | :--- | :--- |
 | `CLASSICMAC_DISABLE_UPDATE_CHECK=1` | macOS, Windows, Linux | Disables automatic 24-hour GitHub Releases update checks. |
 | `CLASSICMAC_PIPPIN_ROM_URL` | macOS, Windows, Linux (`PippinROMDownloader` / `catalog.cpp`) | Overrides the default Archive.org HTTPS mirrors used when downloading the 4 MB Pippin Kinka 1.3 boot ROM to `ROMs/pippin.rom` (must use `https://` and match Kinka 1.3's SHA-256 digest). |
+| `CLASSICMAC_G5_RADEON9800_ROM_URL` | macOS, Windows, Linux (`G5GraphicsROMDownloader` / `catalog.cpp`) | Overrides the default `mcchord.net` HTTPS URL used when downloading the 128 KB ATI Radeon 9800 Mac FCode ROM to `ROMs/ati-radeon-9800.rom` (must use `https://` and match its pinned SHA-256 digest). |
+| `CLASSICMAC_G5_RADEON7000_ROM_URL` | macOS, Windows, Linux (`G5GraphicsROMDownloader` / `catalog.cpp`) | Overrides the default `mcchord.net` HTTPS URL used when downloading the 128 KB ATI Radeon 7000 Mac FCode ROM to `ROMs/ati-radeon-7000.rom` (must use `https://` and match its pinned SHA-256 digest). |
 | `CLASSICMAC_PIPPIN_GAMES_URL` | macOS, Windows, Linux (`PippinGameCatalog` / `pippin.cpp`) | Overrides the Archive.org Pippin game metadata endpoints (`/metadata/bandai-pippin-redump/files` and `non-redump_apple-bandai_pippin`) with a custom HTTPS JSON feed. |
 | `CLASSICMAC_ATI_3D=off` | QEMU (`ati-vga`) | Diagnostic toggle: disables host OpenGL/Metal 3D acceleration while keeping ATI 2D display modes. |
 | `CLASSICMAC_PORTABLE_EXE` | Windows (`updater.cpp`) | Absolute path to the running portable `.exe` enabling in-place self-updates. |

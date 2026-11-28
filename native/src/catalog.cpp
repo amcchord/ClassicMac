@@ -1008,6 +1008,83 @@ QString install(const QJsonObject &entry, const QString &name,
       destinationDir.isEmpty() ? Model::documents() : destinationDir;
   return install(entry, dest, name, cancel, progress, targetFamily).folder;
 }
+static QString downloadVerifiedROMFile(const QStringList &urls,
+                                       const QString &destPath,
+                                       const QString &partPrefix,
+                                       qint64 expectedBytes,
+                                       const QByteArray &expectedSha256,
+                                       const QString &progressLabel,
+                                       const QString &sourceHostLabel,
+                                       const QString &failurePrefix,
+                                       std::atomic_bool &cancel,
+                                       const Progress &progress) {
+  const QString dirPath = QFileInfo(destPath).path();
+  if (!QDir().mkpath(dirPath))
+    fail("Could not create the ClassicMac ROMs folder.");
+
+  QString lastError = "Could not reach " + sourceHostLabel + ".";
+  for (const QString &rawUrl : urls) {
+    checkCancel(cancel);
+    const QString partPath =
+        dirPath + "/" + partPrefix + "." +
+        QUuid::createUuid().toString(QUuid::WithoutBraces);
+    auto removePart = qScopeGuard([&] { QFile::remove(partPath); });
+    QFile out(partPath);
+    if (!out.open(QFile::WriteOnly | QFile::Truncate))
+      fail("Could not create the temporary ROM file.");
+
+    QCryptographicHash hasher(QCryptographicHash::Sha256);
+    qint64 received = 0;
+    try {
+      if (progress)
+        progress("Connecting to " + sourceHostLabel, 0, expectedBytes);
+      request(
+          secureURL(rawUrl), {}, expectedBytes, cancel,
+          [&](QNetworkReply *reply) {
+            const int status =
+                reply->attribute(QNetworkRequest::HttpStatusCodeAttribute)
+                    .toInt();
+            if (status != 200)
+              fail(QString("Server returned HTTP %1.").arg(status));
+          },
+          [&](QByteArray chunk) {
+            if (received + chunk.size() > expectedBytes)
+              fail(QString("Downloaded ROM exceeded %1 bytes.")
+                       .arg(expectedBytes));
+            if (out.write(chunk) != chunk.size())
+              fail("Failed writing the ROM file.");
+            hasher.addData(chunk);
+            received += chunk.size();
+            if (progress)
+              progress("Downloading " + progressLabel, received, expectedBytes);
+          },
+          180000, true);
+      out.close();
+      checkCancel(cancel);
+      if (received != expectedBytes)
+        fail(QString("Incomplete ROM download (%1 of %2 bytes).")
+                 .arg(received)
+                 .arg(expectedBytes));
+      if (progress)
+        progress("Verifying SHA-256 checksum", expectedBytes, expectedBytes);
+      if (hasher.result().toHex() != expectedSha256)
+        fail("Downloaded ROM failed SHA-256 checksum verification.");
+      if (QFile::exists(destPath) && !QFile::remove(destPath))
+        fail("Could not replace existing " + QFileInfo(destPath).fileName() + ".");
+      if (!QFile::rename(partPath, destPath))
+        fail("Could not save " + QFileInfo(destPath).fileName() + ".");
+      removePart.dismiss();
+      return destPath;
+    } catch (const std::exception &e) {
+      out.close();
+      lastError = QString::fromUtf8(e.what());
+      if (cancel)
+        throw;
+    }
+  }
+  fail(failurePrefix + ": " + lastError);
+}
+
 QString downloadPippinROM(std::atomic_bool &cancel, const Progress &progress) {
   static constexpr qint64 kRomBytes = 4194304;
   static const QByteArray kExpectedSha256 =
@@ -1030,71 +1107,46 @@ QString downloadPippinROM(std::atomic_bool &cancel, const Progress &progress) {
                 "bandai%20pippin%2C19960920%20-%20kinka%201.3%2C-%203e6b3ee4-"
                 "a52528e9ce8c.rom");
   }
+  return downloadVerifiedROMFile(
+      urls, Model::pippinROMPath(), QStringLiteral(".pippin.rom.part"),
+      kRomBytes, kExpectedSha256, QStringLiteral("Pippin Kinka 1.3"),
+      QStringLiteral("archive.org"),
+      QStringLiteral("Could not download Pippin Kinka 1.3 ROM"), cancel,
+      progress);
+}
 
-  const QString destPath = Model::pippinROMPath();
-  const QString dirPath = QFileInfo(destPath).path();
-  if (!QDir().mkpath(dirPath))
-    fail("Could not create the ClassicMac ROMs folder.");
-
-  QString lastError = QStringLiteral("Could not reach archive.org.");
-  for (const QString &rawUrl : urls) {
-    checkCancel(cancel);
-    const QString partPath =
-        dirPath + "/.pippin.rom.part." +
-        QUuid::createUuid().toString(QUuid::WithoutBraces);
-    auto removePart = qScopeGuard([&] { QFile::remove(partPath); });
-    QFile out(partPath);
-    if (!out.open(QFile::WriteOnly | QFile::Truncate))
-      fail("Could not create the temporary Pippin ROM file.");
-
-    QCryptographicHash hasher(QCryptographicHash::Sha256);
-    qint64 received = 0;
-    try {
-      if (progress)
-        progress("Connecting to archive.org", 0, kRomBytes);
-      request(
-          secureURL(rawUrl), {}, kRomBytes, cancel,
-          [&](QNetworkReply *reply) {
-            const int status =
-                reply->attribute(QNetworkRequest::HttpStatusCodeAttribute)
-                    .toInt();
-            if (status != 200)
-              fail(QString("Server returned HTTP %1.").arg(status));
-          },
-          [&](QByteArray chunk) {
-            if (received + chunk.size() > kRomBytes)
-              fail("Downloaded ROM exceeded 4 MB.");
-            if (out.write(chunk) != chunk.size())
-              fail("Failed writing the Pippin ROM file.");
-            hasher.addData(chunk);
-            received += chunk.size();
-            if (progress)
-              progress("Downloading Pippin Kinka 1.3", received, kRomBytes);
-          },
-          180000, true);
-      out.close();
-      checkCancel(cancel);
-      if (received != kRomBytes)
-        fail(QString("Incomplete ROM download (%1 of %2 bytes).")
-                 .arg(received)
-                 .arg(kRomBytes));
-      if (progress)
-        progress("Verifying SHA-256 checksum", kRomBytes, kRomBytes);
-      if (hasher.result().toHex() != kExpectedSha256)
-        fail("Downloaded ROM failed SHA-256 checksum verification.");
-      if (QFile::exists(destPath) && !QFile::remove(destPath))
-        fail("Could not replace existing pippin.rom.");
-      if (!QFile::rename(partPath, destPath))
-        fail("Could not save pippin.rom.");
-      removePart.dismiss();
-      return destPath;
-    } catch (const std::exception &e) {
-      out.close();
-      lastError = QString::fromUtf8(e.what());
-      if (cancel)
-        throw;
-    }
+QString downloadG5GraphicsROM(const QString &card, std::atomic_bool &cancel,
+                              const Progress &progress) {
+  static constexpr qint64 kRomBytes = 131072;
+  QString envVar;
+  QString defaultUrl;
+  QByteArray expectedSha256;
+  QString label;
+  if (card == "atiRadeon9800") {
+    envVar = QStringLiteral("CLASSICMAC_G5_RADEON9800_ROM_URL");
+    defaultUrl =
+        QStringLiteral("https://mcchord.net/classicmac/roms/ati-radeon-9800-g5-v1.rom");
+    expectedSha256 =
+        "55bfd73835cd358c5ea8a3ae9fa2f5589e22c83e5a5249229de8c7f042004dbb";
+    label = QStringLiteral("ATI Radeon 9800 ROM");
+  } else if (card == "atiRadeon7000") {
+    envVar = QStringLiteral("CLASSICMAC_G5_RADEON7000_ROM_URL");
+    defaultUrl =
+        QStringLiteral("https://mcchord.net/classicmac/roms/ati-radeon-7000-g5-v1.rom");
+    expectedSha256 =
+        "471cfd4e58b0fddf7befc72ccf79ffd06460edc6a4c34cbae23ed9f329aebc0f";
+    label = QStringLiteral("ATI Radeon 7000 ROM");
+  } else {
+    fail("Automatic ROM download is only supported for ATI Radeon 9800 and 7000.");
   }
-  fail("Could not download Pippin Kinka 1.3 ROM: " + lastError);
+
+  const QString overrideUrl = qEnvironmentVariable(envVar.toUtf8().constData()).trimmed();
+  QString targetUrl = overrideUrl.isEmpty() ? defaultUrl : overrideUrl;
+  secureURL(targetUrl);
+  return downloadVerifiedROMFile(
+      {targetUrl}, Model::g5GraphicsROMPath(card),
+      ".g5-" + card + ".rom.part", kRomBytes, expectedSha256, label,
+      QStringLiteral("mcchord.net"), "Could not download " + label, cancel,
+      progress);
 }
 } // namespace Library

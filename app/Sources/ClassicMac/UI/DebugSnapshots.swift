@@ -108,6 +108,7 @@ enum DebugSnapshots {
         case "newmac": manager.presentNewMac()
         case "pippinwizard": manager.presentPippinWizard(parent: manager.libraryWindowRef ?? manager.mainWindow)
         case "pippinrom": manager.presentPippinROMDownload(machineName: "Apple Pippin") { _ in }
+        case "g5rom": manager.presentG5GraphicsROMDownload(card: .atiRadeon9800, machineName: "Power Mac G5") { _ in }
         case "icons": manager.presentIconPacks()
         case "guestwindow":
             // The screen window alone, for a stand-in emulator to connect to.

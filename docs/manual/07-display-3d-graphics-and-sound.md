@@ -54,7 +54,7 @@ Video hardware and resizing rules differ by machine family:
 | **Power Mac G4 (`ATI Radeon`)** | Emulated ATI Radeon R100 (`ati-vga,model=r100`, 32 MB VRAM) | 256 Colors, Thousands, Millions (inside guest **Monitors**) | `640 × 480` to `1920 × 1440` (within 162 MHz EDID clock); resizes live via `classicmac-display-control` |
 | **Power Mac G4 (Mac OS X)** | QEMU `-vga std` (64 MB VRAM, `VGA.romfile=`) | Millions (`32`-bit fixed) | `512 × 384` to `3840 × 2160` at startup; fixed desktop size (does not live-resize) |
 | **Power Mac G5 (`Standard`)** | QEMU `-vga std` (`64 MB` VRAM, `qemu_vga.ndrv`) | Millions (`32`-bit fixed) | `512 × 384` to `3840 × 2160` at startup; fixed desktop size (does not live-resize) |
-| **Power Mac G5 (`ATI Radeon 9800 / 7000`)** | `ati-radeon9800` (`gl=fast\|on\|off`) or `ati-vga,model=rv100,agp=on` (`pci.0,addr=0x10`, user Mac ROM required) | Millions (`32`-bit fixed) | Native Radeon 9800/7000 Mac FCode ROM resolution & 3D OpenGL/Metal acceleration (`gl`) |
+| **Power Mac G5 (`ATI Radeon 9800 / 7000`)** | `ati-radeon9800` (`gl=fast\|on\|off`) or `ati-vga,model=rv100,agp=on` (`pci.0,addr=0x10`, 128 KB Mac FCode ROM) | Millions (`32`-bit fixed) | Native Radeon 9800/7000 Mac FCode ROM resolution & 3D OpenGL/Metal acceleration (`gl`) |
 | **Apple / Bandai Pippin** | Apple Taos framebuffer (`-M pippin,video-out=ntsc\|pal\|vga`) with dirty-scanline tracking | Thousands (`16`-bit fixed) | `640 × 480` (NTSC / VGA) or `640 × 512` (PAL); fixed console size |
 | **Power Mac 7500 (Copland)** | DingusPPC built-in video | 256 Colors (`8`-bit fixed) | Fixed `640 × 480`; use `Control-+` and `Control-−` to scale window |
 
@@ -88,7 +88,7 @@ Power Mac G4 machines can switch their **Graphics card:** setting from **Standar
   <img src="../screenshots/manual/guest-os9-mega-deluxe.png" width="760" alt="Mac OS 9.2.2 Mega Deluxe running with ATI Radeon 3D acceleration active on Apple M5 Max">
 </p>
 
-On **Power Mac G5** (`powerMacG5`), **Graphics card:** also offers **ATI Radeon 9800 (3D acceleration)** (`atiRadeon9800`) with configurable host GL mode (**Fast**, **Compatibility**, **Software / Off** -> `g5GraphicsGLMode`) and **ATI Radeon 7000** (`atiRadeon7000`). Both G5 ATI cards require providing your own Mac card FCode ROM image (`g5GraphicsROMPath`) in **Get Info → Display** (`bootFromCD` does not override G5 ATI).
+On **Power Mac G5** (`powerMacG5`), **Graphics card:** also offers **ATI Radeon 9800 (AGP)** (`atiRadeon9800`) with configurable host GL mode (**Fast**, **Compatibility**, **Software / Off** -> `g5GraphicsGLMode`) and **ATI Radeon 7000 (AGP)** (`atiRadeon7000`). Both cards use an Apple/ATI Mac FCode ROM (`g5GraphicsROMPath`), which you can either supply locally via **Choose…** or let ClassicMac download over HTTPS from `mcchord.net` (`ROMs/ati-radeon-9800.rom` / `ROMs/ati-radeon-7000.rom`) after confirming the copyright notice (`bootFromCD` falls back to Standard VGA for installation discs).
 
 ### How the Emulated ATI Radeon R100 Works
 

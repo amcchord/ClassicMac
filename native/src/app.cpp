@@ -1250,6 +1250,180 @@ PWindow *App::guest(Engine *e) {
           });
   return w;
 }
+static bool promptVerifiedROMDownload(
+    QWidget *parent, const QString &dialogTitle, const QString &subtitle,
+    const QString &noticeBody, const QString &connectingLabel,
+    const QString &chooseDialogTitle, const QString &chooseFilter,
+    const std::function<QString(const QString &)> &validateLocal,
+    const std::function<void(const QString &)> &onChosenLocal,
+    const std::function<QString(std::atomic_bool &, const Library::Progress &)>
+        &performDownload) {
+  PDialog d(dialogTitle, {520, 368}, parent);
+  auto v = dialogLayout(&d);
+  v->addWidget(label(subtitle, &d, "regular", true));
+  auto noticeGroup = new PGroup("Copyright & Software License Notice", &d);
+  auto noticeBox = new QVBoxLayout(noticeGroup);
+  noticeBox->setContentsMargins(12, 24, 12, 10);
+  noticeBox->addWidget(label(noticeBody, noticeGroup, "small", true));
+  v->addWidget(noticeGroup);
+  auto ack = new PButton(
+      "I understand the copyright notice and confirm I am responsible for my "
+      "right to use this ROM.",
+      &d);
+  ack->toggleButton = true;
+  ack->setCheckable(true);
+  v->addWidget(ack);
+  auto status = label({}, &d, "small", true);
+  status->hide();
+  v->addWidget(status);
+  auto bar = new PProgress(&d);
+  bar->hide();
+  v->addWidget(bar);
+  v->addStretch();
+
+  bool ready = false;
+  bool busy = false;
+  std::atomic_bool cancel = false;
+  QFutureWatcher<QString> watcher;
+  QPointer<PButton> chooseBtn =
+      onChosenLocal ? button("Choose File…", nullptr, &d) : nullptr;
+  auto cancelBtn = button("Cancel", nullptr, &d);
+  auto dlBtn = button("Download ROM", nullptr, &d, true);
+  dlBtn->setEnabled(false);
+
+  auto updateButtons = [&] {
+    ack->setEnabled(!busy);
+    if (chooseBtn)
+      chooseBtn->setEnabled(!busy);
+    dlBtn->setEnabled(!busy && ack->isChecked());
+  };
+  QObject::connect(ack, &PButton::toggled, &d, [&](bool) { updateButtons(); });
+  if (chooseBtn) {
+    QObject::connect(chooseBtn, &PButton::clicked, &d, [&] {
+      const QString path =
+          QFileDialog::getOpenFileName(&d, chooseDialogTitle, {}, chooseFilter);
+      if (path.isEmpty())
+        return;
+      const QString err = validateLocal ? validateLocal(path) : QString();
+      if (!err.isEmpty()) {
+        status->setText(err);
+        status->show();
+        return;
+      }
+      onChosenLocal(path);
+      ready = true;
+      d.done();
+    });
+  }
+  QObject::connect(cancelBtn, &PButton::clicked, &d, [&] {
+    if (busy)
+      cancel = true;
+    else
+      d.done();
+  });
+  QObject::connect(dlBtn, &PButton::clicked, &d, [&] {
+    if (busy || !ack->isChecked())
+      return;
+    busy = true;
+    cancel = false;
+    updateButtons();
+    status->setText(connectingLabel);
+    status->show();
+    bar->setValue(-1);
+    bar->show();
+    auto progress = [&](QString phase, qint64 complete, qint64 total) {
+      QMetaObject::invokeMethod(
+          &d,
+          [=] {
+            if (total > 0 && phase.startsWith("Downloading")) {
+              status->setText(
+                  QString("%1… (%2%)").arg(phase).arg(complete * 100 / total));
+              bar->setValue(double(complete) / total);
+            } else {
+              status->setText(phase + "…");
+              bar->setValue(-1);
+            }
+          },
+          Qt::QueuedConnection);
+    };
+    watcher.setFuture(QtConcurrent::run([&cancel, progress, performDownload]() -> QString {
+      try {
+        performDownload(cancel, progress);
+        return {};
+      } catch (const std::exception &e) {
+        return QString::fromUtf8(e.what());
+      } catch (...) {
+        return QStringLiteral("Download failed.");
+      }
+    }));
+  });
+  QObject::connect(&watcher, &QFutureWatcher<QString>::finished, &d, [&] {
+    busy = false;
+    const QString err = watcher.result();
+    if (err.isEmpty()) {
+      ready = true;
+      d.done();
+    } else {
+      bar->hide();
+      status->setText(err);
+      status->show();
+      updateButtons();
+    }
+  });
+  d.canClose = [&] {
+    if (!busy)
+      return true;
+    cancel = true;
+    return false;
+  };
+  QList<PButton *> buttons;
+  if (chooseBtn)
+    buttons << chooseBtn;
+  buttons << cancelBtn << dlBtn;
+  buttonRow(v, buttons);
+  d.exec();
+  return ready;
+}
+
+static bool promptDownloadG5CardROM(
+    QWidget *parent, const QString &card, const QString &machineName,
+    std::function<void(const QString &)> onChosenLocal) {
+  const QString cardLabel = card == "atiRadeon9800"
+                                ? QStringLiteral("ATI Radeon 9800")
+                                : QStringLiteral("ATI Radeon 7000");
+  const QString subtitle =
+      machineName.isEmpty()
+          ? QString("Download the verified 128 KB %1 Mac FCode ROM from mcchord.net.")
+                .arg(cardLabel)
+          : QString("“%1” uses %2, which needs a 128 KB Mac FCode card ROM before starting.")
+                .arg(machineName, cardLabel);
+  const QString notice = QString(
+      "The %1 Mac FCode video ROM (128 KB) is copyrighted firmware originally "
+      "distributed by Apple Inc. and ATI Technologies Inc. (AMD).\n\n"
+      "ClassicMac does not bundle proprietary video ROMs inside the application. "
+      "Clicking Download ROM fetches the verified 128 KB FCode ROM over HTTPS "
+      "from mcchord.net and verifies its SHA-256 checksum. You are responsible "
+      "for confirming you have the legal right to download and use this firmware.")
+      .arg(cardLabel);
+  return promptVerifiedROMDownload(
+      parent, "Download " + cardLabel + " ROM", subtitle, notice,
+      QStringLiteral("Connecting to mcchord.net…"),
+      "Choose Apple Mac FCode Card ROM",
+      QStringLiteral("ROM images (*.rom *.bin *);;All files (*)"),
+      [cardLabel](const QString &path) -> QString {
+        const QFileInfo info(path);
+        if (!info.isFile() || info.isSymLink() || info.size() <= 0 ||
+            info.size() > 1048576) {
+          return cardLabel + " ROM files must be valid regular files up to 1 MB.";
+        }
+        return {};
+      },
+      std::move(onChosenLocal),
+      [card](std::atomic_bool &cancel, const Library::Progress &prog) {
+        return Library::downloadG5GraphicsROM(card, cancel, prog);
+      });
+}
+
 void App::startSelected() {
   auto m = current();
   if (!m)
@@ -1265,139 +1439,52 @@ void App::startSelected() {
     return;
   }
   if (m->family() == "pippin" && Model::resolvePippinROM(*m).isEmpty()) {
-    PDialog d("Download Pippin Boot ROM", {520, 360}, this);
-    auto v = dialogLayout(&d);
-    v->addWidget(label(
+    const bool ready = promptVerifiedROMDownload(
+        this, QStringLiteral("Download Pippin Boot ROM"),
         QString("“%1” needs a 4 MB Pippin Kinka boot ROM before it can start.")
             .arg(m->name()),
-        &d, "regular", true));
-    auto noticeGroup = new PGroup("Copyright & Software License Notice", &d);
-    auto noticeBox = new QVBoxLayout(noticeGroup);
-    noticeBox->setContentsMargins(12, 24, 12, 10);
-    noticeBox->addWidget(label(
-        "The Apple / Bandai Pippin boot ROM (Kinka 1.3, 1996) is copyrighted "
-        "firmware owned by Apple Inc. and Bandai Co., Ltd.\n\n"
-        "ClassicMac does not bundle or redistribute Pippin firmware. Clicking "
-        "Download ROM fetches the 4 MB ROM directly from the Internet Archive "
-        "(archive.org) and verifies its SHA-256 checksum. You are responsible "
-        "for confirming you have the legal right to download and use this ROM.",
-        noticeGroup, "small", true));
-    v->addWidget(noticeGroup);
-    auto ack = new PButton(
-        "I understand the copyright notice and confirm I am responsible for my "
-        "right to use this ROM.",
-        &d);
-    ack->toggleButton = true;
-    ack->setCheckable(true);
-    v->addWidget(ack);
-    auto status = label({}, &d, "small", true);
-    status->hide();
-    v->addWidget(status);
-    auto bar = new PProgress(&d);
-    bar->hide();
-    v->addWidget(bar);
-    v->addStretch();
-
-    bool ready = false;
-    bool busy = false;
-    std::atomic_bool cancel = false;
-    QFutureWatcher<QString> watcher;
-    auto chooseBtn = button("Choose File…", nullptr, &d);
-    auto cancelBtn = button("Cancel", nullptr, &d);
-    auto dlBtn = button("Download ROM", nullptr, &d, true);
-    dlBtn->setEnabled(false);
-
-    auto updateButtons = [&] {
-      ack->setEnabled(!busy);
-      chooseBtn->setEnabled(!busy);
-      dlBtn->setEnabled(!busy && ack->isChecked());
-    };
-    connect(ack, &PButton::toggled, &d, [&](bool) { updateButtons(); });
-    connect(chooseBtn, &PButton::clicked, &d, [&] {
-      const QString path = QFileDialog::getOpenFileName(
-          &d, "Choose a 4 MB Pippin Kinka Boot ROM", {},
-          "Pippin ROMs (*.rom *.bin);;All files (*)");
-      if (path.isEmpty())
-        return;
-      const QFileInfo info(path);
-      if (!info.isFile() || info.size() != 4194304) {
-        status->setText("Pippin boot ROMs must be exactly 4 MB (4,194,304 bytes).");
-        status->show();
-        return;
-      }
-      auto updated = m->config;
-      updated["pippinROMPath"] = path;
-      Model::writeJSON(m->folder + "/config.json", updated);
-      m->config = updated;
-      ready = true;
-      d.done();
-    });
-    connect(cancelBtn, &PButton::clicked, &d, [&] {
-      if (busy) {
-        cancel = true;
-      } else {
-        d.done();
-      }
-    });
-    connect(dlBtn, &PButton::clicked, &d, [&] {
-      if (busy || !ack->isChecked())
-        return;
-      busy = true;
-      cancel = false;
-      updateButtons();
-      status->setText("Connecting to archive.org…");
-      status->show();
-      bar->setValue(-1);
-      bar->show();
-      auto progress = [&](QString phase, qint64 complete, qint64 total) {
-        QMetaObject::invokeMethod(
-            &d,
-            [=] {
-              if (total > 0 && phase.startsWith("Downloading")) {
-                status->setText(
-                    QString("%1… (%2%)").arg(phase).arg(complete * 100 / total));
-                bar->setValue(double(complete) / total);
-              } else {
-                status->setText(phase + "…");
-                bar->setValue(-1);
-              }
-            },
-            Qt::QueuedConnection);
-      };
-      watcher.setFuture(QtConcurrent::run([&cancel, progress]() -> QString {
-        try {
-          Library::downloadPippinROM(cancel, progress);
+        QStringLiteral(
+            "The Apple / Bandai Pippin boot ROM (Kinka 1.3, 1996) is copyrighted "
+            "firmware owned by Apple Inc. and Bandai Co., Ltd.\n\n"
+            "ClassicMac does not bundle or redistribute Pippin firmware. Clicking "
+            "Download ROM fetches the 4 MB ROM directly from the Internet Archive "
+            "(archive.org) and verifies its SHA-256 checksum. You are responsible "
+            "for confirming you have the legal right to download and use this ROM."),
+        QStringLiteral("Connecting to archive.org…"),
+        QStringLiteral("Choose a 4 MB Pippin Kinka Boot ROM"),
+        QStringLiteral("Pippin ROMs (*.rom *.bin);;All files (*)"),
+        [](const QString &path) -> QString {
+          const QFileInfo info(path);
+          if (!info.isFile() || info.size() != 4194304)
+            return QStringLiteral("Pippin boot ROMs must be exactly 4 MB (4,194,304 bytes).");
           return {};
-        } catch (const std::exception &e) {
-          return QString::fromUtf8(e.what());
-        } catch (...) {
-          return QStringLiteral("Download failed.");
-        }
-      }));
-    });
-    connect(&watcher, &QFutureWatcher<QString>::finished, &d, [&] {
-      busy = false;
-      const QString err = watcher.result();
-      if (err.isEmpty()) {
-        ready = true;
-        d.done();
-      } else {
-        bar->hide();
-        status->setText(err);
-        status->show();
-        updateButtons();
-      }
-    });
-    d.canClose = [&] {
-      if (!busy)
-        return true;
-      cancel = true;
-      return false;
-    };
-    buttonRow(v, {chooseBtn, cancelBtn, dlBtn});
-    d.exec();
+        },
+        [&](const QString &path) {
+          auto updated = m->config;
+          updated["pippinROMPath"] = path;
+          Model::writeJSON(m->folder + "/config.json", updated);
+          m->config = updated;
+        },
+        [](std::atomic_bool &cancel, const Library::Progress &prog) {
+          return Library::downloadPippinROM(cancel, prog);
+        });
     if (!ready)
       return;
+  }
+  if (m->family() == "powerMacG5" && !m->config["bootFromCD"].toBool()) {
+    const QString card = m->config["graphicsCard"].toString();
+    if ((card == "atiRadeon9800" || card == "atiRadeon7000") &&
+        Model::resolveG5GraphicsROM(*m, card).isEmpty()) {
+      const bool ready = promptDownloadG5CardROM(
+          this, card, m->name(), [&](const QString &path) {
+            auto updated = m->config;
+            updated["g5GraphicsROMPath"] = path;
+            Model::writeJSON(m->folder + "/config.json", updated);
+            m->config = updated;
+          });
+      if (!ready)
+        return;
+    }
   }
   auto id = m->id();
   e = new Engine(*m, this);
@@ -1816,13 +1903,28 @@ void App::showEditor(bool create) {
       auto romLabel = label("", &d, "small", true);
       auto clearRom = button("Clear", nullptr, &d);
       auto syncRom = [&] {
-        const auto romName = QFileInfo(g5RomPath).fileName();
-        romLabel->setText(g5RomPath.isEmpty()
-                              ? "None chosen (required for Radeon)"
-                              : (romName.isEmpty()
-                                     ? QDir::toNativeSeparators(g5RomPath)
-                                     : romName));
-        romLabel->setToolTip(QDir::toNativeSeparators(g5RomPath));
+        const QString card = graphics->currentData().toString();
+        QString effective;
+        QString tooltip;
+        if (!g5RomPath.isEmpty()) {
+          effective = QFileInfo(g5RomPath).fileName();
+          if (effective.isEmpty())
+            effective = QDir::toNativeSeparators(g5RomPath);
+          tooltip = QDir::toNativeSeparators(g5RomPath);
+        } else if (card == "atiRadeon9800" || card == "atiRadeon7000") {
+          Model::Machine probe = m ? *m : Model::Machine{};
+          probe.config["graphicsCard"] = card;
+          probe.config.remove("g5GraphicsROMPath");
+          const QString resolved = Model::resolveG5GraphicsROM(probe, card);
+          if (!resolved.isEmpty()) {
+            effective = QFileInfo(resolved).fileName() + QStringLiteral(" (Shared)");
+            tooltip = QDir::toNativeSeparators(resolved);
+          } else {
+            effective = QStringLiteral("Not set (Download or Choose)");
+          }
+        }
+        romLabel->setText(effective);
+        romLabel->setToolTip(tooltip);
         clearRom->setEnabled(!g5RomPath.isEmpty());
       };
       connect(clearRom, &PButton::clicked, &d, [&] {
@@ -1841,8 +1943,20 @@ void App::showEditor(bool create) {
             }
           },
           &d);
+      auto downloadRom = button(
+          "Download…",
+          [&] {
+            const QString card = graphics->currentData().toString();
+            const QString targetName = m ? m->name() : name->text();
+            if (promptDownloadG5CardROM(&d, card, targetName, nullptr)) {
+              g5RomPath.clear();
+              syncRom();
+            }
+          },
+          &d);
       syncRom();
       romRow->addWidget(chooseRom);
+      romRow->addWidget(downloadRom);
       romRow->addWidget(clearRom);
       romRow->addWidget(romLabel, 1);
       auto romCaption = label("Card ROM:", &d);
@@ -1865,9 +1979,11 @@ void App::showEditor(bool create) {
         romCaption->setVisible(isCard);
         romLabel->setVisible(isCard);
         chooseRom->setVisible(isCard);
+        downloadRom->setVisible(isCard);
         clearRom->setVisible(isCard);
         glCaption->setVisible(is9800);
         glMode->setVisible(is9800);
+        syncRom();
       };
       syncG5Graphics();
       connect(graphics, qOverload<int>(&QComboBox::currentIndexChanged), &d,

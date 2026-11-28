@@ -96,6 +96,7 @@ final class QEMUManager: ObservableObject {
     @Published var lastError: AppError?
     @Published private(set) var pendingStopID: UUID?
     @Published var pendingMissingPippinROMVM: VMConfig?
+    @Published var pendingMissingG5GraphicsROMVM: VMConfig?
 
     private var coplandControls: [UUID: Pipe] = [:]
     private var processes: [UUID: Process] = [:]
@@ -179,6 +180,12 @@ final class QEMUManager: ObservableObject {
         }
         if config.machineFamily == .pippin && PippinMachine.resolveROMURL(for: config) == nil {
             pendingMissingPippinROMVM = config
+            return
+        }
+        if config.machineFamily == .powerMacG5 &&
+            QEMUManager.effectiveGraphicsCard(for: config).isG5Card &&
+            G5GraphicsROM.resolveROMURL(for: config) == nil {
+            pendingMissingG5GraphicsROMVM = config
             return
         }
         if let preflightError = QEMUManager.preflight(config) {
@@ -1072,22 +1079,18 @@ final class QEMUManager: ObservableObject {
             }
             let activeCard = effectiveGraphicsCard(for: config)
             if activeCard.isG5Card {
-                guard let romPath = config.g5GraphicsROMPath, !romPath.isEmpty else {
+                guard let romURL = G5GraphicsROM.resolveROMURL(for: config) else {
                     return AppError(
                         title,
-                        "\(activeCard.label) requires an Apple Mac FCode card ROM. Choose a ROM file in Get Info → Display or switch to Standard graphics."
+                        "\(activeCard.label) requires an Apple Mac FCode card ROM. Download it or choose a ROM file in Get Info → Display, or switch to Standard graphics."
                     )
                 }
-                let romURL = URL(fileURLWithPath: romPath)
-                let romValues = try? romURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-                guard romValues?.isRegularFile == true,
-                      romValues?.isSymbolicLink == false,
-                      let size = romValues?.fileSize,
-                      (1...1_048_576).contains(size),
-                      fm.isReadableFile(atPath: romURL.path) else {
+                do {
+                    _ = try G5GraphicsROM.validateROM(at: romURL, for: activeCard)
+                } catch {
                     return AppError(
                         title,
-                        "The selected \(activeCard.label) ROM file could not be read or has an invalid size. Choose it again in Get Info → Display."
+                        "\(error.localizedDescription) Choose or download it again in Get Info → Display."
                     )
                 }
             }
@@ -1294,9 +1297,10 @@ final class QEMUManager: ObservableObject {
             "-boot", bootCD ? "d" : "c",
         ]
 
+        let g5ROMPath = G5GraphicsROM.resolveROMURL(for: config)?.path ?? config.g5GraphicsROMPath
         switch effectiveGraphicsCard(for: config) {
         case .atiRadeon9800:
-            if let romPath = config.g5GraphicsROMPath, !romPath.isEmpty {
+            if let romPath = g5ROMPath, !romPath.isEmpty {
                 args += [
                     "-vga", "none",
                     "-device", "ati-radeon9800,bus=pci.0,addr=0x10,gl=\(config.effectiveG5GLMode.rawValue),romfile=\(qemuEscape(romPath))",
@@ -1305,7 +1309,7 @@ final class QEMUManager: ObservableObject {
                 args += ["-vga", "std", "-global", "VGA.vgamem_mb=64", "-g", "\(width)x\(height)x32"]
             }
         case .atiRadeon7000:
-            if let romPath = config.g5GraphicsROMPath, !romPath.isEmpty {
+            if let romPath = g5ROMPath, !romPath.isEmpty {
                 args += [
                     "-vga", "none",
                     "-device", "ati-vga,model=rv100,bus=pci.0,addr=0x10,agp=on,romfile=\(qemuEscape(romPath))",

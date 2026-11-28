@@ -226,3 +226,25 @@ and checked against the disk capacity and stored member size. OS X archives can
 carry the matching 16 KiB startup memory. Import assigns a fresh machine ID.
 
 [Integration and verification](../retroboot-3.0.0-parity.md)
+
+## Power Mac G5 Radeon FCode ROMs — November 28, 2026
+
+ClassicMac hosts verified 128 KB Power Mac G5 ATI FCode video card ROMs under
+`/var/www/mcchord.net/classicmac/roms/` for opt-in download after user
+copyright confirmation (no proprietary video ROMs are bundled in application
+installers):
+
+- **ATI Radeon 9800 XT Mac Edition (`113-A14404-123`):**
+  <https://mcchord.net/classicmac/roms/ati-radeon-9800-g5-v1.rom>
+  (`131072` bytes, SHA-256
+  `55bfd73835cd358c5ea8a3ae9fa2f5589e22c83e5a5249229de8c7f042004dbb`,
+  PCI `1002:4e48`)
+- **ATI Radeon 7000 Mac Edition (`113-85501-226`):**
+  <https://mcchord.net/classicmac/roms/ati-radeon-7000-g5-v1.rom>
+  (`131072` bytes, SHA-256
+  `471cfd4e58b0fddf7befc72ccf79ffd06460edc6a4c34cbae23ed9f329aebc0f`,
+  PCI `1002:5159`)
+
+Both files were uploaded via temporary staging names, verified for exact size and
+SHA-256 on `mcchord.net`, atomically promoted (`chmod 644`), and verified via
+public HTTPS retrieval, SHA-256 check, and HTTP `206` byte-range requests.

@@ -288,4 +288,135 @@ final class PowerMacG5Tests: XCTestCase {
         XCTAssertTrue(entry(version: "10.5.8").supportsPowerMacG5)
         XCTAssertFalse(entry(version: "9.2.2", family: .powerMacG4).supportsPowerMacG5)
     }
+
+    func testG5GraphicsROMResolutionAndValidation() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("g5-rom-res-\(UUID().uuidString)", isDirectory: true)
+        let sharedDir = root.appendingPathComponent("ROMs", isDirectory: true)
+        let bundleDir = root.appendingPathComponent("TestG5.classic", isDirectory: true)
+        try FileManager.default.createDirectory(at: sharedDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: bundleDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        var vm = makeG5Config(graphicsCard: .atiRadeon9800, bundleURL: bundleDir)
+        XCTAssertNil(G5GraphicsROM.resolveROMURL(for: vm, sharedDirectory: sharedDir))
+
+        let shared9800 = sharedDir.appendingPathComponent("ati-radeon-9800.rom")
+        try Data(repeating: 0xAA, count: G5GraphicsROM.romByteCount).write(to: shared9800)
+        XCTAssertEqual(
+            G5GraphicsROM.resolveROMURL(for: vm, sharedDirectory: sharedDir)?.standardizedFileURL,
+            shared9800.standardizedFileURL
+        )
+
+        let bundle9800 = bundleDir.appendingPathComponent("radeon9800.rom")
+        try Data(repeating: 0xBB, count: G5GraphicsROM.romByteCount).write(to: bundle9800)
+        XCTAssertEqual(
+            G5GraphicsROM.resolveROMURL(for: vm, sharedDirectory: sharedDir)?.standardizedFileURL,
+            bundle9800.standardizedFileURL
+        )
+
+        let explicit9800 = root.appendingPathComponent("explicit-9800.rom")
+        try Data(repeating: 0xCC, count: G5GraphicsROM.romByteCount).write(to: explicit9800)
+        vm.g5GraphicsROMPath = explicit9800.path
+        XCTAssertEqual(
+            G5GraphicsROM.resolveROMURL(for: vm, sharedDirectory: sharedDir)?.standardizedFileURL,
+            explicit9800.standardizedFileURL
+        )
+        // buildArguments uses resolved ROM even when g5GraphicsROMPath is nil.
+        vm.g5GraphicsROMPath = nil
+        let args = QEMUManager.buildArguments(for: vm)
+        XCTAssertTrue(optionValues("-device", in: args).contains { $0.contains("romfile=\(bundle9800.path)") })
+
+        // Validate rejects wrong-vendor PCIR option ROM, accepts ATI PCIR option ROM.
+        var badROM = Data(repeating: 0, count: 64)
+        badROM[0] = 0x55; badROM[1] = 0xAA; badROM[0x18] = 0x20
+        badROM.replaceSubrange(0x20..<0x24, with: Data("PCIR".utf8))
+        badROM[0x24] = 0xDE; badROM[0x25] = 0x10 // NVIDIA, not ATI 0x1002
+        let badURL = root.appendingPathComponent("nvidia.rom")
+        try badROM.write(to: badURL)
+        XCTAssertThrowsError(try G5GraphicsROM.validateROM(at: badURL, for: .atiRadeon7000))
+
+        badROM[0x24] = 0x02; badROM[0x25] = 0x10 // ATI 0x1002
+        let atiURL = root.appendingPathComponent("custom-ati.rom")
+        try badROM.write(to: atiURL)
+        let validated = try G5GraphicsROM.validateROM(at: atiURL, for: .atiRadeon7000)
+        XCTAssertTrue(validated.contains("ATI Radeon 7000"))
+    }
+
+    func testG5GraphicsROMDownloaderVerifiesHTTPSAndSHA256() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("g5-rom-dl-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let payload = Data(repeating: 0x42, count: G5GraphicsROM.romByteCount)
+        let payloadSHA = G5GraphicsROM.sha256Hex(of: payload)
+        final class MockG5ROMURLProtocol: URLProtocol {
+            nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                do {
+                    guard let handler = Self.handler else { fatalError("Missing handler") }
+                    let (resp, data) = try handler(request)
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: data)
+                    client?.urlProtocolDidFinishLoading(self)
+                } catch {
+                    client?.urlProtocol(self, didFailWithError: error)
+                }
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockG5ROMURLProtocol.self]
+        let session = URLSession(configuration: cfg)
+
+        // Reject insecure HTTP override.
+        do {
+            _ = try await G5GraphicsROMDownloader.downloadROM(
+                for: .atiRadeon9800,
+                to: root.appendingPathComponent("bad-scheme.rom"),
+                url: URL(string: "http://example.com/rom.bin")!,
+                expectedSHA256: payloadSHA,
+                session: session
+            )
+            XCTFail("Expected HTTP rejection")
+        } catch {}
+
+        // Successful HTTPS verified download.
+        let goodURL = URL(string: "https://mcchord.net/classicmac/roms/ati-radeon-9800-g5-v1.rom")!
+        MockG5ROMURLProtocol.handler = { req in
+            let resp = HTTPURLResponse(
+                url: req.url ?? goodURL,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Length": String(payload.count)]
+            )!
+            return (resp, payload)
+        }
+        let dest = root.appendingPathComponent("ati-radeon-9800.rom")
+        let installed = try await G5GraphicsROMDownloader.downloadROM(
+            for: .atiRadeon9800,
+            to: dest,
+            url: goodURL,
+            expectedSHA256: payloadSHA,
+            session: session
+        )
+        XCTAssertEqual(installed, dest)
+        XCTAssertEqual(try Data(contentsOf: dest), payload)
+
+        // Reject SHA-256 mismatch without overwriting destination.
+        do {
+            _ = try await G5GraphicsROMDownloader.downloadROM(
+                for: .atiRadeon9800,
+                to: root.appendingPathComponent("bad-sha.rom"),
+                url: goodURL,
+                expectedSHA256: String(repeating: "0", count: 64),
+                session: session
+            )
+            XCTFail("Expected SHA mismatch failure")
+        } catch {}
+    }
 }

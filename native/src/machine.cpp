@@ -871,7 +871,9 @@ QStringList qemuArguments(const Machine &m, int port,
       << "-boot" << (cdBoot ? "d" : "c");
     const QString card =
         cdBoot ? QStringLiteral("standard") : s("graphicsCard");
-    const QString romPath = s("g5GraphicsROMPath");
+    QString romPath = resolveG5GraphicsROM(m, card);
+    if (romPath.isEmpty())
+      romPath = s("g5GraphicsROMPath");
     if (card == "atiRadeon9800" && !romPath.isEmpty()) {
       a << "-vga" << "none" << "-device"
         << QString("ati-radeon9800,bus=pci.0,addr=0x10,gl=%1,romfile=%2")
@@ -1101,6 +1103,52 @@ QString resolvePippinROM(const Machine &m) {
     if (QFileInfo(candidate).isFile())
       return candidate;
   }
+  return {};
+}
+QString g5GraphicsROMPath(const QString &card) {
+  if (card == "atiRadeon9800")
+    return dataDirectory() + "/ROMs/ati-radeon-9800.rom";
+  if (card == "atiRadeon7000")
+    return dataDirectory() + "/ROMs/ati-radeon-7000.rom";
+  return {};
+}
+static bool isReadableG5ROM(const QString &path) {
+  if (path.isEmpty())
+    return false;
+  const QFileInfo info(path);
+  return info.isFile() && !info.isSymLink() && info.isReadable() &&
+         info.size() > 0 && info.size() <= 1048576;
+}
+QString resolveG5GraphicsROM(const Machine &m, const QString &cardOverride) {
+  const QString card =
+      cardOverride.isEmpty() ? m.config["graphicsCard"].toString() : cardOverride;
+  if (card != "atiRadeon9800" && card != "atiRadeon7000")
+    return {};
+  const QString explicitPath =
+      m.config["g5GraphicsROMPath"].toString().trimmed();
+  if ((cardOverride.isEmpty() ||
+       card == m.config["graphicsCard"].toString()) &&
+      isReadableG5ROM(explicitPath)) {
+    return explicitPath;
+  }
+  const QStringList bundleNames =
+      card == "atiRadeon9800"
+          ? QStringList{"ati-radeon-9800.rom", "radeon9800.rom"}
+          : QStringList{"ati-radeon-7000.rom", "radeon7000.rom"};
+  for (const QString &name : bundleNames) {
+    const QString candidate = m.folder + "/" + name;
+    if (isReadableG5ROM(candidate))
+      return candidate;
+  }
+  const QString shared = g5GraphicsROMPath(card);
+  if (isReadableG5ROM(shared))
+    return shared;
+  const QString bundled =
+      runtime() + "/" +
+      (card == "atiRadeon9800" ? QStringLiteral("ati-radeon-9800.rom")
+                               : QStringLiteral("ati-radeon-7000.rom"));
+  if (isReadableG5ROM(bundled))
+    return bundled;
   return {};
 }
 } // namespace Model

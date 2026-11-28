@@ -82,6 +82,22 @@ enum AppPaths {
         supportDir.appendingPathComponent("ROMs", isDirectory: true).appendingPathComponent("pippin.rom")
     }
 
+    static var g5Radeon9800ROM: URL {
+        supportDir.appendingPathComponent("ROMs", isDirectory: true).appendingPathComponent("ati-radeon-9800.rom")
+    }
+
+    static var g5Radeon7000ROM: URL {
+        supportDir.appendingPathComponent("ROMs", isDirectory: true).appendingPathComponent("ati-radeon-7000.rom")
+    }
+
+    static func g5GraphicsROM(for card: GraphicsCard) -> URL? {
+        switch card {
+        case .atiRadeon9800: return g5Radeon9800ROM
+        case .atiRadeon7000: return g5Radeon7000ROM
+        case .standard, .atiRadeon: return nil
+        }
+    }
+
     static var qemuImgBinary: URL {
         if let helper = helperBinary(app: helperAppName(for: .quadra800), binary: "qemu-img") {
             return helper

@@ -12,8 +12,8 @@ ClassicMac runs Power Mac G5 guests (`PowerMac7,3`, PowerPC 970FX) on an isolate
 - **Input**: K2 OHCI USB keyboard and mouse, plus optional `usb-tablet` for seamless pointer integration (and NEC uPD720101 USB 2.0 EHCI).
 - **Graphics**:
   - **Standard** (`-vga std` + `qemu_vga.ndrv`, 64 MB VRAM, arbitrary preset or custom resolutions at 32-bit Millions of colors).
-  - **ATI Radeon 9800** (`ati-radeon9800` on `pci.0,addr=0x10`, with host OpenGL/Metal acceleration via `gl=fast|on|off` and a user-supplied Mac card ROM).
-  - **ATI Radeon 7000** (`ati-vga,model=rv100,agp=on` on `pci.0,addr=0x10`, with a user-supplied Mac card ROM).
+  - **ATI Radeon 9800** (`ati-radeon9800` on `pci.0,addr=0x10`, with host OpenGL/Metal acceleration via `gl=fast|on|off` and a 128 KB Apple OEM Radeon 9800 XT Mac FCode ROM downloadable after copyright confirmation from `https://mcchord.net/classicmac/roms/ati-radeon-9800-g5-v1.rom` into ClassicMac's `ROMs/ati-radeon-9800.rom` or user-supplied).
+  - **ATI Radeon 7000** (`ati-vga,model=rv100,agp=on` on `pci.0,addr=0x10`, with a 128 KB ATI Radeon 7000 Mac FCode ROM downloadable after copyright confirmation from `https://mcchord.net/classicmac/roms/ati-radeon-7000-g5-v1.rom` into ClassicMac's `ROMs/ati-radeon-7000.rom` or user-supplied).
 - **Shared folder**: `virtio-9p-pci` in PCI-X slot (`bus=pcix1,addr=0x2`) with `macos_compat=on` (requires the `osx9p` guest extension inside Mac OS X).
 
 ## Pinned source & firmware

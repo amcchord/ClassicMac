@@ -577,13 +577,13 @@ void Engine::start() {
         cdBoot ? QStringLiteral("standard")
                : machine.config["graphicsCard"].toString();
     if (card == "atiRadeon9800" || card == "atiRadeon7000") {
-      const QString romPath = machine.config["g5GraphicsROMPath"].toString();
+      const QString romPath = Model::resolveG5GraphicsROM(machine, card);
       const QFileInfo romInfo(romPath);
       if (romPath.isEmpty() || romInfo.isSymLink() || !romInfo.isFile() ||
           !romInfo.isReadable() || romInfo.size() <= 0 ||
           romInfo.size() > 1048576) {
         fail("The selected ATI Radeon card requires a valid Apple Mac FCode "
-             "card ROM file (up to 1 MB) configured in Get Info.");
+             "card ROM file (up to 1 MB). Download it or choose a ROM file in Get Info.");
       }
     }
   } else if (family == "pippin") {

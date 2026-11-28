@@ -29,6 +29,9 @@ Machine createMachine(QString name, QString family, int size,
 QString binary(const QString &name);
 QString pippinROMPath();
 QString resolvePippinROM(const Machine &m);
+QString g5GraphicsROMPath(const QString &card);
+QString resolveG5GraphicsROM(const Machine &m,
+                             const QString &cardOverride = {});
 bool supportsHostSharing();
 QString sanitizedName(const QString &raw);
 QProcessEnvironment hostEnvironment();

@@ -437,19 +437,40 @@ struct SettingsDialog: View {
                     }
                     if config.graphicsCard.isG5Card {
                         GridRow {
+                            let _ = romRefreshToken
                             Text("Card ROM:").platinumText(.emphasis).gridColumnAlignment(.trailing)
+                            let resolved = G5GraphicsROM.resolveROMURL(for: config)
                             HStack(spacing: 6) {
-                                Text(config.g5GraphicsROMPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "None chosen")
-                                    .platinumText(config.g5GraphicsROMPath == nil ? .detail : .body)
+                                Text(resolved?.lastPathComponent ?? "None chosen")
+                                    .platinumText(resolved == nil ? .detail : .body)
                                     .lineLimit(1).truncationMode(.middle)
-                                    .frame(maxWidth: 165, alignment: .leading)
-                                    .help(config.g5GraphicsROMPath ?? "")
-                                PlatinumButton("Choose…", minWidth: 70, action: chooseG5ROM)
-                                if config.g5GraphicsROMPath != nil {
-                                    PlatinumButton("Clear", minWidth: 52) {
+                                    .frame(maxWidth: 140, alignment: .leading)
+                                    .help(resolved?.path ?? "")
+                                PlatinumButton("Choose…", minWidth: 66, action: chooseG5ROM)
+                                PlatinumButton("Download…", minWidth: 78) {
+                                    WindowManager.shared.presentG5GraphicsROMDownload(
+                                        card: config.graphicsCard,
+                                        machineName: config.name,
+                                        parent: handle.window
+                                    ) { _ in
+                                        errorMessage = nil
                                         config.g5GraphicsROMPath = nil
+                                        romRefreshToken += 1
                                     }
                                 }
+                                if config.g5GraphicsROMPath != nil {
+                                    PlatinumButton("Clear", minWidth: 50) {
+                                        config.g5GraphicsROMPath = nil
+                                        romRefreshToken += 1
+                                    }
+                                }
+                            }
+                        }
+                        if let romURL = G5GraphicsROM.resolveROMURL(for: config),
+                           let label = try? G5GraphicsROM.validateROM(at: romURL, for: config.graphicsCard) {
+                            GridRow {
+                                Color.clear.frame(width: 1, height: 1)
+                                Text(label).platinumText(.detail).id(romRefreshToken)
                             }
                         }
                         if config.graphicsCard == .atiRadeon9800 {
@@ -515,9 +536,9 @@ struct SettingsDialog: View {
         case .atiRadeon:
             return "An emulated Radeon that uses Mac OS 9's own ATI drivers, so 3D games are drawn by this computer's GPU. Needs ATI's software in Mac OS, as in the Library's Deluxe Macs; without it the Mac starts at 640 × 480. Resizing the window changes the Mac’s resolution, up to 1920 × 1440. CD starts use the Standard card."
         case .atiRadeon9800:
-            return "AGP ATI Radeon 9800 Pro for Quartz Extreme and OpenGL in Mac OS X 10.3.9–10.5. Requires your own Apple Mac FCode card ROM file."
+            return "AGP ATI Radeon 9800 Pro for Quartz Extreme and OpenGL in Mac OS X 10.3.9–10.5. Download the verified Mac FCode ROM (after confirming copyright) or choose your own ROM file."
         case .atiRadeon7000:
-            return "AGP ATI Radeon 7000 / VE (RV100) for Mac OS X. Requires your own Apple Mac FCode card ROM file."
+            return "AGP ATI Radeon 7000 / VE (RV100) for Mac OS X. Download the verified Mac FCode ROM (after confirming copyright) or choose your own ROM file."
         }
     }
 
@@ -530,6 +551,7 @@ struct SettingsDialog: View {
         if panel.runModal() == .OK, let url = panel.url {
             config.g5GraphicsROMPath = url.path
             errorMessage = nil
+            romRefreshToken += 1
         }
     }
 
@@ -548,6 +570,7 @@ struct SettingsDialog: View {
                 } else if card.isG5Card {
                     config.customResolution = false
                 }
+                romRefreshToken += 1
                 coerceDepth()
             }
         )

@@ -24,6 +24,8 @@ QString install(const QJsonObject &entry, const QString &name,
                 const QString &destinationDir = {},
                 const QString &targetFamily = {});
 QString downloadPippinROM(std::atomic_bool &cancel, const Progress &progress);
+QString downloadG5GraphicsROM(const QString &card, std::atomic_bool &cancel,
+                              const Progress &progress);
 QString displayTitle(const QJsonObject &entry);
 QString cleanSummary(const QJsonObject &entry);
 void extract(const QString &archive, const QString &folder,
