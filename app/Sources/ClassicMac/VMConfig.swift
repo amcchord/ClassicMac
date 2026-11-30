@@ -588,7 +588,7 @@ struct VMConfig: Codable, Identifiable, Hashable {
     // particular Mac OS 9 on the Power Mac loses sound and becomes unstable
     // with 1 GB or more of RAM, so early PPC configs with bigger values are
     // pulled back to 896 MB.
-    private mutating func sanitize() {
+    mutating func sanitize() {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         name = trimmedName.isEmpty ? machineFamily.defaultName : trimmedName
 

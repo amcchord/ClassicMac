@@ -1,6 +1,6 @@
 # 13. Apple / Bandai Pippin Support
 
-ClassicMac 5.2.5 includes native **Apple / Bandai Pippin** console emulation (`-M pippin`) built directly into `qemu-system-ppc` across **macOS**, **Windows**, and **Linux**—no external DingusPPC binary or helper runtime required. You can set up a complete Pippin console in minutes using the guided **Apple Pippin Setup Wizard** (accessible from the **Mac OS Library** window), download verified discs directly from Archive.org, and play with full AppleJack keyboard and physical game controller mapping.
+ClassicMac 5.3.0 includes native **Apple / Bandai Pippin** console emulation (`-M pippin`) built directly into `qemu-system-ppc` across **macOS**, **Windows**, and **Linux**—no external DingusPPC binary or helper runtime required. You can set up a complete Pippin console in minutes using the guided **Apple Pippin Setup Wizard** (accessible from the **Mac OS Library** window), download verified discs directly from Archive.org, play with full AppleJack keyboard and physical game controller mapping, or launch games directly in Full Screen from **LaunchBox** and other game frontends.
 
 <p align="center">
   <img src="../screenshots/manual/guest-pippin-marathon.png" width="400" alt="Super Marathon running on the emulated Apple / Bandai Pippin inside ClassicMac">
@@ -189,8 +189,31 @@ Open **Get Info… → Display** (while shut down) to configure Pippin video out
 
 Under the hood, QEMU emulates the Apple **Taos** display & VBL interrupt controller with `DIRTY_MEMORY_VGA` scanline tracking, RGB555 and 8-bit CLUT fast paths, and I2C hooks for the **Athens Q233** (`0x29`) pixel clock, **Bt856** (`0x44`) video encoder, and **TDA7433** (`0x45`) audio/volume processor.
 
-- **Window Scaling:** Pippin runs at a fixed console resolution (`640 × 480` or `640 × 512`) and defaults to **Fit Window** mode; switch to **1×**, **2×**, or **Full Screen** (`Control-Command-F`) from the guest window toolbar.
+- **Window Scaling:** Pippin runs at a fixed console resolution (`640 × 480` or `640 × 512`) and defaults to **Fit Window** mode; switch to **1×**, **2×**, or **Full Screen** (`Control-Command-F` on macOS, `Alt+Enter` / `Ctrl+Alt+F` on Windows/Linux) from the guest window toolbar, or launch straight into full screen from a frontend using `--launch --fullscreen`.
 - **Browser Display (macOS):** Checking **Show the Pippin in a web browser** (`useBrowserDisplay`) launches the local token-authenticated noVNC viewer on `127.0.0.1` instead of the native Platinum window.
+
+---
+
+## Launching Pippin Games from LaunchBox & Other Frontends
+
+ClassicMac supports direct, headless-launcher-friendly command-line launching across **macOS**, **Windows**, and **Linux** so frontends like **LaunchBox / Big Box**, **ES-DE**, **Playnite**, and **Pegasus** can boot straight into a Pippin game in Full Screen without showing the ClassicMac Home window:
+
+```bash
+# Windows (LaunchBox emulator command-line parameters: --launch --fullscreen --pippin --cd)
+ClassicMac-5.3.0-windows-x64.exe --launch --fullscreen --pippin --cd "C:\Games\Pippin\Super Marathon.zip"
+
+# Linux AppImage
+./ClassicMac-5.3.0-linux-x64.AppImage --launch --fullscreen --pippin --cd "/path/to/Super Marathon.zip"
+
+# macOS
+/Applications/ClassicMac.app/Contents/MacOS/ClassicMac --launch --fullscreen --pippin --cd "/path/to/Super Marathon.zip"
+```
+
+- **Zero-setup target:** If you do not already have a Pippin console in your ClassicMac library, passing `--pippin` automatically creates and registers `Apple Pippin.classic` in your ClassicMac documents folder (`flash.img`, `nvram.img`, `pram.img`, and default AppleJack controls).
+- **Direct `.zip`, `.bin`/`.cue`, and `.iso` support:** Standard 2048-byte `.iso`/`.toast`/`.cdr`/`.img` discs mount directly in place. Raw 2352-byte `.bin`/`.cue` sets and `.zip` archives are automatically converted to `.iso` on first launch and cached for instant subsequent starts without modifying your saved `.classic` configuration.
+- **Clean exit for frontends:** Closing the fullscreen window (`Alt+F4` on Windows/Linux, `Cmd+Q` on macOS, or `SIGINT`/`SIGTERM`) cleanly flushes Save Flash (`128 KB`) via QMP/HMP `quit` and exits ClassicMac so LaunchBox returns immediately.
+
+See **[Chapter 12: Configuration, Bundles & Environment Reference](12-configuration-and-cli-reference.md#command-line-game-launching-and-frontend-reference)** for the full flag reference, per-game `.classic/config.json` setup, and PowerPC Mac examples.
 
 ---
 

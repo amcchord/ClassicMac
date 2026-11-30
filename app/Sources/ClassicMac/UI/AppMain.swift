@@ -3,13 +3,41 @@ import SwiftUI
 import PlatinumKit
 
 @main
+@MainActor
 enum ClassicMacMain {
     static func main() {
-        let app = NSApplication.shared
-        let delegate = AppDelegate()
-        app.delegate = delegate
-        app.setActivationPolicy(.regular)
-        withExtendedLifetime(delegate) { app.run() }
+        let parsed: CLIParseResult
+        do {
+            parsed = try CLILauncher.parse(arguments: CommandLine.arguments)
+        } catch {
+            fputs("ClassicMac: \(error.localizedDescription)\n", stderr)
+            fputs("Run 'ClassicMac --help' for usage.\n", stderr)
+            exit(2)
+        }
+
+        switch parsed {
+        case .help:
+            print(CLILauncher.usageText)
+            exit(0)
+        case .version:
+            print("ClassicMac \(CLILauncher.appVersionString)")
+            exit(0)
+        case .listMachines:
+            print(CLILauncher.formatMachineList(VMStore.shared.vms), terminator: "")
+            exit(0)
+        case .gui(let openBundleURL):
+            let app = NSApplication.shared
+            let delegate = AppDelegate(cliLaunch: nil, initialOpenURL: openBundleURL)
+            app.delegate = delegate
+            app.setActivationPolicy(.regular)
+            withExtendedLifetime(delegate) { app.run() }
+        case .launch(let request):
+            let app = NSApplication.shared
+            let delegate = AppDelegate(cliLaunch: request, initialOpenURL: nil)
+            app.delegate = delegate
+            app.setActivationPolicy(.regular)
+            withExtendedLifetime(delegate) { app.run() }
+        }
     }
 }
 
@@ -17,8 +45,17 @@ enum ClassicMacMain {
 /// window is a Platinum window managed by `WindowManager`.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
+    private let cliLaunch: CLILaunchRequest?
     private var pendingOpenURLs: [URL] = []
     private var launched = false
+
+    init(cliLaunch: CLILaunchRequest? = nil, initialOpenURL: URL? = nil) {
+        self.cliLaunch = cliLaunch
+        if let initialOpenURL {
+            self.pendingOpenURLs = [initialOpenURL]
+        }
+        super.init()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         PlatinumFonts.registerIfNeeded()
@@ -26,8 +63,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         NSApp.mainMenu = MainMenu.build()
         PasteTextController.shared.startListening()
         MediaController.shared.startListening()
-        WindowManager.shared.start()
+        let isDirectLaunch = cliLaunch != nil
+        WindowManager.shared.start(showMainWindow: !isDirectLaunch)
         launched = true
+        if let cliLaunch {
+            pendingOpenURLs.removeAll()
+            NSApp.activate(ignoringOtherApps: true)
+            CLILaunchController.shared.begin(request: cliLaunch)
+            return
+        }
         for url in pendingOpenURLs { open(url) }
         pendingOpenURLs.removeAll()
         NSApp.activate(ignoringOtherApps: true)
@@ -56,6 +100,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     /// Running Macs live in ClassicMac's windows, so they shut down with it.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if CLILaunchController.shared.isActive {
+            CLILaunchController.shared.handleApplicationTerminate {
+                NSApp.reply(toApplicationShouldTerminate: true)
+            }
+            return .terminateLater
+        }
         let manager = QEMUManager.shared
         let running = manager.runningIDs.count
         guard running > 0 else { return .terminateNow }

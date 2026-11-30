@@ -33,8 +33,10 @@ final class WindowManager {
 
     var mainIsBlocked: Bool { mainWindow?.hasModalDialog ?? false }
 
-    func start() {
-        showMain()
+    func start(showMainWindow: Bool = true) {
+        if showMainWindow {
+            showMain()
+        }
         let store = VMStore.shared, manager = QEMUManager.shared
         store.$lastError.compactMap { $0 }.receive(on: RunLoop.main)
             .sink { [weak self] error in self?.presentError(error) { store.lastError = nil } }
@@ -79,7 +81,8 @@ final class WindowManager {
         AppUpdater.shared.$state
             .receive(on: RunLoop.main)
             .sink { [weak self] state in
-                guard let self, case .available(let release) = state else { return }
+                guard let self, !CLILaunchController.shared.isActive,
+                      case .available(let release) = state else { return }
                 guard self.updateWindow == nil,
                       !self.mainIsBlocked,
                       self.lastAutoPresentedUpdateVersion != release.version else { return }
@@ -225,18 +228,29 @@ final class WindowManager {
     }
 
     private func promptForMissingPippinROM(_ vm: VMConfig) {
-        showMain()
-        presentPippinROMDownload(
-            machineName: vm.name,
-            parent: mainWindow,
-            onChooseLocal: { [weak self] in
-                self?.chooseLocalPippinROM(for: vm)
-            },
-            onInstalled: { _ in
-                let latest = VMStore.shared.vms.first(where: { $0.id == vm.id }) ?? vm
-                QEMUManager.shared.start(latest)
+        if !CLILaunchController.shared.isActive {
+            showMain()
+        }
+        let dialog = presentDialog(title: "Download Pippin Boot ROM", size: PippinROMDownloadDialog.size, parent: mainWindow?.isVisible == true ? mainWindow : nil) { handle in
+            PippinROMDownloadDialog(
+                machineName: vm.name,
+                handle: handle,
+                onChooseLocal: { [weak self] in
+                    self?.chooseLocalPippinROM(for: vm)
+                },
+                onInstalled: { _ in
+                    let latest = VMStore.shared.vms.first(where: { $0.id == vm.id }) ?? vm
+                    QEMUManager.shared.startPreservingSession(latest)
+                }
+            )
+        }
+        if CLILaunchController.shared.isActive {
+            dialog.onClose = {
+                DispatchQueue.main.async {
+                    CLILaunchController.shared.handleROMPromptCancelled(for: vm.id)
+                }
             }
-        )
+        }
     }
 
     private func chooseLocalPippinROM(for vm: VMConfig) {
@@ -245,13 +259,16 @@ final class WindowManager {
         panel.canChooseDirectories = false
         panel.message = "Choose a 4 MB Apple / Bandai Pippin Kinka boot ROM"
         panel.prompt = "Choose"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard panel.runModal() == .OK, let url = panel.url else {
+            CLILaunchController.shared.handleROMPromptCancelled(for: vm.id)
+            return
+        }
         do {
             _ = try PippinMachine.validateROM(at: url)
             var updated = VMStore.shared.vms.first(where: { $0.id == vm.id }) ?? vm
             updated.pippinROMPath = url.path
             _ = VMStore.shared.save(updated)
-            QEMUManager.shared.start(updated)
+            QEMUManager.shared.startPreservingSession(updated)
         } catch {
             presentError(AppError("Invalid Pippin Boot ROM", error.localizedDescription)) {}
         }
@@ -279,23 +296,34 @@ final class WindowManager {
     private func promptForMissingG5GraphicsROM(_ vm: VMConfig) {
         let card = QEMUManager.effectiveGraphicsCard(for: vm)
         guard card.isG5Card else { return }
-        showMain()
-        presentG5GraphicsROMDownload(
-            card: card,
-            machineName: vm.name,
-            parent: mainWindow,
-            onChooseLocal: { [weak self] in
-                self?.chooseLocalG5GraphicsROM(for: vm, card: card)
-            },
-            onInstalled: { _ in
-                var latest = VMStore.shared.vms.first(where: { $0.id == vm.id }) ?? vm
-                if latest.g5GraphicsROMPath != nil {
-                    latest.g5GraphicsROMPath = nil
-                    _ = VMStore.shared.save(latest)
+        if !CLILaunchController.shared.isActive {
+            showMain()
+        }
+        let dialog = presentDialog(title: "Download \(card.label) ROM", size: G5GraphicsROMDownloadDialog.size, parent: mainWindow?.isVisible == true ? mainWindow : nil) { handle in
+            G5GraphicsROMDownloadDialog(
+                card: card,
+                machineName: vm.name,
+                handle: handle,
+                onChooseLocal: { [weak self] in
+                    self?.chooseLocalG5GraphicsROM(for: vm, card: card)
+                },
+                onInstalled: { _ in
+                    var latest = VMStore.shared.vms.first(where: { $0.id == vm.id }) ?? vm
+                    if latest.g5GraphicsROMPath != nil {
+                        latest.g5GraphicsROMPath = nil
+                        _ = VMStore.shared.save(latest)
+                    }
+                    QEMUManager.shared.startPreservingSession(latest)
                 }
-                QEMUManager.shared.start(latest)
+            )
+        }
+        if CLILaunchController.shared.isActive {
+            dialog.onClose = {
+                DispatchQueue.main.async {
+                    CLILaunchController.shared.handleROMPromptCancelled(for: vm.id)
+                }
             }
-        )
+        }
     }
 
     private func chooseLocalG5GraphicsROM(for vm: VMConfig, card: GraphicsCard) {
@@ -304,13 +332,16 @@ final class WindowManager {
         panel.canChooseDirectories = false
         panel.message = "Choose an Apple Mac FCode ROM file for \(card.label)"
         panel.prompt = "Choose"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard panel.runModal() == .OK, let url = panel.url else {
+            CLILaunchController.shared.handleROMPromptCancelled(for: vm.id)
+            return
+        }
         do {
             _ = try G5GraphicsROM.validateROM(at: url, for: card)
             var updated = VMStore.shared.vms.first(where: { $0.id == vm.id }) ?? vm
             updated.g5GraphicsROMPath = url.path
             _ = VMStore.shared.save(updated)
-            QEMUManager.shared.start(updated)
+            QEMUManager.shared.startPreservingSession(updated)
         } catch {
             presentError(AppError("Invalid \(card.label) ROM", error.localizedDescription)) {}
         }
@@ -376,6 +407,8 @@ final class WindowManager {
             if !self.pendingErrors.isEmpty {
                 let next = self.pendingErrors.removeFirst()
                 self.presentError(next.error, clear: next.clear)
+            } else if CLILaunchController.shared.isActive && QEMUManager.shared.runningIDs.isEmpty {
+                CLILaunchController.shared.finishWithFailure()
             }
         }
     }

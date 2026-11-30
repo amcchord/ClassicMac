@@ -410,7 +410,8 @@ Engine::Engine(Model::Machine m, QObject *p)
               } catch (...) {
               }
             }
-            if (!initializing && code == 0 && !forced &&
+            if (!initializing && !ephemeralOverrides && code == 0 && !forced &&
+                machine.family() != QLatin1String("pippin") &&
                 machine.config["bootFromCD"].toBool() &&
                 !machine.config["cdImagePath"].toString().isEmpty()) {
               try {
@@ -435,7 +436,8 @@ Engine::Engine(Model::Machine m, QObject *p)
             if (!initializing) {
               bool again =
                   (restarting &&
-                   (reason == "guest-shutdown" || reason == "guest-reset")) ||
+                   (reason == "guest-shutdown" || reason == "guest-reset" ||
+                    reason == "host-qmp-system-reset")) ||
                   (!stopping && (reason == "guest-reset" ||
                                  reason == "host-qmp-system-reset"));
               emit exited(again, code && !stopping
@@ -483,6 +485,10 @@ void Engine::read() {
 }
 void Engine::start() {
   machine = Model::readMachine(machine.folder);
+  if (configOverlay) {
+    configOverlay(machine.config);
+    machine.config = Model::validate(machine.config);
+  }
   const QString r = Model::runtime();
   const QString family = machine.family();
   if (family == "powerMac7500")
@@ -1115,6 +1121,30 @@ void Engine::shutdown(bool restart) {
         emit changed();
         throw;
       }
+    }
+    return;
+  }
+  if (machine.family() == QLatin1String("pippin")) {
+    bootHandoffTimer.stop();
+    restarting = restart;
+    stopping = !restart;
+    emit changed();
+    try {
+      if (paused)
+        resume();
+      if (restart) {
+        command(QStringLiteral("system_reset"));
+      } else {
+        command(QStringLiteral("quit"));
+        QPointer<Engine> self(this);
+        QTimer::singleShot(3000, this, [self] {
+          if (self && self->running && !self->forced)
+            self->forceOff();
+        });
+      }
+    } catch (...) {
+      if (running && !forced)
+        forceOff();
     }
     return;
   }

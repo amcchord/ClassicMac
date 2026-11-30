@@ -113,6 +113,14 @@ final class QEMUManager: ObservableObject {
     private var osxShutdownTasks: [UUID: Task<Void, Never>] = [:]
     private var runningFamilies: [UUID: MachineFamily] = [:]
     private var runningNames: [UUID: String] = [:]
+    private var activeConfigs: [UUID: VMConfig] = [:]
+    private var activeSessionOverrides: [UUID: CLISessionOverrides] = [:]
+    private var activeFullScreenLaunches: Set<UUID> = []
+    var onMachineExited: ((UUID, Bool, String?) -> Void)?
+
+    func activeConfig(for id: UUID) -> VMConfig? {
+        activeConfigs[id]
+    }
 
     private func updateRunningActivity() {
         if !runningIDs.isEmpty && runningActivity == nil {
@@ -160,13 +168,50 @@ final class QEMUManager: ObservableObject {
     private static let relaunchReasons: Set<String> = ["guest-reset", "host-qmp-system-reset"]
 
     func start(_ config: VMConfig) {
-        start(config, reusing: nil, openDisplay: true)
+        start(config, sessionOverrides: nil, fullScreen: false)
+    }
+
+    func start(_ config: VMConfig, sessionOverrides: CLISessionOverrides?, fullScreen: Bool) {
+        let effectiveConfig: VMConfig
+        if let sessionOverrides {
+            do {
+                effectiveConfig = try sessionOverrides.applying(to: config)
+            } catch {
+                lastError = AppError(
+                    "Couldn't Start \u{201C}\(config.name)\u{201D}",
+                    error.localizedDescription
+                )
+                return
+            }
+            activeSessionOverrides[config.id] = sessionOverrides
+        } else {
+            effectiveConfig = config
+            activeSessionOverrides.removeValue(forKey: config.id)
+        }
+        if fullScreen {
+            activeFullScreenLaunches.insert(config.id)
+        } else {
+            activeFullScreenLaunches.remove(config.id)
+        }
+        if let scale = sessionOverrides?.scaleMode?.guestDisplayScale {
+            GuestWindows.shared.setSessionScaleMode(scale, for: config.id)
+        } else {
+            GuestWindows.shared.setSessionScaleMode(nil, for: config.id)
+        }
+        start(effectiveConfig, reusing: nil, openDisplay: true, fullScreen: fullScreen)
+    }
+
+    func startPreservingSession(_ config: VMConfig) {
+        let overrides = activeSessionOverrides[config.id]
+        let fullScreen = activeFullScreenLaunches.contains(config.id)
+        start(config, sessionOverrides: overrides, fullScreen: fullScreen)
     }
 
     private func start(
         _ config: VMConfig,
         reusing browserServer: BrowserDisplayServer?,
-        openDisplay: Bool
+        openDisplay: Bool,
+        fullScreen: Bool = false
     ) {
         if runningIDs.contains(config.id) {
             return
@@ -218,9 +263,11 @@ final class QEMUManager: ObservableObject {
         }
 
         if QEMUManager.usesClassicMacDisplay(config) {
+            activeConfigs[config.id] = config
             do {
                 _ = try GuestWindows.shared.prepare(config)
             } catch {
+                activeConfigs.removeValue(forKey: config.id)
                 lastError = AppError(
                     "Couldn't Start \u{201C}\(config.name)\u{201D}",
                     "The Mac's screen could not be prepared. \(error.localizedDescription)"
@@ -256,6 +303,7 @@ final class QEMUManager: ObservableObject {
                     }
                 }
                 GuestWindows.shared.machineStopped(config.id)
+                activeConfigs.removeValue(forKey: config.id)
                 lastError = AppError(
                     "Couldn't Start \u{201C}\(config.name)\u{201D}",
                     "The virtual printer could not be started. \(error.localizedDescription)"
@@ -315,7 +363,12 @@ final class QEMUManager: ObservableObject {
             let message = capturedError.string()
             Task { @MainActor in
                 guard let self = self else { return }
-                let savedConfig = VMStore.shared.vms.first { $0.id == config.id } ?? config
+                let storeConfig = VMStore.shared.vms.first {
+                    $0.id == config.id &&
+                    $0.folder.standardizedFileURL.resolvingSymlinksInPath().path ==
+                    config.folder.standardizedFileURL.resolvingSymlinksInPath().path
+                }
+                let savedConfig = storeConfig ?? VMStore.shared.loadBundleConfig(at: config.folder) ?? config
                 var nextConfig = savedConfig
                 let monitor = self.qmpMonitors.removeValue(forKey: config.id)
                 self.runningIDs.remove(config.id)
@@ -334,6 +387,7 @@ final class QEMUManager: ObservableObject {
                 self.osxShutdownTasks.removeValue(forKey: config.id)?.cancel()
                 self.runningFamilies.removeValue(forKey: config.id)
                 self.runningNames.removeValue(forKey: config.id)
+                self.activeConfigs.removeValue(forKey: config.id)
                 let wasOSXRestartRequested = self.osxRestartRequestedIDs.remove(config.id) != nil
                 self.stopBootClockHandoff(for: config.id)
                 self.stopPreviewUpdates(for: config.id)
@@ -356,11 +410,14 @@ final class QEMUManager: ObservableObject {
                     }
                 }
                 self.persistPreview(config)
+                let sessionOverrides = self.activeSessionOverrides[config.id]
+                let relaunchFullScreen = self.activeFullScreenLaunches.contains(config.id)
                 if !wasIntentionalForceStop,
                    config.machineFamily == .powerMac7500,
                    proc.terminationReason == .exit, proc.terminationStatus == 75 {
                     VMCheckpointStore.markStopped(in: config.folder, clean: true, reason: "copland-restart")
-                    self.start(savedConfig, reusing: nil, openDisplay: true)
+                    let relaunchConfig = (try? sessionOverrides?.applying(to: savedConfig)) ?? savedConfig
+                    self.start(relaunchConfig, reusing: nil, openDisplay: true, fullScreen: relaunchFullScreen)
                     return
                 }
                 let failedExit = proc.terminationReason == .exit && proc.terminationStatus != 0
@@ -369,6 +426,8 @@ final class QEMUManager: ObservableObject {
                     let failReason = crashedBySignal ? "signal-\(proc.terminationStatus)" : "exit-\(proc.terminationStatus)"
                     VMCheckpointStore.markStopped(in: config.folder, clean: false, reason: failReason)
                     monitor?.cancel()
+                    self.activeSessionOverrides.removeValue(forKey: config.id)
+                    self.activeFullScreenLaunches.remove(config.id)
                     self.stopBrowserDisplay(for: config.id)
                     GuestWindows.shared.machineStopped(config.id)
                     var logBody = message.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -380,25 +439,31 @@ final class QEMUManager: ObservableObject {
                     } else if logBody.isEmpty {
                         logBody = "Exited with status \(proc.terminationStatus)."
                     }
+                    let errMessage = "The Mac stopped on its own. Try starting it again."
                     self.lastError = AppError(
                         "\u{201C}\(config.name)\u{201D} Shut Down Unexpectedly",
-                        "The Mac stopped on its own. Try starting it again.",
+                        errMessage,
                         logURL: AppLog.write(logBody, machineName: config.name)
                     )
+                    self.onMachineExited?(config.id, false, errMessage)
                     return
                 }
                 if wasIntentionalForceStop {
                     VMCheckpointStore.markStopped(in: config.folder, clean: false, reason: "force-stop")
                     monitor?.cancel()
+                    self.activeSessionOverrides.removeValue(forKey: config.id)
+                    self.activeFullScreenLaunches.remove(config.id)
                     self.stopBrowserDisplay(for: config.id)
                     GuestWindows.shared.machineStopped(config.id)
+                    self.onMachineExited?(config.id, true, nil)
                     return
                 }
                 // An installer blesses the destination System Folder before
                 // asking the Mac to restart or shut down. Once a clean CD run
                 // reaches that point, make the saved startup choice follow the
                 // newly bootable hard disk while leaving the disc inserted.
-                if proc.terminationReason == .exit && proc.terminationStatus == 0 {
+                if sessionOverrides?.hasMediaOrBootOverride != true,
+                   proc.terminationReason == .exit && proc.terminationStatus == 0 {
                     nextConfig = QEMUManager.configurationForNextBoot(
                         afterSuccessfulRun: config,
                         savedConfiguration: savedConfig
@@ -420,15 +485,24 @@ final class QEMUManager: ObservableObject {
                 if wasOSXRestartRequested || (reason != nil && QEMUManager.relaunchReasons.contains(reason!)) {
                     // Settings can change while the shutdown event arrives.
                     // Always restart with the latest saved media and options.
-                    nextConfig = VMStore.shared.vms.first { $0.id == config.id } ?? nextConfig
+                    let latestSaved = VMStore.shared.vms.first {
+                        $0.id == config.id &&
+                        $0.folder.standardizedFileURL.resolvingSymlinksInPath().path ==
+                        config.folder.standardizedFileURL.resolvingSymlinksInPath().path
+                    } ?? VMStore.shared.loadBundleConfig(at: config.folder) ?? nextConfig
+                    let relaunchConfig = (try? sessionOverrides?.applying(to: latestSaved)) ?? latestSaved
                     self.start(
-                        nextConfig,
+                        relaunchConfig,
                         reusing: displayServer,
-                        openDisplay: !nextConfig.useBrowserDisplay
+                        openDisplay: !relaunchConfig.useBrowserDisplay,
+                        fullScreen: relaunchFullScreen
                     )
                 } else {
+                    self.activeSessionOverrides.removeValue(forKey: config.id)
+                    self.activeFullScreenLaunches.remove(config.id)
                     self.stopBrowserDisplay(for: config.id)
                     GuestWindows.shared.machineStopped(config.id)
+                    self.onMachineExited?(config.id, true, nil)
                 }
             }
         }
@@ -439,6 +513,7 @@ final class QEMUManager: ObservableObject {
             printServer?.stop()
             printServers.removeValue(forKey: config.id)
             GuestWindows.shared.machineStopped(config.id)
+            activeConfigs.removeValue(forKey: config.id)
             coplandControls.removeValue(forKey: config.id)
             if let displayServer {
                 if browserServers[config.id] === displayServer {
@@ -460,6 +535,7 @@ final class QEMUManager: ObservableObject {
         }
         runningFamilies[config.id] = config.machineFamily
         runningNames[config.id] = config.name
+        activeConfigs[config.id] = config
         VMCheckpointStore.markStarted(in: config.folder)
         if let displayServer {
             browserServers[config.id] = displayServer
@@ -501,7 +577,7 @@ final class QEMUManager: ObservableObject {
                 activate(config.id)
             } else if QEMUManager.usesClassicMacDisplay(config) {
                 // The window opens at once on the startup screen.
-                GuestWindows.shared.show(config.id)
+                GuestWindows.shared.show(config.id, fullScreen: fullScreen)
             } else {
                 // The native QEMU Cocoa window appears shortly after the
                 // process spawns, so bring it forward twice as it settles.
@@ -761,9 +837,15 @@ final class QEMUManager: ObservableObject {
 
     /// Shuts every running Mac down safely (for Quit), then calls back once
     /// they have all stopped, or after 25 seconds.
-    func shutDownAll(then completion: @escaping () -> Void) {
+    func shutDownAll(force: Bool = false, then completion: @escaping () -> Void) {
         pendingStopID = nil
-        for id in runningIDs { stop(id) }
+        for id in runningIDs {
+            if force {
+                forceStop(id)
+            } else {
+                stop(id)
+            }
+        }
         let forceStopAt = Date().addingTimeInterval(15)
         let deadline = Date().addingTimeInterval(25)
         var escalated = false
@@ -811,10 +893,35 @@ final class QEMUManager: ObservableObject {
         forceStop(id)
     }
 
+    func stopDirect(_ id: UUID) {
+        if pendingStopID == id {
+            pendingStopID = nil
+        }
+        stop(id)
+    }
+
     private func stop(_ id: UUID) {
         guard let process = processes[id] else { return }
         if isOSX(id) {
             stopOSX(id, action: .shutDown, interactive: false)
+            return
+        }
+        if runningFamilies[id] == .pippin {
+            pausedIDs.remove(id)
+            let socketPath = QEMUManager.monitorSocketURL(for: id).path
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                if !HMPClient.send("quit", socketPath: socketPath) {
+                    Task { @MainActor [weak self] in
+                        self?.forceStop(id)
+                    }
+                }
+            }
+            let fallback = DispatchWorkItem { [weak self] in
+                self?.forceStop(id)
+            }
+            forcedStopWorkItems[id]?.cancel()
+            forcedStopWorkItems[id] = fallback
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: fallback)
             return
         }
         if coplandControls[id] != nil {

@@ -2,6 +2,7 @@
 #include "CMachineArchive.h"
 #include "app.h"
 #include "checkpoint.h"
+#include "cli.h"
 #include "pippin.h"
 #include "printer.h"
 #include "transfer_meter.h"
@@ -1406,6 +1407,193 @@ int selfTest(const QString &fixtures, const QString &output) {
     Pippin::ControlsWidget ctrlWidget(defs);
     require(ctrlWidget.objectName() == QLatin1String("pippinControlsWidget"),
             "Pippin::ControlsWidget instantiation failed");
+
+    // CLI Launcher tests (Issue #48)
+    {
+      require(CLI::parse({"classicmac"}).action == CLI::Action::Gui, "CLI default GUI parse");
+      require(CLI::parse({"classicmac", "--help"}).action == CLI::Action::Help, "CLI --help parse");
+      require(CLI::parse({"classicmac", "-h"}).action == CLI::Action::Help, "CLI -h parse");
+      require(CLI::parse({"classicmac", "--version"}).action == CLI::Action::Version, "CLI --version parse");
+      require(CLI::parse({"classicmac", "--list-machines"}).action == CLI::Action::ListMachines, "CLI --list-machines parse");
+
+      const auto bareGui = CLI::parse({"classicmac", "/tmp/Test.classic"});
+      require(bareGui.action == CLI::Action::Gui &&
+                  bareGui.openBundlePath.endsWith("/Test.classic"),
+              "CLI bare .classic GUI open parse");
+
+      const auto cfgLaunch = CLI::parse({"classicmac", "-l", "-f", "/tmp/Game.classic/config.json"});
+      require(cfgLaunch.action == CLI::Action::Launch &&
+                  cfgLaunch.options.fullScreen &&
+                  cfgLaunch.options.machineSelector.endsWith("/Game.classic"),
+              "CLI config.json direct launch parse");
+
+      const auto fullOpts = CLI::parse({
+          "classicmac", "--launch", "--fullscreen", "--machine=Mac OS 9.2",
+          "--ppc", "--cd=/tmp/Game.toast", "--boot-cd", "--ram", "768",
+          "--scale=fit", "--keep-open", "--force-exit"
+      });
+      require(fullOpts.action == CLI::Action::Launch &&
+                  fullOpts.options.machineSelector == "Mac OS 9.2" &&
+                  fullOpts.options.family == "powerMacG4" &&
+                  fullOpts.options.rawDiscPath.endsWith("/Game.toast") &&
+                  fullOpts.options.bootFromCD == 1 &&
+                  fullOpts.options.ramMB == 768 &&
+                  fullOpts.options.scaleMode == 3 &&
+                  fullOpts.options.fullScreen &&
+                  fullOpts.options.keepOpen &&
+                  fullOpts.options.forceExit,
+              "CLI full options parse");
+
+      require(CLI::parse({"classicmac", "--fullscreen", "--windowed"}).action == CLI::Action::Error,
+              "CLI reject --fullscreen + --windowed");
+      require(CLI::parse({"classicmac", "--boot-cd", "--no-boot-cd"}).action == CLI::Action::Error,
+              "CLI reject --boot-cd + --no-boot-cd");
+      require(CLI::parse({"classicmac", "--unknown-flag"}).action == CLI::Action::Error,
+              "CLI reject unknown flag");
+      require(CLI::parse({"classicmac", "--ram", "abc"}).action == CLI::Action::Error,
+              "CLI reject invalid --ram");
+      require(CLI::parse({"classicmac", "--scale", "huge"}).action == CLI::Action::Error,
+              "CLI reject invalid --scale");
+      require(CLI::parse({"classicmac", "--video-out", "secam"}).action == CLI::Action::Error,
+              "CLI reject invalid --video-out");
+      require(CLI::parse({"classicmac", "a.iso", "b.iso"}).action == CLI::Action::Error,
+              "CLI reject duplicate disc positional args");
+
+      // Machine resolution + Pippin auto-creation preserving unavailable library.json paths
+      const QString prevTestHome = qEnvironmentVariable("CLASSICMAC_TEST_HOME");
+      const QString prevTestDocs = qEnvironmentVariable("CLASSICMAC_TEST_DOCUMENTS");
+      const auto restoreEnv = qScopeGuard([&] {
+        if (prevTestHome.isEmpty()) qunsetenv("CLASSICMAC_TEST_HOME");
+        else qputenv("CLASSICMAC_TEST_HOME", prevTestHome.toUtf8());
+        if (prevTestDocs.isEmpty()) qunsetenv("CLASSICMAC_TEST_DOCUMENTS");
+        else qputenv("CLASSICMAC_TEST_DOCUMENTS", prevTestDocs.toUtf8());
+      });
+      const QString cliHome = tmp.path() + "/cli-home";
+      const QString cliDocs = tmp.path() + "/cli-docs";
+      QDir().mkpath(cliHome);
+      QDir().mkpath(cliDocs);
+      qputenv("CLASSICMAC_TEST_HOME", cliHome.toUtf8());
+      qputenv("CLASSICMAC_TEST_DOCUMENTS", cliDocs.toUtf8());
+
+      const Model::Machine g4a = Model::createMachine("Mac OS 9.2", "powerMacG4", 2, cliDocs);
+      const Model::Machine g4b = Model::createMachine("Mac OS 9.2", "powerMacG4", 2, cliDocs);
+      const QString extDir = tmp.path() + "/ext-only";
+      QDir().mkpath(extDir);
+      const Model::Machine extPip = Model::createMachine("External Pippin", "pippin", 0, extDir);
+
+      const QString missingPath = tmp.path() + "/Unmounted/Offline.classic";
+      Model::writeJSON(Model::libraryFile(), QJsonArray{g4a.folder, g4b.folder, missingPath});
+      QList<Model::Machine> lib = CLI::loadLibraryMachines();
+      require(lib.size() == 2, "CLI loadLibraryMachines count");
+
+      bool dupThrew = false;
+      try {
+        CLI::LaunchOptions o;
+        o.machineSelector = "Mac OS 9.2";
+        (void)CLI::resolveTargetMachine(o, lib, cliDocs, cliDocs);
+      } catch (const std::exception &) {
+        dupThrew = true;
+      }
+      require(dupThrew, "CLI duplicate machine name must fail");
+
+      {
+        CLI::LaunchOptions o;
+        o.machineSelector = g4b.id();
+        const auto byUuid = CLI::resolveTargetMachine(o, lib, cliDocs, cliDocs);
+        require(byUuid.machine.id() == g4b.id() && byUuid.inLibrary,
+                "CLI resolve by UUID");
+      }
+      {
+        CLI::LaunchOptions o;
+        o.machineSelector = extPip.folder + "/config.json";
+        const auto byExt = CLI::resolveTargetMachine(o, lib, cliDocs, cliDocs);
+        require(byExt.machine.id() == extPip.id() && !byExt.inLibrary && lib.size() == 2,
+                "CLI resolve external config.json without adding to library");
+      }
+      {
+        CLI::LaunchOptions o;
+        o.family = "pippin";
+        const auto autoPip = CLI::resolveTargetMachine(o, lib, cliDocs, cliDocs);
+        require(autoPip.machine.family() == "pippin" && autoPip.inLibrary &&
+                    QFileInfo::exists(autoPip.machine.folder + "/flash.img"),
+                "CLI --pippin auto-creates Apple Pippin.classic");
+        QFile lf(Model::libraryFile());
+        require(lf.open(QFile::ReadOnly), "Reopen library.json after auto-create");
+        const auto arr = QJsonDocument::fromJson(lf.readAll()).array();
+        require(arr.contains(QJsonValue(missingPath)) &&
+                    arr.contains(QJsonValue(autoPip.machine.folder)),
+                "CLI auto-create Pippin preserves existing library.json paths");
+      }
+
+      // Ephemeral overrides do not mutate config.json and reflect in qemuArguments
+      const QByteArray g4OrigBytes = [&] {
+        QFile f(g4a.folder + "/config.json");
+        require(f.open(QFile::ReadOnly), "Read g4a config.json");
+        return f.readAll();
+      }();
+      {
+        CLI::LaunchOptions o;
+        o.ramMB = 768;
+        const QString fakeIso = tmp.path() + "/Game.iso";
+        {
+          QFile gf(fakeIso);
+          require(gf.open(QFile::WriteOnly) && gf.write(QByteArray(2048, 0x11)) == 2048,
+                  "Write fake standard ISO");
+        }
+        auto g4Cfg = g4a.config;
+        g4Cfg["graphicsCard"] = "atiRadeon";
+        const QJsonObject eff = CLI::applySessionOverrides(g4Cfg, o, fakeIso);
+        require(eff["ramMB"].toInt() == 768 &&
+                    eff["cdImagePath"].toString() == fakeIso &&
+                    eff["bootFromCD"].toBool() == false &&
+                    eff["graphicsCard"].toString() == "atiRadeon",
+                "CLI PowerPC override defaults bootFromCD=false");
+        const QStringList args = Model::qemuArguments({g4a.folder, eff}, 6000, "none");
+        require(args.contains("768") && args.join(" ").contains(fakeIso),
+                "CLI PowerPC overrides reflected in qemuArguments");
+        QFile f(g4a.folder + "/config.json");
+        require(f.open(QFile::ReadOnly) && f.readAll() == g4OrigBytes,
+                "CLI overrides must not mutate config.json on disk");
+      }
+
+      // Pippin overrides + disc preparation & caching (direct ISO, CUE+BIN, ZIP)
+      const QString cacheDir = tmp.path() + "/cli-disc-cache";
+      std::atomic_bool discCancel = false;
+      const QString stdIsoPath = tmp.path() + "/DirectStd.iso";
+      {
+        QFile sf(stdIsoPath);
+        require(sf.open(QFile::WriteOnly) && sf.write(QByteArray(4096, 0x22)) == 4096,
+                "Write direct std ISO");
+      }
+      require(CLI::prepareDiscImage(stdIsoPath, discCancel, {}, cacheDir) ==
+                  QFileInfo(stdIsoPath).canonicalFilePath(),
+              "CLI standard ISO mounts in place");
+      require(!QFileInfo::exists(cacheDir), "CLI standard ISO does not populate cache");
+
+      const QString binPath = tmp.path() + "/Track01.bin";
+      const QString cuePath = tmp.path() + "/PippinGame.cue";
+      {
+        QFile bf(binPath);
+        require(bf.open(QFile::WriteOnly) && bf.write(rawBin) == rawBin.size(),
+                "Write raw 2352 bin for CLI test");
+        QFile cf(cuePath);
+        require(cf.open(QFile::WriteOnly) && cf.write(cueData) == cueData.size(),
+                "Write cue for CLI test");
+      }
+      const QString cueIso1 = CLI::prepareDiscImage(cuePath, discCancel, {}, cacheDir);
+      const QString cueIso2 = CLI::prepareDiscImage(cuePath, discCancel, {}, cacheDir);
+      require(cueIso1 == cueIso2 && cueIso1.startsWith(cacheDir),
+              "CLI CUE+BIN converts and hits cache");
+      const QString zipIso1 = CLI::prepareDiscImage(zipFile, discCancel, {}, cacheDir);
+      const QString zipIso2 = CLI::prepareDiscImage(zipFile, discCancel, {}, cacheDir);
+      require(zipIso1 == zipIso2 && zipIso1.startsWith(cacheDir),
+              "CLI ZIP extracts and hits cache");
+      {
+        QFile zf(zipIso1);
+        require(zf.open(QFile::ReadOnly) && zf.readAll() == QByteArray(2048, 0x6D),
+                "CLI cached ZIP ISO payload matches");
+      }
+    }
   }
   if (!output.isEmpty())
     Model::writeJSON(output + "/self-test.json",

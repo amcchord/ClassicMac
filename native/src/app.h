@@ -1,8 +1,10 @@
 #pragma once
 #include "catalog.h"
+#include "cli.h"
 #include "engine.h"
 #include "updater.h"
 #include "widgets.h"
+#include <functional>
 class App : public PWindow {
   Q_OBJECT
 public:
@@ -11,9 +13,12 @@ public:
   QMap<QString, PWindow *> guests;
   int selected = 0;
   bool settingUp = false;
-  explicit App();
+  explicit App(bool directLaunch = false);
   void addMachine(const QString &);
   void startSelected();
+  void startDirectLaunch(const CLI::LaunchOptions &opts);
+  void requestDirectLaunchStop(bool force = false);
+  bool isDirectLaunchMode() const { return directLaunchMode; }
   void showLibrary();
   void showPippinWizard(QWidget *parent = nullptr);
   void showPippinControls(Engine *e, QWidget *parent = nullptr);
@@ -31,11 +36,18 @@ public:
   void render();
   Model::Machine *current();
   Engine *currentEngine() const;
-  PWindow *guest(Engine *);
+  PWindow *guest(Engine *, int scaleOverride = -1, bool startFullScreen = false);
 
 private:
   friend class Qualification;
   friend class Preview;
+  bool directLaunchMode = false;
+  CLI::LaunchOptions directLaunchOptions;
+  QString directLaunchMachineId;
+  std::function<void(QJsonObject &)> directLaunchOverlay;
+  bool directLaunchStartFullScreen = false;
+  bool directLaunchStopping = false;
+  void launchDirectMachine(const Model::Machine &target, bool startFullScreen);
   QWidget *home = nullptr;
   QWidget *machineSidebar = nullptr;
   QBoxLayout *homeColumns = nullptr;

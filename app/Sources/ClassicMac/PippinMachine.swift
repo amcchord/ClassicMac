@@ -389,7 +389,7 @@ enum PippinROMDownloader {
             onProgress(.connecting)
             let delegate = HTTPSRedirectDelegate()
             var request = URLRequest(url: url)
-            request.setValue("ClassicMac/5.2.5", forHTTPHeaderField: "User-Agent")
+            request.setValue("ClassicMac/5.3.0", forHTTPHeaderField: "User-Agent")
 
             let tempURL = destDir.appendingPathComponent(".pippin.rom.part.\(UUID().uuidString)")
             defer { try? fm.removeItem(at: tempURL) }

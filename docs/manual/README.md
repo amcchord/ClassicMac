@@ -1,6 +1,6 @@
-# ClassicMac 5.2 User Manual
+# ClassicMac 5.3 User Manual
 
-Welcome to the complete **ClassicMac User Manual** for **ClassicMac 5.2**. ClassicMac runs genuine 68k Macintosh (Quadra 800), PowerPC Macintosh (Power Mac G3 / G4 with optional ATI 3D OpenGL acceleration and Copland D11E4), Apple / Bandai Pippin consoles (`-M pippin`), and PowerPC Mac OS X on **Power Mac G4** (`10.2–10.4.11`) and **Power Mac G5** (`PowerMac7,3`, `970FX`, `10.3–10.4.11`) inside a classic Apple Platinum interface across **macOS**, **Windows**, **Linux**, and **iPadOS (beta)**.
+Welcome to the complete **ClassicMac User Manual** for **ClassicMac 5.3**. ClassicMac runs genuine 68k Macintosh (Quadra 800), PowerPC Macintosh (Power Mac G3 / G4 with optional ATI 3D OpenGL acceleration and Copland D11E4), Apple / Bandai Pippin consoles (`-M pippin`), and PowerPC Mac OS X on **Power Mac G4** (`10.2–10.4.11`) and **Power Mac G5** (`PowerMac7,3`, `970FX`, `10.3–10.4.11`) inside a classic Apple Platinum interface across **macOS**, **Windows**, **Linux**, and **iPadOS (beta)**.
 
 <p align="center">
   <img src="../screenshots/manual/main-home-410.png" width="400" alt="ClassicMac 4.10.0 Platinum Home window showing installed classic Macs and screen preview">

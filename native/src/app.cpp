@@ -9,6 +9,8 @@
 #include <optional>
 #ifdef Q_OS_WIN
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 using Model::fail;
 using namespace Platinum;
@@ -236,7 +238,8 @@ background(QWidget *parent, const QString &title,
     fail(result.error);
   return *result.value;
 }
-App::App() : PWindow("ClassicMac", {940, 700}) {
+App::App(bool directLaunch)
+    : PWindow("ClassicMac", {940, 700}), directLaunchMode(directLaunch) {
   setMinimumSize(360, 240);
   setWindowIcon(QIcon(":/app.png"));
   QFile f(Model::libraryFile());
@@ -259,15 +262,17 @@ App::App() : PWindow("ClassicMac", {940, 700}) {
   buildHome();
   canClose = [this] { return requestQuit(); };
   render();
-  QTimer::singleShot(0, this, [this] {
-    if (machines.isEmpty() && qEnvironmentVariableIsEmpty("CLASSICMAC_QUALIFY"))
-      showSetup();
-  });
-  QTimer::singleShot(1500, this, [this] {
-    const auto settings = Updater::loadSettings();
-    if (Updater::shouldAutoCheck(settings))
-      checkForUpdates(false);
-  });
+  if (!directLaunchMode) {
+    QTimer::singleShot(0, this, [this] {
+      if (machines.isEmpty() && qEnvironmentVariableIsEmpty("CLASSICMAC_QUALIFY"))
+        showSetup();
+    });
+    QTimer::singleShot(1500, this, [this] {
+      const auto settings = Updater::loadSettings();
+      if (Updater::shouldAutoCheck(settings))
+        checkForUpdates(false);
+    });
+  }
 }
 Model::Machine *App::current() {
   return selected >= 0 && selected < machines.size() ? &machines[selected]
@@ -987,10 +992,11 @@ void App::installUpdate(const Updater::ReleaseInfo &info) {
   }
   Updater::applyVerifiedUpdateAndRestart(res.tempPath, targetPath);
 }
-PWindow *App::guest(Engine *e) {
+PWindow *App::guest(Engine *e, int scaleOverride, bool startFullScreen) {
   if (guests.contains(e->machine.id()))
     return guests[e->machine.id()];
-  const auto display = this->screen();
+  const auto display =
+      (isVisible() && this->screen()) ? this->screen() : QGuiApplication::primaryScreen();
   const qreal dpi = display ? display->devicePixelRatio() : devicePixelRatioF();
   QSettings viewSettings(Model::dataDirectory() + "/view.ini", QSettings::IniFormat);
   const auto &config = e->machine.config;
@@ -1013,7 +1019,10 @@ PWindow *App::guest(Engine *e) {
       (fam == "powerMacG5" && g5Follows) ||
       (fam == "quadra800" && config["useEnhancedFramebuffer"].toBool());
   const QString scaleKey = "display/" + e->machine.id() + "/scale";
-  const int savedScale = std::clamp(viewSettings.value(scaleKey, followsWindow ? 0 : 3).toInt(), 0, 3);
+  const bool hasScaleOverride = scaleOverride >= 0 && scaleOverride <= 3;
+  const int savedScale = hasScaleOverride
+                             ? scaleOverride
+                             : std::clamp(viewSettings.value(scaleKey, followsWindow ? 0 : 3).toInt(), 0, 3);
   int zoom = savedScale == 1 ? 1 : savedScale == 2 ? 2 : NativeDisplay::preferredZoom(dpi);
   const QSize source(config["width"].toInt(), config["height"].toInt());
   auto contentSizeFor = [&](int factor) {
@@ -1032,10 +1041,16 @@ PWindow *App::guest(Engine *e) {
   }
   auto w = new PWindow(e->machine.name(),
                        contentSizeFor(zoom) + QSize(chromeW, chromeH + 63),
-                       this);
+                       directLaunchMode ? nullptr : this);
+  if (directLaunchMode)
+    w->setWindowIcon(QIcon(":/app.png"));
   w->contentOnlyFullScreen = true;
   w->canClose = [this, guard = QPointer<Engine>(e)] {
     if (!guard || !guard->running) return true;
+    if (directLaunchMode && guard->machine.id() == directLaunchMachineId) {
+      QTimer::singleShot(0, this, [this] { requestDirectLaunchStop(false); });
+      return false;
+    }
     QTimer::singleShot(0, this, [this, guard] {
       if (guard && guard->running) showPowerActions(guard);
     });
@@ -1106,15 +1121,17 @@ PWindow *App::guest(Engine *e) {
       status->setText(s);
   };
   connect(scale, qOverload<int>(&QComboBox::currentIndexChanged), screen,
-          [screen = QPointer<GuestView>(screen), scaleKey](int mode) {
+          [screen = QPointer<GuestView>(screen), scaleKey, hasScaleOverride](int mode) {
             if (!screen) return;
             screen->fitWindow = mode == 3;
             screen->pixelZoom = mode == 1 ? 1 : mode == 2 ? 2 : 0;
             screen->scheduleResize();
             screen->update();
-            QSettings settings(Model::dataDirectory() + "/view.ini",
-                               QSettings::IniFormat);
-            settings.setValue(scaleKey, mode);
+            if (!hasScaleOverride) {
+              QSettings settings(Model::dataDirectory() + "/view.ini",
+                                 QSettings::IniFormat);
+              settings.setValue(scaleKey, mode);
+            }
           });
   connect(screen, &GuestView::displayChanged, w, updateDisplayStatus);
   connect(screen, &GuestView::captureChanged, w, updateDisplayStatus);
@@ -1244,8 +1261,19 @@ PWindow *App::guest(Engine *e) {
             updateDisplayStatus();
           });
   connect(&e->vnc, &VNC::problem, this, [this](QString s) {
-    QTimer::singleShot(0, this, [this, s] { problem(this, s); });
+    QTimer::singleShot(0, this, [this, s] {
+      problem(isVisible() ? static_cast<QWidget *>(this) : nullptr, s);
+    });
   });
+  if (startFullScreen) {
+    footer->setVisible(false);
+    fullScreen->setText("Window");
+    w->showFullScreen();
+    screen->showFullScreenHint();
+    w->raise();
+    w->activateWindow();
+    screen->setFocus();
+  }
   const QString machineId = e->machine.id();
   auto previewClock = std::make_shared<QElapsedTimer>();
   connect(&e->vnc, &VNC::changed, this,
@@ -1436,6 +1464,258 @@ static bool promptDownloadG5CardROM(
       [card](std::atomic_bool &cancel, const Library::Progress &prog) {
         return Library::downloadG5GraphicsROM(card, cancel, prog);
       });
+}
+
+void App::startDirectLaunch(const CLI::LaunchOptions &opts) {
+  directLaunchMode = true;
+  directLaunchOptions = opts;
+  directLaunchStartFullScreen = opts.fullScreen;
+  directLaunchStopping = false;
+
+  auto failDirect = [this](const QString &msg) {
+    std::fprintf(stderr, "ClassicMac: %s\n", msg.toUtf8().constData());
+    if (directLaunchOptions.keepOpen) {
+      show();
+      render();
+      problem(this, msg);
+      return;
+    }
+    bool nonInteractive =
+        qEnvironmentVariable("QT_QPA_PLATFORM") == QLatin1String("offscreen");
+#ifndef Q_OS_WIN
+    if (::isatty(STDERR_FILENO) != 0)
+      nonInteractive = true;
+#endif
+    if (!nonInteractive)
+      problem(nullptr, msg);
+    qApp->exit(1);
+  };
+
+  try {
+    CLI::ResolvedMachine resolved = CLI::resolveTargetMachine(opts, machines);
+    if (resolved.inLibrary) {
+      for (int i = 0; i < machines.size(); ++i) {
+        if (machines[i].id() == resolved.machine.id()) {
+          selected = i;
+          break;
+        }
+      }
+      render();
+    }
+
+    QString preparedDisc;
+    if (!opts.rawDiscPath.isEmpty()) {
+      if (CLI::needsDiscPreparation(opts.rawDiscPath)) {
+        preparedDisc = background<QString>(
+            nullptr, "Preparing Disc",
+            [path = opts.rawDiscPath](std::atomic_bool &cancel,
+                                      const Library::Progress &prog) {
+              return CLI::prepareDiscImage(path, cancel, prog);
+            },
+            true);
+      } else {
+        std::atomic_bool unusedCancel = false;
+        preparedDisc = CLI::prepareDiscImage(opts.rawDiscPath, unusedCancel, {});
+      }
+    }
+
+    // Eagerly validate session overrides before checking ROMs or starting.
+    const QJsonObject effectiveCfg =
+        CLI::applySessionOverrides(resolved.machine.config, opts, preparedDisc);
+
+    Model::Machine target = resolved.machine;
+    if (target.family() == "pippin" &&
+        effectiveCfg["pippinROMPath"].toString().isEmpty() &&
+        Model::resolvePippinROM(target).isEmpty()) {
+      const bool ready = promptVerifiedROMDownload(
+          nullptr, QStringLiteral("Download Pippin Boot ROM"),
+          QString("“%1” needs a 4 MB Pippin Kinka boot ROM before it can start.")
+              .arg(target.name()),
+          QStringLiteral(
+              "The Apple / Bandai Pippin boot ROM (Kinka 1.3, 1996) is copyrighted "
+              "firmware owned by Apple Inc. and Bandai Co., Ltd.\n\n"
+              "ClassicMac does not bundle or redistribute Pippin firmware. Clicking "
+              "Download ROM fetches the 4 MB ROM directly from the Internet Archive "
+              "(archive.org) and verifies its SHA-256 checksum. You are responsible "
+              "for confirming you have the legal right to download and use this ROM."),
+          QStringLiteral("Connecting to archive.org…"),
+          QStringLiteral("Choose a 4 MB Pippin Kinka Boot ROM"),
+          QStringLiteral("Pippin ROMs (*.rom *.bin);;All files (*)"),
+          [](const QString &path) -> QString {
+            const QFileInfo info(path);
+            if (!info.isFile() || info.size() != 4194304)
+              return QStringLiteral("Pippin boot ROMs must be exactly 4 MB (4,194,304 bytes).");
+            return {};
+          },
+          [&](const QString &path) {
+            auto updated = target.config;
+            updated["pippinROMPath"] = path;
+            Model::writeJSON(target.folder + "/config.json", updated);
+            target.config = updated;
+          },
+          [](std::atomic_bool &cancel, const Library::Progress &prog) {
+            return Library::downloadPippinROM(cancel, prog);
+          });
+      if (!ready) {
+        if (directLaunchOptions.keepOpen) {
+          show();
+          render();
+        } else {
+          qApp->exit(1);
+        }
+        return;
+      }
+    }
+    if (target.family() == "powerMacG5" && !effectiveCfg["bootFromCD"].toBool()) {
+      const QString card = effectiveCfg["graphicsCard"].toString();
+      if ((card == "atiRadeon9800" || card == "atiRadeon7000") &&
+          Model::resolveG5GraphicsROM(target, card).isEmpty()) {
+        const bool ready = promptDownloadG5CardROM(
+            nullptr, card, target.name(), [&](const QString &path) {
+              auto updated = target.config;
+              updated["g5GraphicsROMPath"] = path;
+              Model::writeJSON(target.folder + "/config.json", updated);
+              target.config = updated;
+            });
+        if (!ready) {
+          if (directLaunchOptions.keepOpen) {
+            show();
+            render();
+          } else {
+            qApp->exit(1);
+          }
+          return;
+        }
+      }
+    }
+
+    directLaunchMachineId = target.id();
+    directLaunchOverlay = [opts, preparedDisc](QJsonObject &cfg) {
+      cfg = CLI::applySessionOverrides(cfg, opts, preparedDisc);
+    };
+    launchDirectMachine(target, directLaunchStartFullScreen);
+  } catch (const std::exception &e) {
+    failDirect(QString::fromUtf8(e.what()));
+  }
+}
+
+void App::launchDirectMachine(const Model::Machine &target,
+                              bool startFullScreen) {
+  const QString id = target.id();
+  auto *e = new Engine(target, this);
+  e->configOverlay = directLaunchOverlay;
+  e->ephemeralOverrides = true;
+  engines[id] = e;
+  connect(e, &Engine::changed, this, &App::render);
+  connect(e, &Engine::exited, this,
+          [this, id, target, guard = QPointer<Engine>(e)](bool restart,
+                                                          QString error) {
+            QImage finalPreview;
+            QString machineFolder;
+            if (guard) {
+              machineFolder = guard->machine.folder;
+              if (isUsefulPreview(guard->vnc.frame))
+                finalPreview = guard->vnc.frame.scaled(
+                    400, 300, Qt::KeepAspectRatio, Qt::FastTransformation);
+            }
+            if (finalPreview.isNull())
+              finalPreview = livePreviews.take(id);
+            else
+              livePreviews.remove(id);
+            if (!finalPreview.isNull() && !machineFolder.isEmpty() &&
+                QDir(machineFolder).exists()) {
+              QSaveFile file(machineFolder + "/preview.png");
+              if (file.open(QFile::WriteOnly) && finalPreview.save(&file, "PNG"))
+                file.commit();
+            }
+            engines.remove(id);
+            bool wasFullScreen = directLaunchStartFullScreen;
+            if (auto w = guests.take(id)) {
+              wasFullScreen = w->isFullScreen();
+              w->hide();
+              w->deleteLater();
+            }
+            if (guard)
+              guard->deleteLater();
+            render();
+            if (restart) {
+              QTimer::singleShot(0, this, [this, target, wasFullScreen] {
+                try {
+                  launchDirectMachine(target, wasFullScreen);
+                } catch (const std::exception &err) {
+                  const QString msg = QString::fromUtf8(err.what());
+                  std::fprintf(stderr, "ClassicMac: %s\n", msg.toUtf8().constData());
+                  if (directLaunchOptions.keepOpen) {
+                    show();
+                    problem(this, msg);
+                  } else {
+                    problem(nullptr, msg);
+                    qApp->exit(1);
+                  }
+                }
+              });
+              return;
+            }
+            directLaunchStopping = false;
+            if (!directLaunchOptions.keepOpen) {
+              if (!error.isEmpty()) {
+                std::fprintf(stderr, "ClassicMac: %s\n",
+                             error.toUtf8().constData());
+                problem(nullptr, error);
+                qApp->exit(1);
+              } else {
+                qApp->exit(0);
+              }
+              return;
+            }
+            show();
+            render();
+            if (!error.isEmpty())
+              problem(this, error);
+          });
+  try {
+    e->start();
+  } catch (...) {
+    engines.remove(id);
+    e->deleteLater();
+    render();
+    throw;
+  }
+  auto w = guest(e, directLaunchOptions.scaleMode, startFullScreen);
+  if (!startFullScreen) {
+    w->show();
+    w->raise();
+    w->activateWindow();
+  }
+  render();
+}
+
+void App::requestDirectLaunchStop(bool force) {
+  auto *e = engines.value(directLaunchMachineId);
+  if (!e || !e->running) {
+    if (!directLaunchOptions.keepOpen)
+      qApp->exit(0);
+    return;
+  }
+  const bool shouldForce =
+      force || directLaunchOptions.forceExit || directLaunchStopping;
+  directLaunchStopping = true;
+  if (shouldForce) {
+    e->forceOff();
+    return;
+  }
+  try {
+    e->shutdown(false);
+  } catch (...) {
+    e->forceOff();
+  }
+  if (e->machine.family() != QLatin1String("pippin")) {
+    QPointer<Engine> guard(e);
+    QTimer::singleShot(15000, this, [guard] {
+      if (guard && guard->running && !guard->forcedStopRequested())
+        guard->forceOff();
+    });
+  }
 }
 
 void App::startSelected() {

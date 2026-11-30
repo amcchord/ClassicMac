@@ -1141,6 +1141,15 @@ void GuestView::keyPressEvent(QKeyEvent *e) {
     e->accept();
     return;
   }
+  if (e->key() == Qt::Key_F4 &&
+      (e->modifiers() & Qt::AltModifier) &&
+      !(e->modifiers() & Qt::ControlModifier)) {
+    release();
+    if (window())
+      window()->close();
+    e->accept();
+    return;
+  }
   if (captured && e->key() == Qt::Key_Escape) {
     release();
     e->accept();

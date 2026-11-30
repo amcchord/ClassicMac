@@ -8,6 +8,8 @@ class Engine : public QObject {
   Q_OBJECT
 public:
   Model::Machine machine;
+  std::function<void(QJsonObject &)> configOverlay;
+  bool ephemeralOverrides = false;
   VNC vnc;
   bool running = false, paused = false, audioUnavailable = false,
        silentAudioFallback = false;

@@ -19,6 +19,7 @@ final class GuestWindows: ObservableObject {
 
     private final class Entry {
         let session: GuestDisplaySession
+        var config: VMConfig
         var window: PlatinumWindow?
         var fullScreen: FullScreenWindow?
         var fullScreenContainer: GuestScreenContainerView?
@@ -29,10 +30,14 @@ final class GuestWindows: ObservableObject {
         /// Surface sizes the window has already asked the guest to leave.
         var reassertedSizes: [CGSize: Int] = [:]
         var observers: [NSObjectProtocol] = []
-        init(session: GuestDisplaySession) { self.session = session }
+        init(session: GuestDisplaySession, config: VMConfig) {
+            self.session = session
+            self.config = config
+        }
     }
 
     private var entries: [UUID: Entry] = [:]
+    private var sessionScaleOverrides: [UUID: GuestDisplayScale] = [:]
 
     /// Whether ClassicMac draws the Mac's screen itself. Set the default
     /// ClassicMacUseQEMUWindow to use QEMU's own Cocoa window instead.
@@ -41,10 +46,22 @@ final class GuestWindows: ObservableObject {
     func session(for id: UUID) -> GuestDisplaySession? { entries[id]?.session }
     func hasWindow(_ id: UUID) -> Bool { entries[id]?.window != nil }
 
+    private func effectiveConfig(for id: UUID) -> VMConfig? {
+        QEMUManager.shared.activeConfig(for: id)
+            ?? entries[id]?.config
+            ?? VMStore.shared.vms.first(where: { $0.id == id })
+    }
+
     /// Starts (or reuses) the display session before QEMU launches, and
     /// returns its socket path.
     func prepare(_ config: VMConfig) throws -> String {
-        let entry = entries[config.id] ?? Entry(session: GuestDisplaySession(vmID: config.id, family: config.machineFamily))
+        let entry: Entry
+        if let existing = entries[config.id] {
+            existing.config = config
+            entry = existing
+        } else {
+            entry = Entry(session: GuestDisplaySession(vmID: config.id, family: config.machineFamily), config: config)
+        }
         entries[config.id] = entry
         entry.started = Date()
         try entry.session.start()
@@ -52,9 +69,28 @@ final class GuestWindows: ObservableObject {
     }
 
     /// Shows the Mac's window, creating it on first use.
-    func show(_ id: UUID) {
-        guard let entry = entries[id], let config = VMStore.shared.vms.first(where: { $0.id == id }) else { return }
+    func show(_ id: UUID, fullScreen: Bool = false) {
+        guard let entry = entries[id], let config = effectiveConfig(for: id) else { return }
+        if let full = entry.fullScreen {
+            if let screen = entry.fullScreenContainer?.screenView {
+                screen.scaleMode = scaleMode(for: id)
+                screen.inputHelpers = config.classicInputHelpers
+                screen.legacyMouseTracking = config.legacyMouseTracking
+                screen.mouseDPI = config.mouseDPI
+                screen.pippinVMID = config.machineFamily == .pippin ? config.id : nil
+                screen.pippinControls = config.machineFamily == .pippin ? config.effectivePippinControls : nil
+                screen.isPaused = QEMUManager.shared.isPaused(id)
+            }
+            full.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
         if let window = entry.window {
+            if fullScreen {
+                NSApp.activate(ignoringOtherApps: true)
+                toggleFullScreen(id)
+                return
+            }
             if window.state.isCollapsed { window.toggleCollapse() }
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -75,6 +111,10 @@ final class GuestWindows: ObservableObject {
         window.minSize = PlatinumWindow.frameSize(forContent: NSSize(width: 480, height: 320 + Self.toolbarHeight),
                                                   kind: .document)
         window.shouldClose = { [weak window] in
+            if CLILaunchController.shared.isManaging(id) {
+                CLILaunchController.shared.requestStopFromWindow()
+                return false
+            }
             // The close box asks Mac OS to shut down, like the power key.
             QEMUManager.shared.requestStop(id)
             _ = window
@@ -95,13 +135,19 @@ final class GuestWindows: ObservableObject {
             forName: NSWindow.didResizeNotification, object: window, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.windowResized(id) }
             })
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if fullScreen {
+            NSApp.activate(ignoringOtherApps: true)
+            toggleFullScreen(id)
+        } else {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     /// The emulator stopped for good (not a restart): close the window.
     func machineStopped(_ id: UUID) {
         fullScreenIDs.remove(id)
+        sessionScaleOverrides.removeValue(forKey: id)
         guard let entry = entries.removeValue(forKey: id) else { return }
         for observer in entry.observers { NotificationCenter.default.removeObserver(observer) }
         if let observer = entry.fullScreenScreenObserver {
@@ -120,7 +166,20 @@ final class GuestWindows: ObservableObject {
         "ClassicMacGuestScale.\(id.uuidString)"
     }
 
+    func setSessionScaleMode(_ mode: GuestDisplayScale?, for id: UUID) {
+        if let mode {
+            sessionScaleOverrides[id] = mode
+        } else {
+            sessionScaleOverrides.removeValue(forKey: id)
+        }
+        if let container = entries[id]?.fullScreenContainer {
+            container.screenView.scaleMode = scaleMode(for: id)
+            container.needsLayout = true
+        }
+    }
+
     func scaleMode(for id: UUID) -> GuestDisplayScale {
+        if let sessionOverride = sessionScaleOverrides[id] { return sessionOverride }
         if let cached = scaleModes[id] { return cached }
         if let raw = UserDefaults.standard.string(forKey: Self.scaleDefaultsKey(for: id)),
            let saved = GuestDisplayScale(rawValue: raw) {
@@ -130,6 +189,7 @@ final class GuestWindows: ObservableObject {
     }
 
     func setScaleMode(_ mode: GuestDisplayScale, for id: UUID) {
+        sessionScaleOverrides.removeValue(forKey: id)
         scaleModes[id] = mode
         UserDefaults.standard.set(mode.rawValue, forKey: Self.scaleDefaultsKey(for: id))
         if let container = entries[id]?.fullScreenContainer {
@@ -145,7 +205,7 @@ final class GuestWindows: ObservableObject {
     /// capped at 60 Hz / 16 ms for Standard VGA, Quadra, and OS X).
     private func updateRefreshRate(_ id: UUID) {
         guard let entry = entries[id] else { return }
-        let config = VMStore.shared.vms.first { $0.id == id }
+        let config = effectiveConfig(for: id)
         let isATI = config.map { QEMUManager.effectiveGraphicsCard(for: $0) == .atiRadeon } ?? false
         guard isATI else {
             entry.session.refreshInterval = 16
@@ -216,7 +276,7 @@ final class GuestWindows: ObservableObject {
     }
 
     func followsWindow(_ id: UUID) -> Bool {
-        guard let config = VMStore.shared.vms.first(where: { $0.id == id }) else { return false }
+        guard let config = effectiveConfig(for: id) else { return false }
         return Self.followsWindow(for: config)
     }
 
@@ -225,7 +285,7 @@ final class GuestWindows: ObservableObject {
     }
 
     private func wantedGuestSize(for id: UUID, viewSize: CGSize) -> CGSize? {
-        guard let config = VMStore.shared.vms.first(where: { $0.id == id }) else { return nil }
+        guard let config = effectiveConfig(for: id) else { return nil }
         var width = Int(viewSize.width)
         if config.machineFamily == .powerMacG4 || config.machineFamily == .powerMacOSX || config.machineFamily == .powerMacG5 {
             width = width / 8 * 8
@@ -319,7 +379,7 @@ final class GuestWindows: ObservableObject {
         window.isReleasedWhenClosed = false
         window.collectionBehavior = [.fullScreenPrimary]
         window.backgroundColor = .black
-        let config = VMStore.shared.vms.first { $0.id == id }
+        let config = effectiveConfig(for: id)
         let container = GuestScreenContainerView(session: entry.session)
         container.backgroundColor = .black
         let screen = container.screenView
@@ -522,7 +582,9 @@ struct GuestWindowContent: View {
         _curtainStart = State(initialValue: started)
     }
 
-    private var config: VMConfig? { store.vms.first { $0.id == vmID } }
+    private var config: VMConfig? {
+        manager.activeConfig(for: vmID) ?? store.vms.first { $0.id == vmID }
+    }
     private var paused: Bool { manager.isPaused(vmID) }
     private var scaleBinding: Binding<GuestDisplayScale> {
         Binding(

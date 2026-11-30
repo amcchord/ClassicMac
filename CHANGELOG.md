@@ -1,5 +1,22 @@
 # Changelog
 
+## 5.3.0 — Command-Line Game Launching & Frontend Support (2026-11-29)
+
+### Added
+
+- **Cross-platform command-line & frontend launching (`#48`, macOS, Windows, Linux):**
+  - Adds unified CLI launching (`CLILauncher` / `CLILaunchController` on macOS, `CLI` in `native/src/cli.{h,cpp}` on Windows & Linux) for frontends such as **LaunchBox / Big Box**, **ES-DE**, **Playnite**, and **Pegasus**:
+    - `--launch` (`-l`) starts directly into the guest screen without opening the Home window, first-run wizard, or software update prompts, and exits ClassicMac cleanly when the VM stops (unless `--keep-open`).
+    - `--fullscreen` (`-f`) launches directly into Full Screen mode (`GuestWindows.show(..., fullScreen: true)` on macOS; `PWindow::showFullScreen()` with hidden toolbar on Windows/Linux).
+    - Target any `.classic` bundle directory, `.classic/config.json` file (for Windows LaunchBox file-based ROM import), machine UUID, case-insensitive machine name, or `--family` / shorthand (`--pippin`, `--ppc` / `--powermac` / `--g4`, `--osx`, `--g5`, `--quadra`, `--copland`).
+    - `--pippin` automatically creates and registers a ready-to-use `Apple Pippin.classic` bundle (`flash.img`, `nvram.img`, `pram.img`, default AppleJack controls) if none exists in `library.json` yet.
+    - Session-only overrides (`--cd` / `--disc`, `--boot-cd` / `--no-boot-cd`, `--rom`, `--video-out`, `--ram`, `--shared-folder`, `--scale`, `--windowed`, `--force-exit`) apply ephemerally across guest restarts without mutating saved `config.json` or display preferences, and default `bootFromCD` to `true` for Pippin and `false` for hard-disk Macs so PowerPC Mac games mount directly on the Mac OS 9 desktop.
+    - Accepts `.iso`, `.img`, `.toast`, `.cdr`, `.bin`, `.cue`, `.raw`, and `.zip` disc images via `--cd` or positional argument: standard 2048-byte images mount directly in place, while `.zip` archives and raw 2352-byte `.bin`/`.cue` images are automatically converted via `CMachineArchive` into a SHA-256-keyed `CLIDiscs` cache for instant repeat launches.
+    - Adds `--help` (`-h`), `--version`, and `--list-machines` informational CLI commands (with parent-console attachment on Windows) and `Alt+F4` window close handling in `native/src/vnc.cpp`.
+- **Clean Pippin shutdown & direct-launch exit handling (macOS, Windows, Linux):**
+  - Implements clean QMP/HMP `quit` and `system_reset` shutdown for `pippin` in `QEMURunner.swift` and `native/src/engine.cpp` (flushing `flash.img`, `nvram.img`, and `pram.img` without confirmation prompts) and clean `SIGINT`/`SIGTERM`/`SetConsoleCtrlHandler`/window-close termination in direct-launch mode.
+- **Unit & self-test coverage:** Adds `CLILauncherTests` in `app/Tests/ClassicMacTests/CLILauncherTests.swift` and matching C++ CLI parser, machine resolution, ephemeral override, and disc caching checks in `native/src/qualification.cpp`.
+
 ## 5.2.5 — Power Mac G5 / Mac OS X Polish & Sticky-Click Platinum Menus (2026-11-28)
 
 ### Fixed & Improved

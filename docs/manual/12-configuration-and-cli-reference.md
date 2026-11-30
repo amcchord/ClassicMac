@@ -187,11 +187,62 @@ Used with an isolated `HOME` and `CFFIXED_USER_HOME` (see `docs/manual/scripts/c
 
 ---
 
-## Native Desktop CLI Flags (`native/src/main.cpp`)
+## Command-Line Game Launching and Frontend Reference
 
-On Windows and Linux, the `ClassicMac` binary accepts:
+ClassicMac (`ClassicMac.app/Contents/MacOS/ClassicMac` on macOS, `ClassicMac-5.3.0-windows-x64.exe` / `classicmac.exe` on Windows, and `ClassicMac-5.3.0-linux-x64.AppImage` on Linux) supports unified direct-launch and fullscreen command-line options across all desktop platforms for **LaunchBox / Big Box**, **ES-DE**, **Playnite**, **Pegasus**, and shell scripts.
 
-- `<path/to/Machine.classic>` or `file://...`: Adds and opens the specified `.classic` bundle.
+### Informational & Direct-Launch CLI Flags
+
+| Flag | Arguments | Platform | Behavior |
+| :--- | :--- | :--- | :--- |
+| `-h`, `--help` | — | macOS, Windows, Linux | Print CLI usage and LaunchBox examples to `stdout` and exit `0`. |
+| `--version` | — | macOS, Windows, Linux | Print `ClassicMac <version>` to `stdout` and exit `0`. |
+| `--list-machines` | — | macOS, Windows, Linux | Print tab-separated `name`, `family`, `id`, and `.classic` path for all machines in `library.json` and exit `0`. |
+| `-l`, `--launch` | — | macOS, Windows, Linux | Direct-launch mode: skip the Home window, first-run wizard, and auto-update checks; exit when the VM stops unless `--keep-open` is set. |
+| `-f`, `--fullscreen` | — | macOS, Windows, Linux | Open the guest screen directly in Full Screen mode (implies `--launch`; disables Browser Display for that session). |
+| `--windowed` | — | macOS, Windows, Linux | Open the guest screen in windowed mode (mutually exclusive with `--fullscreen`). |
+| `-m`, `--machine` | `<name \| path \| uuid>` | macOS, Windows, Linux | Target `.classic` bundle directory, `.classic/config.json` file, `file://` URL, UUID, case-insensitive machine name, or bundle stem. |
+| `--family` | `<family>` | macOS, Windows, Linux | Target machine family: `pippin`, `powerMacG4`, `powerMacOSX`, `powerMacG5`, `quadra800`, or `powerMac7500` (macOS only). |
+| `--pippin`, `--ppc`, `--powermac`, `--g4`, `--osx`, `--g5`, `--quadra`, `--copland` | — | macOS, Windows, Linux (`--copland` macOS only) | Shorthand aliases for `--family`. |
+| `--cd`, `--disc` | `<path>` | macOS, Windows, Linux | Session-only disc image override (`.iso`, `.img`, `.toast`, `.cdr`, `.bin`, `.cue`, `.raw`, `.zip`). Never modifies `config.json`. |
+| `--boot-cd` / `--no-boot-cd` | — | macOS, Windows, Linux | Session-only `bootFromCD` override. When `--cd` is passed without `--boot-cd`/`--no-boot-cd`, defaults to `true` for `pippin` and `false` for hard-disk Macs. |
+| `--rom` | `<path>` | macOS, Windows, Linux | Session-only 4 MiB Pippin Kinka ROM override (`pippin` only). |
+| `--video-out` | `ntsc \| pal \| vga` | macOS, Windows, Linux | Session-only Pippin video timing override (`640×480` or `640×512`). |
+| `--ram` | `<MB>` | macOS, Windows, Linux | Session-only RAM override in MB (clamped to family bounds). |
+| `--shared-folder` | `<dir>` | macOS, Linux | Session-only host shared folder path (`quadra800`, `powerMacG4`, `powerMacG5`). |
+| `--scale` | `sharp \| 1x \| 2x \| fit` | macOS, Windows, Linux | Session-only guest display scaling override (does not overwrite saved `UserDefaults` / `view.ini`). |
+| `--keep-open` | — | macOS, Windows, Linux | Keep ClassicMac open and show the Home window after the launched VM exits. |
+| `--force-exit` | — | macOS, Windows, Linux | Force-stop QEMU immediately when closing or quitting in direct-launch mode. |
+| `--` | — | macOS, Windows, Linux | End of options; remaining arguments are parsed as positional `.classic`, `.classic/config.json`, or disc paths. |
+
+### Positional Arguments, Machine Resolution & Disc Caching
+
+- **Bare `.classic` vs. direct-launch:** Passing only `<path/to/Machine.classic>` with no launch flags preserves normal GUI open behavior. Passing any direct-launch flag, a positional `<path/to/Machine.classic/config.json>`, or a positional disc image activates direct-launch mode. On macOS, LaunchServices flags (`-psn_*`, `-Apple*`, `-NS*`) are automatically ignored.
+- **External `.classic` bundles:** Targeting a `.classic` or `.classic/config.json` path outside `library.json` launches it without mutating `library.json`.
+- **Automatic Pippin provisioning:** Running with `--pippin` when no Pippin console exists in `library.json` automatically creates `Apple Pippin.classic` in your ClassicMac documents folder (`flash.img`, `nvram.img`, `pram.img`, and default AppleJack controls) and registers it in `library.json`.
+- **Automatic disc preparation & caching:** Standard 2048-byte `.iso`/`.toast`/`.cdr`/`.img` images mount directly in place. `.zip` archives, `.cue`+`.bin` sets, and raw 2352-byte `.bin`/`.raw` images are automatically converted/extracted via `CMachineArchive` (`cm_extract_pippin_zip_to_iso` / `cm_convert_raw_bin_to_iso`) into a SHA-256-keyed cache (`~/Library/Caches/ClassicMac/CLIDiscs` on macOS, `%APPDATA%\classicmac-desktop\CLIDiscs` on Windows, `~/.config/classicmac-desktop/CLIDiscs` on Linux) for instant repeat launches.
+- **Clean frontend exit:** Closing the guest window (`Alt+F4` on Windows/Linux, `Cmd+W`/`Cmd+Q` on macOS) or sending `SIGINT`/`SIGTERM` skips confirmation dialogs in direct-launch mode: Pippin flushes Save Flash cleanly via QMP/HMP `quit`, hard-disk Macs shut down gracefully (with a 15-second fallback, or immediately with `--force-exit` / a second close), and ClassicMac exits with code `0` on clean exit (`1` on launch/runtime failure, `2` on invalid CLI arguments).
+
+### LaunchBox Setup Examples (Pippin & PowerPC Mac)
+
+1. **Apple / Bandai Pippin (LaunchBox ROMs = `.iso`, `.cue`, `.bin`, or `.zip`):**
+   - **Emulator Application Path:** `ClassicMac-5.3.0-windows-x64.exe` (or macOS/Linux executable)
+   - **Default Command-Line Parameters:** `--launch --fullscreen --pippin --cd`
+   - **Check:** *Use file name only without file extension or folder path* = **Unchecked** (pass full quoted path)
+2. **PowerPC Mac Games on Mac OS 9 (LaunchBox ROMs = game CD images):**
+   - **Emulator Application Path:** `ClassicMac-5.3.0-windows-x64.exe`
+   - **Default Command-Line Parameters:** `--launch --fullscreen --machine "Mac OS 9.2" --cd`
+   - ClassicMac keeps `bootFromCD = false` so Mac OS 9 boots from its hard disk with ATI 3D acceleration and mounts the game CD directly on the desktop.
+3. **Per-game `.classic` Bundles (LaunchBox ROMs = `config.json` inside each `<Game>.classic` folder):**
+   - **Default Command-Line Parameters:** `--launch --fullscreen`
+   - Import each game's `Machine.classic/config.json` in LaunchBox so LaunchBox passes the full path to `config.json`.
+
+---
+
+## Native Desktop Harness & Internal Flags (`native/src/main.cpp`)
+
+In addition to the unified launcher flags above, the Windows and Linux `classicmac` binary accepts:
+
 - `--catalog-check`: Fetches and validates both live HTTPS catalogs and verifies required core edition IDs.
 - `--self-test <dir> <out>`, `--display-test <dir> <out>`, `--qualify <dir>`, `--qualify-osx <dir>`, `--qualification-engine`: Automated test and qualification harnesses (require `CLASSICMAC_TEST_HOME`, `CLASSICMAC_TEST_DOCUMENTS`, and `CLASSICMAC_QUALIFY` for `--qualify`).
 - `--tcp-bridge <host> <port>`: Internal loopback TCP forwarder invoked by QEMU SLIRP `guestfwd` for virtual printing (`10.0.2.4:515/631/9100`).

@@ -109,6 +109,20 @@ final class VMStore: ObservableObject {
         return nil
     }
 
+    func loadBundleConfig(at bundleURL: URL) -> VMConfig? {
+        loadConfig(from: bundleURL)
+    }
+
+    func registerTransient(_ config: VMConfig) {
+        let targetResolved = config.folder.standardizedFileURL.resolvingSymlinksInPath().path
+        if let existing = vms.first(where: { $0.id == config.id }),
+           existing.folder.standardizedFileURL.resolvingSymlinksInPath().path != targetResolved {
+            return
+        }
+        upsert(config)
+        selectedID = config.id
+    }
+
     private func loadConfig(from bundleURL: URL) -> VMConfig? {
         let configURL = bundleURL.appendingPathComponent("config.json")
         guard let data = try? Data(contentsOf: configURL) else { return nil }
