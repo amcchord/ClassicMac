@@ -29,6 +29,41 @@ APP="$DIST_DIR/ClassicMac.app"
 DMG="$DIST_DIR/$DIST_NAME.dmg"
 STAGING=""
 VOLNAME="${DMG_VOLUME_NAME:-ClassicMac}"
+
+# Load optional gitignored local notary config (.env.notary) without overriding
+# environment variables explicitly passed by the caller.
+NOTARY_ENV_FILE="${NOTARY_ENV_FILE:-$ROOT_DIR/.env.notary}"
+if [ -f "$NOTARY_ENV_FILE" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      ''|'#'*) continue ;;
+    esac
+    key="${line%%=*}"
+    val="${line#*=}"
+    key="${key#export }"
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]}"}"
+    case "$val" in
+      \"*\") val="${val#\"}"; val="${val%\"}" ;;
+      \'*\') val="${val#\'}"; val="${val%\'}" ;;
+    esac
+    case "$key" in
+      NOTARY_KEY|NOTARY_KEY_ID|NOTARY_ISSUER_ID|NOTARY_APPLE_ID|NOTARY_TEAM_ID|NOTARY_PASSWORD|NOTARY_PROFILE)
+        eval "cur=\${$key:-}"
+        if [ -z "$cur" ]; then
+          printf -v "$key" '%s' "$val"
+          export "$key"
+        fi
+        ;;
+    esac
+  done < "$NOTARY_ENV_FILE"
+fi
+if [ -n "${NOTARY_KEY:-}" ] && [[ "$NOTARY_KEY" != /* ]] && [ -f "$ROOT_DIR/$NOTARY_KEY" ]; then
+  NOTARY_KEY="$ROOT_DIR/$NOTARY_KEY"
+  export NOTARY_KEY
+fi
+
 PROFILE="${NOTARY_PROFILE:-classicmac-notary}"
 
 log() { printf '\n==> %s\n' "$*"; }

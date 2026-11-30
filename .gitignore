@@ -47,3 +47,9 @@ node_modules/
 
 # Original, reproducible Core99 flash template.
 !osx/firmware/macosx-flash-seed.img
+
+# Local signing/notarization credentials (never commit)
+.env.notary
+.env.local
+.notary/
+*.p8

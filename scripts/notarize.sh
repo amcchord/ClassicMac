@@ -8,8 +8,9 @@
 #   - dist/ClassicMac.app built and signed with a Developer ID certificate
 #     (scripts/bundle-qemu.sh does this when the certificate is present).
 #   - App Store Connect API credentials in NOTARY_KEY, NOTARY_KEY_ID, and
-#     NOTARY_ISSUER_ID (omit the issuer for an Individual API Key), or notary
-#     credentials stored in the keychain:
+#     NOTARY_ISSUER_ID (omit the issuer for an Individual API Key), or set them
+#     in a gitignored .env.notary file at the repository root, or store notary
+#     credentials in the keychain:
 #       xcrun notarytool store-credentials classicmac-notary \
 #         --apple-id <apple-id> --team-id <team-id> --password <app-password>
 #
@@ -25,6 +26,41 @@ DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
 DIST_NAME="${DIST_NAME:-ClassicMac}"
 APP="$DIST_DIR/ClassicMac.app"
 ZIP="$DIST_DIR/$DIST_NAME.zip"
+
+# Load optional gitignored local notary config (.env.notary) without overriding
+# environment variables explicitly passed by the caller.
+NOTARY_ENV_FILE="${NOTARY_ENV_FILE:-$ROOT_DIR/.env.notary}"
+if [ -f "$NOTARY_ENV_FILE" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      ''|'#'*) continue ;;
+    esac
+    key="${line%%=*}"
+    val="${line#*=}"
+    key="${key#export }"
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]}"}"
+    case "$val" in
+      \"*\") val="${val#\"}"; val="${val%\"}" ;;
+      \'*\') val="${val#\'}"; val="${val%\'}" ;;
+    esac
+    case "$key" in
+      NOTARY_KEY|NOTARY_KEY_ID|NOTARY_ISSUER_ID|NOTARY_APPLE_ID|NOTARY_TEAM_ID|NOTARY_PASSWORD|NOTARY_PROFILE)
+        eval "cur=\${$key:-}"
+        if [ -z "$cur" ]; then
+          printf -v "$key" '%s' "$val"
+          export "$key"
+        fi
+        ;;
+    esac
+  done < "$NOTARY_ENV_FILE"
+fi
+if [ -n "${NOTARY_KEY:-}" ] && [[ "$NOTARY_KEY" != /* ]] && [ -f "$ROOT_DIR/$NOTARY_KEY" ]; then
+  NOTARY_KEY="$ROOT_DIR/$NOTARY_KEY"
+  export NOTARY_KEY
+fi
+
 PROFILE="${NOTARY_PROFILE:-classicmac-notary}"
 
 log() { printf '\n==> %s\n' "$*"; }
