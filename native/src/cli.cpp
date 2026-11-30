@@ -134,13 +134,15 @@ Model::Machine autoCreatePippinMachine(QList<Model::Machine> &libraryMachines,
   libraryMachines << created;
   QJsonArray paths;
   QSet<QString> seen;
-  QFile existingFile(Model::libraryFile());
-  if (existingFile.open(QFile::ReadOnly) && existingFile.size() <= 1048576) {
-    for (const auto &entry : QJsonDocument::fromJson(existingFile.readAll()).array()) {
-      const QString p = entry.toString();
-      if (!p.isEmpty() && !seen.contains(p)) {
-        seen.insert(p);
-        paths.append(p);
+  {
+    QFile existingFile(Model::libraryFile());
+    if (existingFile.open(QFile::ReadOnly) && existingFile.size() <= 1048576) {
+      for (const auto &entry : QJsonDocument::fromJson(existingFile.readAll()).array()) {
+        const QString p = entry.toString();
+        if (!p.isEmpty() && !seen.contains(p)) {
+          seen.insert(p);
+          paths.append(p);
+        }
       }
     }
   }
