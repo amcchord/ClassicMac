@@ -12,6 +12,7 @@ host="$(uname -s)"
 patches=(
     "$root/osx/retroboot-qemu10.patch"
     "$root/osx/classicmac-texture-swap-qemu10.patch"
+    "$root/osx/classicmac-texture-eviction-qemu10.patch"
     "$root/osx/classicmac-osx-vga-resize.patch"
 )
 extra_cflags=-O2

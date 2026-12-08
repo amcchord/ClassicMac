@@ -619,6 +619,7 @@ fi
 cp "$ATI_DIR/host_display.c" "$QEMU_DIR/hw/display/classicmac_host_display.c"
 cp "$ATI_DIR/host_display.h" "$QEMU_DIR/hw/display/classicmac_host_display.h"
 git -C "$QEMU_DIR" apply "$ATI_DIR/classicmac-host-resize.patch" || die "Failed to apply ATI host resize patch"
+git -C "$QEMU_DIR" apply "$ATI_DIR/classicmac-texture-eviction.patch" || die "Failed to apply ATI Radeon texture cache eviction patch"
 
 git -C "$QEMU_DIR" apply "$DISPLAY_DIR/host-resize-reassert.patch" || die "Failed to apply display resize retry patch"
 log "Installing the ClassicMac display backend (-display classicmac)"
@@ -811,6 +812,8 @@ fi
   "$QEMU_PPC_BIN" "$QEMU_DIR/pc-bios" || die "ATI Radeon realization test failed"
 "$PYTHON_BIN" "$ATI_DIR/tests/test_radeon_cursor.py" \
   --qemu "$QEMU_PPC_BIN" --support "$QEMU_DIR/pc-bios" || die "Radeon cursor pixel test failed"
+"$PYTHON_BIN" "$ATI_DIR/tests/test_radeon_textures.py" "${ATI_TEST_ARGS[@]+"${ATI_TEST_ARGS[@]}"}" \
+  --qemu "$QEMU_PPC_BIN" --support "$QEMU_DIR/pc-bios" || die "Radeon 3D texture eviction test failed"
 CPU_HELP="$("$QEMU_PPC_BIN" -device 7400_v2.9-powerpc-cpu,help 2>&1 || true)"
 for property in mmu-contexts fast-fpu x-fast-fpu-mask fast-branch x-fast-branch-mask; do
   printf '%s\n' "$CPU_HELP" | grep -q "$property" || \

@@ -1,0 +1,631 @@
+diff --git a/hw/display/ati.c b/hw/display/ati.c
+--- a/hw/display/ati.c
++++ b/hw/display/ati.c
+@@ -1661,6 +1661,7 @@ static void ati_vga_reset(DeviceState *dev)
+     ati_vga_update_irq(s);
+ 
+     ati_3d_color_reset(s);
++    ati_3d_tex_reset(s);
+     /* reset vga */
+     vga_common_reset(&s->vga);
+     s->mode = VGA_MODE;
+@@ -1679,6 +1680,7 @@ static void ati_vga_exit(PCIDevice *dev)
+     timer_del(&s->vblank_timer);
+     ati_3d_color_reset(s);
+     ati_3d_depth_reset(s);
++    ati_3d_tex_reset(s);
+     if (s->depth_migration_blocker) {
+         migrate_del_blocker(&s->depth_migration_blocker);
+     }
+diff --git a/hw/display/ati_3d.c b/hw/display/ati_3d.c
+--- a/hw/display/ati_3d.c
++++ b/hw/display/ati_3d.c
+@@ -125,15 +125,30 @@ typedef struct ATITrack {
+ 
+ #define MAX_TRACK ATI_COLOR_SLOTS
+ 
+-typedef struct ATITexCache {
+-    uint64_t key;
+-    uint32_t gen;
+-    uint32_t mc, len;
+-    bool valid;
+-} ATITexCache;
++#define TEX_BUCKETS_BITS 12
++#define TEX_BUCKETS (1u << TEX_BUCKETS_BITS)
++#define TEX_NONE (-1)
+ 
+-#define TEXC_BITS 12
+-#define TEXC_N (1 << TEXC_BITS)
++typedef struct ATITexDesc {
++    uint32_t mc;
++    uint32_t pitch;
++    uint32_t len;
++    uint16_t w, h;
++    uint8_t fmt;
++    uint8_t swap;
++    uint8_t levels;
++    uint8_t tile;              /* R100 microtile mode bit for narrow mips */
++} ATITexDesc;
++
++typedef struct ATITexSlot {
++    ATITexDesc desc;
++    uint64_t key;              /* unique per-residency token verified by GL */
++    uint32_t gen;              /* FNV-1a content hash */
++    int16_t hnext;             /* hash bucket chain, TEX_NONE = end */
++    int16_t lru_prev, lru_next;/* doubly-linked LRU, TEX_NONE = end */
++    bool resident;             /* uploaded to GL worker for this slot/key */
++    bool vram_clean;           /* VRAM dirty-log clean since last hash check */
++} ATITexSlot;
+ 
+ typedef struct ATIDepthTrack {
+     ATIDepthImage img, pending_img;
+@@ -152,8 +164,12 @@ struct ATI3DState {
+     ATIDepthTrack depth[ATI_DEPTH_SLOTS];
+     bool depth_failed;
+     uint64_t depth_tick, depth_uploads, depth_readbacks;
+-    ATITexCache texc[TEXC_N];
+-    uint32_t tex_gen;
++    ATITexSlot tex_slots[ATI_TEX_SLOTS];
++    int16_t tex_head[TEX_BUCKETS];
++    int16_t tex_lru_head, tex_lru_tail;
++    int16_t tex_used;
++    uint64_t tex_seq;
++    uint64_t tex_evictions;
+     uint32_t tcl_vectors[128][4];
+     uint8_t tcl_index, tcl_component;
+     uint16_t tcl_stride;
+@@ -971,6 +987,9 @@ void ati_3d_vram_written(ATIVGAState *s, uint64_t off, uint64_t len)
+             k->gl_valid = false;
+         }
+     }
++    if (len) {
++        ati_3d_texture_vram_invalidate(s, off, len);
++    }
+ }
+ 
+ void ati_3d_cpu_vram_sync(ATIVGAState *s, uint64_t off, uint64_t len)
+@@ -1298,6 +1317,161 @@ static uint16_t wrap_mode(unsigned c)
+     }
+ }
+ 
++static void tex_cache_init(ATI3DState *t)
++{
++    memset(t->tex_slots, 0, sizeof(t->tex_slots));
++    for (unsigned i = 0; i < ATI_TEX_SLOTS; i++) {
++        t->tex_slots[i].hnext = TEX_NONE;
++        t->tex_slots[i].lru_prev = TEX_NONE;
++        t->tex_slots[i].lru_next = TEX_NONE;
++    }
++    for (unsigned i = 0; i < TEX_BUCKETS; i++) {
++        t->tex_head[i] = TEX_NONE;
++    }
++    t->tex_lru_head = TEX_NONE;
++    t->tex_lru_tail = TEX_NONE;
++    t->tex_used = 0;
++}
++
++static uint32_t tex_desc_bucket(const ATITexDesc *d)
++{
++    uint64_t h = ((uint64_t)d->mc << 32) ^
++                 ((uint64_t)d->pitch << 16) ^
++                 ((uint64_t)d->w << 4) ^
++                 ((uint64_t)d->h << 20) ^
++                 ((uint64_t)d->fmt << 48) ^
++                 ((uint64_t)d->swap << 56) ^
++                 ((uint64_t)d->levels << 40) ^
++                 ((uint64_t)d->tile << 60) ^
++                 d->len;
++    return (uint32_t)((h * 0x9E3779B97F4A7C15ULL) >> (64 - TEX_BUCKETS_BITS));
++}
++
++static bool tex_desc_equal(const ATITexDesc *a, const ATITexDesc *b)
++{
++    return a->mc == b->mc &&
++           a->pitch == b->pitch &&
++           a->len == b->len &&
++           a->w == b->w &&
++           a->h == b->h &&
++           a->fmt == b->fmt &&
++           a->swap == b->swap &&
++           a->levels == b->levels &&
++           a->tile == b->tile;
++}
++
++static void tex_lru_remove(ATI3DState *t, int16_t idx)
++{
++    ATITexSlot *e = &t->tex_slots[idx];
++
++    if (e->lru_prev != TEX_NONE) {
++        t->tex_slots[e->lru_prev].lru_next = e->lru_next;
++    } else {
++        t->tex_lru_head = e->lru_next;
++    }
++    if (e->lru_next != TEX_NONE) {
++        t->tex_slots[e->lru_next].lru_prev = e->lru_prev;
++    } else {
++        t->tex_lru_tail = e->lru_prev;
++    }
++    e->lru_prev = TEX_NONE;
++    e->lru_next = TEX_NONE;
++}
++
++static void tex_lru_push_head(ATI3DState *t, int16_t idx)
++{
++    ATITexSlot *e = &t->tex_slots[idx];
++
++    e->lru_prev = TEX_NONE;
++    e->lru_next = t->tex_lru_head;
++    if (t->tex_lru_head != TEX_NONE) {
++        t->tex_slots[t->tex_lru_head].lru_prev = idx;
++    } else {
++        t->tex_lru_tail = idx;
++    }
++    t->tex_lru_head = idx;
++}
++
++static void tex_lru_touch(ATI3DState *t, int16_t idx)
++{
++    if (t->tex_lru_head == idx) {
++        return;
++    }
++    tex_lru_remove(t, idx);
++    tex_lru_push_head(t, idx);
++}
++
++static int16_t tex_hash_find(ATI3DState *t, const ATITexDesc *desc,
++                             uint32_t bucket)
++{
++    for (int16_t idx = t->tex_head[bucket]; idx != TEX_NONE;
++         idx = t->tex_slots[idx].hnext) {
++        if (tex_desc_equal(&t->tex_slots[idx].desc, desc)) {
++            return idx;
++        }
++    }
++    return TEX_NONE;
++}
++
++static void tex_hash_insert(ATI3DState *t, int16_t idx, uint32_t bucket)
++{
++    t->tex_slots[idx].hnext = t->tex_head[bucket];
++    t->tex_head[bucket] = idx;
++}
++
++static void tex_hash_remove(ATI3DState *t, int16_t idx)
++{
++    uint32_t bucket = tex_desc_bucket(&t->tex_slots[idx].desc);
++    int16_t *pp = &t->tex_head[bucket];
++
++    while (*pp != TEX_NONE) {
++        if (*pp == idx) {
++            *pp = t->tex_slots[idx].hnext;
++            t->tex_slots[idx].hnext = TEX_NONE;
++            return;
++        }
++        pp = &t->tex_slots[*pp].hnext;
++    }
++    g_assert_not_reached();
++}
++
++static int16_t tex_slot_alloc(ATI3DState *t, const ATITexDesc *desc,
++                              uint32_t bucket)
++{
++    int16_t idx;
++
++    if (t->tex_used < ATI_TEX_SLOTS) {
++        idx = t->tex_used++;
++    } else {
++        idx = t->tex_lru_tail;
++        g_assert(idx != TEX_NONE);
++        tex_lru_remove(t, idx);
++        tex_hash_remove(t, idx);
++        t->tex_evictions++;
++    }
++    t->tex_slots[idx].desc = *desc;
++    t->tex_slots[idx].key = ++t->tex_seq;
++    t->tex_slots[idx].gen = 0;
++    t->tex_slots[idx].resident = false;
++    t->tex_slots[idx].vram_clean = false;
++    tex_hash_insert(t, idx, bucket);
++    tex_lru_push_head(t, idx);
++    return idx;
++}
++
++void ati_3d_tex_reset(ATIVGAState *s)
++{
++    ATI3DState *t = s->r3d;
++
++    if (!t) {
++        return;
++    }
++    tex_cache_init(t);
++    if (t->r) {
++        ati_glr_tex_reset(t->r);
++    }
++}
++
+ /* Cache invalidation uses physical VRAM pages, independently for every
+  * cached texture. One texture must not consume a shared page's change on
+  * behalf of another. len==0 conservatively invalidates the whole cache. */
+@@ -1312,16 +1450,16 @@ void ati_3d_texture_vram_invalidate(ATIVGAState *s, uint64_t off, uint64_t len)
+     }
+     uint64_t lo = QEMU_ALIGN_DOWN(off, qemu_target_page_size());
+     uint64_t hi = len ? QEMU_ALIGN_UP(off + len, qemu_target_page_size()) : 0;
+-    for (unsigned i = 0; i < TEXC_N; i++) {
+-        ATITexCache *c = &t->texc[i];
++    for (int16_t i = 0; i < t->tex_used; i++) {
++        ATITexSlot *c = &t->tex_slots[i];
+         uint64_t co, contiguous;
+-        if (!c->valid) {
++        if (!c->vram_clean) {
+             continue;
+         }
+         if (!len ||
+-            (ati_mc_translate(s, c->mc, &co, &contiguous) == ATI_MC_VRAM &&
+-             co < hi && lo < co + c->len)) {
+-            c->valid = false;
++            (ati_mc_translate(s, c->desc.mc, &co, &contiguous) == ATI_MC_VRAM &&
++             co < hi && lo < co + c->desc.len)) {
++            c->vram_clean = false;
+         }
+     }
+ }
+@@ -1331,18 +1469,18 @@ static void tex_invalidate_snapshot(ATIVGAState *s,
+                                     uint64_t lo, uint64_t hi)
+ {
+     ATI3DState *t = s->r3d;
+-    for (unsigned i = 0; i < TEXC_N; i++) {
+-        ATITexCache *c = &t->texc[i];
++    for (int16_t i = 0; i < t->tex_used; i++) {
++        ATITexSlot *c = &t->tex_slots[i];
+         uint64_t off, contiguous, begin, end;
+-        if (!c->valid ||
+-            ati_mc_translate(s, c->mc, &off, &contiguous) != ATI_MC_VRAM) {
++        if (!c->vram_clean ||
++            ati_mc_translate(s, c->desc.mc, &off, &contiguous) != ATI_MC_VRAM) {
+             continue;
+         }
+         begin = MAX(lo, QEMU_ALIGN_DOWN(off, qemu_target_page_size()));
+-        end = MIN(hi, QEMU_ALIGN_UP(off + c->len, qemu_target_page_size()));
++        end = MIN(hi, QEMU_ALIGN_UP(off + c->desc.len, qemu_target_page_size()));
+         if (begin < end && memory_region_snapshot_get_dirty(&s->vga.vram,
+                                           snapshot, begin, end - begin)) {
+-            c->valid = false;
++            c->vram_clean = false;
+         }
+     }
+ }
+@@ -1490,13 +1628,15 @@ static void decode_texture(ATIVGAState *s, int u, ATITexUnit *tu)
+     argb_to_float(R(s, PP_BORDER_COLOR_0 + u * 4), tu->border);
+     tu->chroma_key = fmt & (1u << 29);
+ 
+-    /* identity and content: a cache entry per (address, layout) */
++    /* identity and content: a device-owned LRU slot per (address, layout) */
+     {
+-        uint64_t key;
++        ATITexDesc desc;
+         uint32_t len = pos;
++        uint32_t bucket;
++        int16_t slot;
+         uint8_t *data;
+         uint32_t hash;
+-        ATITexCache *c;
++        ATITexSlot *c;
+         int tracked;
+ 
+         /* Render-to-texture needs the GPU producer's bytes even when the
+@@ -1526,36 +1666,52 @@ static void decode_texture(ATIVGAState *s, int u, ATITexUnit *tu)
+             swp = swap_code((fmt >> 26) & 3) ^ swap_code(offs & 3);
+             tu->img.swap = swp;
+         }
+-        key = ((uint64_t)tu->img.mc << 32) ^
+-              ((uint64_t)f << 24) ^ (w << 12) ^ h ^
+-              ((uint64_t)swp << 30) ^ ((uint64_t)levels << 28);
+-        /* Select the bucket only after the qualified swap and key agree. */
+-        c = &t->texc[(key * 0x9E3779B97F4A7C15ULL) >> (64 - TEXC_BITS)];
+-
+-        if (tracked == 0 && c->valid && c->key == key && c->len == len) {
+-            /* VRAM texture not written since it was last read */
+-            tu->key = key;
+-            tu->gen = c->gen;
+-            t->texhits++;
+-            return;
++        /* Select the slot only after the qualified swap and layout agree. */
++        desc = (ATITexDesc) {
++            .mc = tu->img.mc,
++            .pitch = tu->img.pitch,
++            .len = len,
++            .w = w,
++            .h = h,
++            .fmt = f,
++            .swap = swp,
++            .levels = levels,
++            .tile = !(fmt & (1u << 7)) && !(offs & (1u << 2)) &&
++                    (offs & (3u << 3)) == (1u << 3),
++        };
++        bucket = tex_desc_bucket(&desc);
++        slot = tex_hash_find(t, &desc, bucket);
++        if (slot != TEX_NONE) {
++            tex_lru_touch(t, slot);
++            c = &t->tex_slots[slot];
++            if (tracked == 0 && c->resident && c->vram_clean) {
++                /* VRAM texture not written since it was last read */
++                tu->slot = (uint16_t)slot;
++                tu->key = c->key;
++                tu->gen = c->gen;
++                t->texhits++;
++                return;
++            }
++        } else {
++            slot = tex_slot_alloc(t, &desc, bucket);
++            c = &t->tex_slots[slot];
+         }
+         data = g_malloc(len);
+         ati_mc_rw(s, tu->img.mc, data, len, false);
+-        c->len = len;
+-        c->mc = tu->img.mc;
+         /* cheap content hash: guests rewrite textures in place */
+         hash = 2166136261u;
+         for (uint32_t i = 0; i < len; i += 4) {
+             hash = (hash ^ ldl_he_p(data + i)) * 16777619u;
+         }
+-        tu->key = key;
+-        if (!c->valid || c->key != key || c->gen != hash) {
+-            c->valid = true;
+-            c->key = key;
++        tu->slot = (uint16_t)slot;
++        tu->key = c->key;
++        if (!c->resident || c->gen != hash) {
++            c->resident = true;
+             c->gen = hash;
+-            ati_glr_texture(t->r, key, hash, tu, data, len);
++            ati_glr_texture(t->r, (uint16_t)slot, c->key, hash, tu, data, len);
+             t->texuploads++;
+         }
++        c->vram_clean = (tracked >= 0);
+         tu->gen = hash;
+         g_free(data);
+     }
+@@ -2497,15 +2652,17 @@ const char *ati_3d_stats(ATIVGAState *s)
+     snprintf(t->stats, sizeof(t->stats), "draws3d=%" PRIu64 " verts3d=%" PRIu64
+              " readbacks=%" PRIu64 " target_uploads=%" PRIu64
+              " tex_uploads=%" PRIu64 " tex_clean_hits=%" PRIu64
++             " tex_live=%u tex_evictions=%" PRIu64
+              " zclears=%" PRIu64 " upload_skips=%" PRIu64
+              " rb_2d=%" PRIu64 " rb_status=%" PRIu64 " rb_scanout=%" PRIu64
+              " rb_cpwait=%" PRIu64
+              " flips=%" PRIu64 " joined=%" PRIu64 " flip_waits=%" PRIu64
+              " vb_fetch=%" PRIu64 " vb_idx=%" PRIu64 " gl_fills=%" PRIu64
+              " gl=%s",
+              t->draws, t->verts, t->readbacks, t->uploads, t->texuploads,
+-             t->texhits, t->zclears, t->upload_skips, t->rb_why[ATI_SYNC_2D],
+-             t->rb_why[ATI_SYNC_STATUS], t->rb_why[ATI_SYNC_VBLANK],
++             t->texhits, (unsigned)t->tex_used, t->tex_evictions,
++             t->zclears, t->upload_skips, t->rb_why[ATI_SYNC_2D],
++             t->rb_why[ATI_SYNC_STATUS], t->rb_why[ATI_SYNC_VBLANK],
+              t->rb_why[ATI_SYNC_CP_WAIT], t->flips,
+              t->readbacks_joined, t->vblank_waits, t->vb_fetch, t->vb_idx,
+              t->gl_fills,
+@@ -2555,6 +2711,7 @@ bool ati_3d_init(ATIVGAState *s, Error **errp)
+     char info[256] = "";
+     const char *env = getenv("RETROBOOT_ATI_3D");
+ 
++    tex_cache_init(t);
+     s->r3d = t;
+     t->mc_ram_enabled = s->selective_2d_ram_enabled;
+     if (t->mc_ram_enabled &&
+diff --git a/hw/display/ati_3d.h b/hw/display/ati_3d.h
+--- a/hw/display/ati_3d.h
++++ b/hw/display/ati_3d.h
+@@ -39,6 +39,7 @@ typedef struct ATIImage {
+ 
+ #define ATI_DEPTH_SLOTS 8
+ #define ATI_COLOR_SLOTS 8
++#define ATI_TEX_SLOTS 1024
+ 
+ typedef struct ATIDepthImage {
+     uint32_t mc;
+@@ -61,6 +62,7 @@ typedef struct ATITexUnit {
+     uint8_t clamp_s, clamp_t;          /* R100 modes, optional sampler */
+     float lod_bias;
+     float border[4];
++    uint16_t slot;             /* device-owned GL texture slot */
+     uint64_t key;              /* identity of the uploaded texture */
+     uint32_t gen;              /* content generation */
+     bool chroma_key;
+@@ -120,10 +122,10 @@ typedef struct ATIRenderer ATIRenderer;
+ ATIRenderer *ati_glr_new(char *info, size_t infolen, bool texture_sampling);
+ void ati_glr_draw(ATIRenderer *r, const ATIDrawState *st, uint16_t prim,
+                   const ATIVertex *v, unsigned nv);
+-/* make the texture identified by key current with these bytes (copied) */
+-void ati_glr_texture(ATIRenderer *r, uint64_t key, uint32_t gen,
++/* make the texture in slot current with these bytes (copied) */
++void ati_glr_texture(ATIRenderer *r, uint16_t slot, uint64_t key, uint32_t gen,
+                      const ATITexUnit *t, const uint8_t *data, size_t len);
+-bool ati_glr_texture_known(ATIRenderer *r, uint64_t key, uint32_t gen);
++void ati_glr_tex_reset(ATIRenderer *r);
+ /* render-target content from guest memory (bytes in guest layout) */
+ void ati_glr_target_upload(ATIRenderer *r, const ATIImage *img,
+                            const uint8_t *data);
+diff --git a/hw/display/ati_glr.c b/hw/display/ati_glr.c
+--- a/hw/display/ati_glr.c
++++ b/hw/display/ati_glr.c
+@@ -25,7 +25,6 @@
+ #include "ati_3d.h"
+ 
+ #define MAX_TARGETS 32
+-#define MAX_TEXTURES 1024
+ G_STATIC_ASSERT(ATI_COLOR_SLOTS < MAX_TARGETS);
+ #define TARGET_H 2048
+ 
+@@ -62,14 +61,15 @@ typedef struct GLRTexture {
+     uint32_t gen;
+     GLuint tex;
+     uint16_t w, h;
+-    uint64_t lru;
++    uint8_t levels;
+     /* sampler state last applied */
+     uint16_t min, mag, ws, wt;
+ } GLRTexture;
+ 
+ enum { CMD_DRAW, CMD_TEX, CMD_UPLOAD, CMD_READ, CMD_CLEARZ, CMD_FINISH, CMD_READ_ASYNC,
+        CMD_FILL, CMD_DEPTH_ENABLE, CMD_DEPTH_UPLOAD, CMD_DEPTH_READ,
+-       CMD_DEPTH_CLEAR, CMD_DEPTH_RESET, CMD_DEPTH_FAILURE, CMD_TARGET_HOLD };
++       CMD_DEPTH_CLEAR, CMD_DEPTH_RESET, CMD_DEPTH_FAILURE, CMD_TARGET_HOLD,
++       CMD_TEX_RESET };
+ 
+ typedef struct GLRCmd {
+     int kind;
+@@ -85,6 +85,7 @@ typedef struct GLRCmd {
+     ATIVertex *v;
+     ATIImage img;
+     ATITexUnit tu;
++    uint16_t slot;
+     uint64_t key;
+     uint32_t gen;
+     uint8_t *data;
+@@ -124,7 +125,7 @@ struct ATIRenderer {
+     ATIImage retained[ATI_COLOR_SLOTS]; /* Worker-only, FIFO device slot keys. */
+     bool color_failed;
+     GLRTarget targets[MAX_TARGETS];
+-    GLRTexture texs[MAX_TEXTURES];
++    GLRTexture texs[ATI_TEX_SLOTS];
+     uint64_t tick;
+     GLRTarget *bound;
+     uint32_t bound_depth;
+@@ -1207,47 +1208,30 @@ static void glr_clearz(ATIRenderer *r, GLRCmd *c)
+  * Textures
+  */
+ 
+-static GLRTexture *glr_tex_find(ATIRenderer *r, uint64_t key)
+-{
+-    for (int i = 0; i < MAX_TEXTURES; i++) {
+-        if (r->texs[i].used && r->texs[i].key == key) {
+-            r->texs[i].lru = ++r->tick;
+-            return &r->texs[i];
+-        }
+-    }
+-    return NULL;
+-}
+-
+ static void glr_tex(ATIRenderer *r, GLRCmd *c)
+ {
+     ATIGL *gl = &r->gl;
+-    GLRTexture *t = glr_tex_find(r, c->key);
+     const ATITexUnit *u = &c->tu;
++    GLRTexture *t;
+ 
+-    if (!t) {
+-        GLRTexture *victim = &r->texs[0];
+-        for (int i = 0; i < MAX_TEXTURES; i++) {
+-            if (!r->texs[i].used) {
+-                victim = &r->texs[i];
+-                break;
+-            }
+-            if (r->texs[i].lru < victim->lru) {
+-                victim = &r->texs[i];
+-            }
+-        }
+-        t = victim;
+-        if (t->used) {
++    if (c->slot >= ATI_TEX_SLOTS) {
++        return;
++    }
++    t = &r->texs[c->slot];
++    if (!t->used || !t->tex || t->key != c->key || t->w != u->img.w ||
++        t->h != u->img.h || t->levels != u->levels) {
++        if (t->used && t->tex) {
+             gl->DeleteTextures(1, &t->tex);
+         }
+         memset(t, 0, sizeof(*t));
+         t->used = true;
+         t->key = c->key;
+         gl->GenTextures(1, &t->tex);
+     }
+     t->gen = c->gen;
+-    t->lru = ++r->tick;
+     t->w = u->img.w;
+     t->h = u->img.h;
++    t->levels = u->levels;
+     gl->ActiveTexture(GL_TEXTURE0);
+     gl->BindTexture(GL_TEXTURE_2D, t->tex);
+     gl->PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+@@ -1272,14 +1256,27 @@ static void glr_tex(ATIRenderer *r, GLRCmd *c)
+     t->min = t->mag = t->ws = t->wt = 0;
+ }
+ 
++static void glr_tex_reset(ATIRenderer *r)
++{
++    ATIGL *gl = &r->gl;
++
++    for (unsigned i = 0; i < ATI_TEX_SLOTS; i++) {
++        if (r->texs[i].used && r->texs[i].tex) {
++            gl->DeleteTextures(1, &r->texs[i].tex);
++        }
++    }
++    memset(r->texs, 0, sizeof(r->texs));
++    gl->Finish();
++}
++
+ static void glr_tex_bind(ATIRenderer *r, int unit, const ATITexUnit *u)
+ {
+     ATIGL *gl = &r->gl;
+-    GLRTexture *t = glr_tex_find(r, u->key);
++    GLRTexture *t = (u->slot < ATI_TEX_SLOTS) ? &r->texs[u->slot] : NULL;
+     uint16_t min = u->min_filter;
+ 
+     gl->ActiveTexture(GL_TEXTURE0 + unit);
+-    if (!t) {
++    if (!t || !t->used || !t->tex || t->key != u->key) {
+         gl->BindTexture(GL_TEXTURE_2D, 0);
+         return;
+     }
+@@ -1567,6 +1563,9 @@ static void *glr_thread(void *opaque)
+         case CMD_TEX:
+             glr_tex(r, c);
+             break;
++        case CMD_TEX_RESET:
++            glr_tex_reset(r);
++            break;
+         case CMD_UPLOAD:
+             glr_upload(r, c);
+             break;
+@@ -1704,12 +1703,13 @@ void ati_glr_draw(ATIRenderer *r, const ATIDrawState *st, uint16_t prim,
+     glr_push(r, c);
+ }
+ 
+-void ati_glr_texture(ATIRenderer *r, uint64_t key, uint32_t gen,
++void ati_glr_texture(ATIRenderer *r, uint16_t slot, uint64_t key, uint32_t gen,
+                      const ATITexUnit *t, const uint8_t *data, size_t len)
+ {
+     GLRCmd *c = g_new0(GLRCmd, 1);
+ 
+     c->kind = CMD_TEX;
++    c->slot = slot;
+     c->key = key;
+     c->gen = gen;
+     c->tu = *t;
+@@ -1718,6 +1718,13 @@ void ati_glr_texture(ATIRenderer *r, uint64_t key, uint32_t gen,
+     glr_push(r, c);
+ }
+ 
++void ati_glr_tex_reset(ATIRenderer *r)
++{
++    GLRCmd c = { .kind = CMD_TEX_RESET };
++
++    glr_push_wait(r, &c);
++}
++
+ void ati_glr_target_upload_take(ATIRenderer *r, const ATIImage *img,
+                                 uint8_t *data)
+ {
+diff --git a/hw/display/ati_int.h b/hw/display/ati_int.h
+--- a/hw/display/ati_int.h
++++ b/hw/display/ati_int.h
+@@ -232,6 +232,7 @@ void ati_3d_sync_2d_vram(ATIVGAState *s, uint64_t dst, uint64_t dst_len,
+                         uint64_t src, uint64_t src_len);
+ void ati_3d_depth_reset(ATIVGAState *s);
+ void ati_3d_color_reset(ATIVGAState *s);
++void ati_3d_tex_reset(ATIVGAState *s);
+ void ati_3d_sync_range(ATIVGAState *s, uint64_t mc, uint64_t len);
+ bool ati_3d_flip(ATIVGAState *s, uint64_t mc, uint64_t len);
+ bool ati_3d_range_ready(ATIVGAState *s, uint64_t mc, uint64_t len);

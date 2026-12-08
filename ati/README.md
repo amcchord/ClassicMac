@@ -16,8 +16,10 @@ card are unaffected.
 | --- | --- | --- |
 | `retroboot-ati-r100.patch` | the R100 model: register file, PLLs/CRTC modes, EDID from `xres`/`yres`, command processor (PIO queues, ring, indirect buffers, PCI GART, scratch write-back), 2D engine, 3D engine on a host GL thread, `x-accel-stats` | verbatim from RetroBoot, see Provenance |
 | `classicmac-ati-macos.patch` | ClassicMac: macOS host GL back end (CGL, OpenGL 4.1 Core profile, `OpenGL.framework` loaded with `dlopen()` when the card is realized), GLSL 4.10 shader header, `CLASSICMAC_ATI_3D=off`, the `x-gl-renderer` status property | this repository |
+| `classicmac-texture-eviction.patch` | ClassicMac: device-owned 1,024-slot LRU texture table shared by slot index with `ati_glr.c` so evicted textures always re-upload instead of binding texture 0 (black), exact descriptor matching, sibling-page dirty invalidation, and reset/exit GL cleanup | this repository |
 | `openbios-ati-radeon.patch` | OpenBIOS: names the card `ATY,Rage6p`, enables bus mastering, programs the `-g` boot mode through the ATI CRTC and drops the QEMU VGA driver property, only for that device | verbatim from RetroBoot, applied by `scripts/build-openbios.sh` |
 | `tests/test_qemu_ati.py` | build gate: realizes the card on `mac99` and checks GL status and the off switch, plus the standard VGA argument set | this repository |
+| `tests/test_radeon_textures.py` | build gate: qtest 3D regression check verifying evicted textures re-upload after >1,024 and >4,096 textures, `vid_restart`-style reuse, async multi-texture FIFO ordering, same-page rewrites, and `system_reset` | this repository |
 | `tests/run-gl-smoke.sh`, `tests/ati_gl_smoke.c` | stand-alone host GL check of the tree's `ati_gl.c` and `ati_glr.c` shaders (context, FBO, draw, readback) | this repository |
 | `tests/guest_run.py` | headless guest harness (VNC socket, HMP screendump, QMP input) for both cards | this repository |
 
@@ -115,3 +117,21 @@ reads it as (B, A, R, G): alpha landed in green, and any `GL_RGB8` or
 `GL_RGBA8` texture came out green. On a 32-bit desktop (`0x800000`), 16-bit
 texels took the 32-bit swap, which exchanges neighbouring texels. 8-bit formats
 keep the aperture's swap, as no tested guest uses them.
+
+## Texture cache eviction
+
+`classicmac-texture-eviction.patch` eliminates the residency mismatch between
+`ati_3d.c`'s 4,096-entry direct-mapped `texc[]` cache and `ati_glr.c`'s
+1,024-entry LRU `texs[]` table. Previously, once more than 1,024 distinct
+textures had been used in a boot, `glr_tex()` evicted older textures from GL
+while `decode_texture()` still believed they were valid, skipping re-upload so
+`glr_tex_bind()` missed and bound GL texture 0 (solid black) until reboot.
+
+The device thread (`ati_3d.c`) now owns the 1,024-slot (`ATI_TEX_SLOTS`) LRU
+table with exact descriptor matching (`mc`, `pitch`, `len`, `w`, `h`, `fmt`,
+`swap`, `levels`) and monotonic residency keys, passing explicit `slot` indices
+to `ati_glr_texture()` and `ATITexUnit` along the FIFO command stream so the GL
+worker binds in O(1) and can never disagree with the device even under deep
+async command queues. `ati_vga_reset()` and `ati_vga_exit()` clear the device
+table and release GL texture objects (`CMD_TEX_RESET`). `tests/test_radeon_textures.py`
+exercises these paths end-to-end through qtest.
