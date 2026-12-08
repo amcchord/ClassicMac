@@ -41,7 +41,7 @@ jobs:
             vendor/qemu/COPYING.LIB
             vendor/qemu/LICENSE
             output/desktop/source-main.tar.gz
-          key: windows-engine-main-${{ hashFiles('ati/*.c', 'ati/*.h', 'ati/*.patch', 'qfb/*', 'screamer/*', 'shared/*', 'pippin/*', 'display/*', 'powermac/*', 'cpu/*', 'timers/*', 'startup/*', 'ppcvid/qemu_vga.ndrv', 'scripts/build-qemu.sh', 'desktop/ati_gl_windows.inc', 'desktop/scripts/prepare-windows-gl.py', 'desktop/scripts/build-engine.sh') }}
+          key: windows-engine-main-${{ hashFiles('ati/*.c', 'ati/*.h', 'ati/*.patch', 'qfb/*', 'screamer/*', 'shared/*', 'pippin/*', 'display/*', 'powermac/*', 'cpu/*', 'timers/*', 'startup/*', 'monitor/*', 'ppcvid/qemu_vga.ndrv', 'scripts/build-qemu.sh', 'desktop/ati_gl_windows.inc', 'desktop/scripts/prepare-windows-gl.py', 'desktop/scripts/build-engine.sh') }}
       - uses: msys2/setup-msys2@v2
         if: inputs.use_github_runner && steps.cache.outputs.cache-hit != 'true'
         with:

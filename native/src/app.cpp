@@ -2697,8 +2697,8 @@ void App::showMedia(QWidget *parent) {
   v->addWidget(label(m->name(), &d));
   v->addWidget(label(
       quadra
-          ? "Choose CD, floppy, or startup media for this Mac. Shut down before changing media."
-          : "Choose CD or startup media for this Mac. Shut down before changing media.",
+          ? "Choose CD, floppy, or startup media for this Mac. CDs, Tools, and floppies apply live while running; startup and sharing changes apply next startup."
+          : "Choose CD or startup media for this Mac. CD changes apply live while running (eject mounted discs on the Mac desktop first for a clean unmount).",
       &d, "regular", true));
   auto findMachine = [&]() -> Model::Machine * {
     for (auto &item : machines)
@@ -2706,9 +2706,7 @@ void App::showMedia(QWidget *parent) {
         return &item;
     return nullptr;
   };
-  auto ensureEditable = [&]() -> Model::Machine * {
-    if (engines.contains(machineId))
-      fail("Shut down this Mac before changing media.");
+  auto selectMachine = [&]() -> Model::Machine * {
     auto *cur = findMachine();
     if (!cur)
       fail("This Mac is no longer in your library.");
@@ -2720,13 +2718,81 @@ void App::showMedia(QWidget *parent) {
       }
     return findMachine();
   };
+  auto ensureStoppedForSharedOrBoot = [&]() -> Model::Machine * {
+    if (engines.contains(machineId))
+      fail("Shut down this Mac before changing shared folders or startup options.");
+    return selectMachine();
+  };
+  auto confirmForceDisc = [&](const QString &acceptLabel,
+                              const QString &message) -> bool {
+    PDialog cd("Disc in Use", {460, 175}, &d);
+    auto cv = dialogLayout(&cd);
+    cv->addWidget(label(message, &cd, "regular", true), 1);
+    auto cancel = button("Cancel", [&] { cd.done(0); }, &cd, true);
+    auto forceBtn = button(acceptLabel, [&] { cd.done(1); }, &cd);
+    buttonRow(cv, {cancel, forceBtn});
+    return cd.exec() == 1;
+  };
+  QMap<QString, MediaDriveStatus> liveStatus;
+  auto refreshSnapshot = [&] {
+    liveStatus.clear();
+    if (auto *e = engines.value(machineId); e && e->running) {
+      try {
+        liveStatus = e->queryMedia();
+      } catch (...) {
+      }
+    }
+  };
+  auto deviceForKey = [&](const QString &key) -> QString {
+    if (key == "cdImagePath")
+      return QStringLiteral("cd0");
+    if (key == "floppyImagePath")
+      return QStringLiteral("fd0");
+    return {};
+  };
+  auto driveIsLive = [&](const QString &device) -> bool {
+    auto *e = engines.value(machineId);
+    if (!e || !e->running || device.isEmpty())
+      return false;
+    return liveStatus.contains(device) && liveStatus[device].removable;
+  };
   QList<std::function<void()>> updates;
   auto refreshMedia = [&] {
+    refreshSnapshot();
     for (auto &update : updates)
       update();
   };
+  if (auto *e = engines.value(machineId)) {
+    connect(e, &Engine::mediaChanged, &d, [refreshMedia] { refreshMedia(); });
+  }
+  auto applyLiveInsert = [&](Engine *e, const QString &dev, const QString &path) {
+    bool needsForce = false;
+    e->insertMedia(dev, path, false, &needsForce);
+    if (needsForce) {
+      if (!confirmForceDisc(
+              "Force Replace",
+              "Mac OS is currently using the inserted disc. Eject it from the Mac desktop first so the replacement mounts cleanly, or Force Replace now.")) {
+        return false;
+      }
+      e->insertMedia(dev, path, true, nullptr);
+    }
+    return true;
+  };
+  auto applyLiveEject = [&](Engine *e, const QString &dev) {
+    bool needsForce = false;
+    e->ejectMedia(dev, false, &needsForce);
+    if (needsForce) {
+      if (!confirmForceDisc(
+              "Force Eject",
+              "Mac OS is currently using this disc. Eject it from the Mac desktop first for a clean unmount, or Force Eject now.")) {
+        return false;
+      }
+      e->ejectMedia(dev, true, nullptr);
+    }
+    return true;
+  };
   auto choose = [&](QString key, QString title, QString filters) {
-    auto *cur = ensureEditable();
+    auto *cur = selectMachine();
     auto path = QFileDialog::getOpenFileName(&d, title, cur->folder, filters);
     if (!path.isEmpty()) {
       QString finalPath = path;
@@ -2744,10 +2810,21 @@ void App::showMedia(QWidget *parent) {
               true);
         }
       }
-      cur = ensureEditable();
+      cur = selectMachine();
+      const QString dev = deviceForKey(key);
+      if (auto *e = engines.value(machineId); e && e->running) {
+        refreshSnapshot();
+        if (driveIsLive(dev)) {
+          if (!applyLiveInsert(e, dev, finalPath))
+            return;
+        }
+      }
       auto c = cur->config;
       c[key] = finalPath;
-      if (key == "cdImagePath") {
+      if (key == "cdImagePath" && family == "pippin") {
+        c["bootFromCD"] = true;
+        c["bootFromFloppy"] = false;
+      } else if (key == "cdImagePath" && !engines.contains(machineId)) {
         c["bootFromCD"] = true;
         c["bootFromFloppy"] = false;
       }
@@ -2772,14 +2849,14 @@ void App::showMedia(QWidget *parent) {
         "Choose " + title + "…",
         [&, key, title] {
           if (key == "sharedFolderPath") {
-            auto *cur = ensureEditable();
+            auto *cur = ensureStoppedForSharedOrBoot();
             auto path = QFileDialog::getExistingDirectory(
                 &d, "Share a Folder with This Mac",
                 cur->config[key].toString().isEmpty()
                     ? Model::documents()
                     : cur->config[key].toString());
             if (!path.isEmpty()) {
-              cur = ensureEditable();
+              cur = ensureStoppedForSharedOrBoot();
               auto c = cur->config;
               c[key] = path;
               c["sharedVolumeName"] = "Shared Files";
@@ -2800,7 +2877,23 @@ void App::showMedia(QWidget *parent) {
     auto eject = button(
         key == "sharedFolderPath" ? "Turn Off" : "Eject",
         [&, key] {
-          auto *cur = ensureEditable();
+          if (key == "sharedFolderPath") {
+            auto *cur = ensureStoppedForSharedOrBoot();
+            auto c = cur->config;
+            c.remove(key);
+            settingsSaved(c);
+            refreshMedia();
+            return;
+          }
+          auto *cur = selectMachine();
+          const QString dev = deviceForKey(key);
+          if (auto *e = engines.value(machineId); e && e->running) {
+            refreshSnapshot();
+            if (driveIsLive(dev)) {
+              if (!applyLiveEject(e, dev))
+                return;
+            }
+          }
           auto c = cur->config;
           c.remove(key);
           if (key == "cdImagePath")
@@ -2816,31 +2909,55 @@ void App::showMedia(QWidget *parent) {
     v->addLayout(row);
     updates.append([&, key, title, mediaPath, chooseButton, eject] {
       auto *cur = findMachine();
-      const bool running = engines.contains(machineId);
-      const auto path = cur ? cur->config[key].toString() : QString();
+      auto *e = engines.value(machineId);
+      const bool running = e != nullptr && e->running;
+      const bool paused = running && e->paused;
+      const QString dev = deviceForKey(key);
+      const bool live = running && liveStatus.contains(dev) && liveStatus[dev].removable;
+      const QString path = live
+          ? (liveStatus[dev].inserted ? liveStatus[dev].path : QString())
+          : (cur ? cur->config[key].toString() : QString());
+      QString stateNote;
+      if (live && liveStatus[dev].inserted) {
+        if (liveStatus[dev].trayOpen)
+          stateNote = QStringLiteral(" (Ejected in Mac OS)");
+        else if (liveStatus[dev].locked)
+          stateNote = QStringLiteral(" (Mounted)");
+      }
       mediaPath->setText(
           title + ": " +
           (path.isEmpty() ? "Not inserted"
                           : (QFileInfo(path).fileName().isEmpty()
                                  ? QDir::toNativeSeparators(path)
-                                 : QFileInfo(path).fileName())));
+                                 : QFileInfo(path).fileName()) +
+                                stateNote));
       mediaPath->setToolTip(QDir::toNativeSeparators(path));
-      chooseButton->setEnabled(!running && cur);
-      eject->setEnabled(!running && cur && !path.isEmpty());
+      if (key == "sharedFolderPath") {
+        chooseButton->setEnabled(!running && cur);
+        eject->setEnabled(!running && cur && !path.isEmpty());
+      } else {
+        chooseButton->setEnabled(
+            cur && !paused &&
+            !(live && key == "floppyImagePath" && liveStatus[dev].inserted));
+        eject->setEnabled(cur && !paused && !path.isEmpty());
+      }
     });
   }
   bool syncing = false;
   auto toolsCheck = new PButton("ClassicMac Tools CD", &d);
   toolsCheck->toggleButton = true;
   toolsCheck->setCheckable(true);
-  if (osx)
+  if (osx || family == "pippin")
     toolsCheck->hide();
   else
     v->addWidget(toolsCheck);
   auto bootCheck = new PButton("Start from inserted CD", &d);
   bootCheck->toggleButton = true;
   bootCheck->setCheckable(true);
-  v->addWidget(bootCheck);
+  if (family == "pippin")
+    bootCheck->hide();
+  else
+    v->addWidget(bootCheck);
   auto floppyBootCheck = new PButton("Start from inserted floppy", &d);
   floppyBootCheck->toggleButton = true;
   floppyBootCheck->setCheckable(true);
@@ -2851,7 +2968,30 @@ void App::showMedia(QWidget *parent) {
   auto toggleOption = [&](const QString &key, bool on) {
     if (syncing)
       return;
-    auto *cur = ensureEditable();
+    auto *cur = selectMachine();
+    if (key == "toolsCDInserted") {
+      if (auto *e = engines.value(machineId); e && e->running) {
+        refreshSnapshot();
+        if (driveIsLive(QStringLiteral("tools0"))) {
+          if (on) {
+            if (!applyLiveInsert(
+                    e, QStringLiteral("tools0"),
+                    QDir::cleanPath(Model::runtime() + "/ClassicMacTools.iso"))) {
+              refreshMedia();
+              return;
+            }
+          } else {
+            if (!applyLiveEject(e, QStringLiteral("tools0"))) {
+              refreshMedia();
+              return;
+            }
+          }
+        }
+      }
+    } else if (engines.contains(machineId)) {
+      refreshMedia();
+      fail("Shut down this Mac before changing startup options.");
+    }
     auto c = cur->config;
     c[key] = on;
     if (on && key == "bootFromCD")
@@ -2870,9 +3010,15 @@ void App::showMedia(QWidget *parent) {
   updates.append([&] {
     syncing = true;
     auto *cur = findMachine();
-    const bool running = engines.contains(machineId);
-    toolsCheck->setChecked(cur && cur->config["toolsCDInserted"].toBool());
-    toolsCheck->setEnabled(!running && cur);
+    auto *e = engines.value(machineId);
+    const bool running = e != nullptr && e->running;
+    const bool paused = running && e->paused;
+    const bool liveTools =
+        running && liveStatus.contains("tools0") && liveStatus["tools0"].removable;
+    toolsCheck->setChecked(
+        liveTools ? liveStatus["tools0"].inserted
+                  : (cur && cur->config["toolsCDInserted"].toBool()));
+    toolsCheck->setEnabled(cur && (!running || (!paused && (liveTools || family == "powerMacG4"))));
     bootCheck->setChecked(cur && cur->config["bootFromCD"].toBool());
     bootCheck->setEnabled(!running && cur);
     floppyBootCheck->setChecked(cur && cur->config["bootFromFloppy"].toBool());

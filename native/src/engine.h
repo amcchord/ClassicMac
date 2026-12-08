@@ -4,6 +4,14 @@
 namespace Printer {
 class Server;
 }
+struct MediaDriveStatus {
+  QString device;
+  QString path;
+  bool inserted = false;
+  bool removable = false;
+  bool locked = false;
+  bool trayOpen = false;
+};
 class Engine : public QObject {
   Q_OBJECT
 public:
@@ -37,6 +45,11 @@ public:
   void start();
   QJsonValue command(QString name, QJsonObject args = {});
   QJsonValue hmp(const QString &);
+  QMap<QString, MediaDriveStatus> queryMedia();
+  void ejectMedia(const QString &device, bool force = false,
+                  bool *needsForceOut = nullptr);
+  void insertMedia(const QString &device, const QString &path, bool force = false,
+                   bool *needsForceOut = nullptr);
   void pause();
   void resume();
   void setPippinButtons(quint32 mask);
@@ -47,6 +60,7 @@ public:
              const std::function<void(int, int)> &progress);
 signals:
   void changed();
+  void mediaChanged();
   void exited(bool restart, QString error);
   void response(int id, QJsonObject message);
   void greeting();

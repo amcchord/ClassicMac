@@ -1,4 +1,5 @@
 import XCTest
+import Darwin
 @testable import ClassicMac
 
 final class MediaTests: XCTestCase {
@@ -7,8 +8,87 @@ final class MediaTests: XCTestCase {
         let snapshot = try MediaSnapshot.parse(response)
         XCTAssertTrue(snapshot.liveChanges)
         XCTAssertEqual(snapshot[.disc]?.path, "/tmp/Café \"Install\".iso")
+        XCTAssertEqual(snapshot[.disc]?.removable, true)
+        XCTAssertEqual(snapshot[.disc]?.locked, false)
+        XCTAssertEqual(snapshot[.disc]?.trayOpen, false)
         XCTAssertEqual(snapshot[.floppy]?.inserted, false)
         XCTAssertNil(snapshot[.tools])
+    }
+
+    func testStatusDecodesRemovableLockedAndTrayOpenFields() throws {
+        let response = "CLASSICMAC_MEDIA {\"liveChanges\":true,\"drives\":[{\"device\":\"cd0\",\"inserted\":true,\"removable\":true,\"locked\":true,\"trayOpen\":false,\"path\":\"/tmp/Mac OS 9.iso\"},{\"device\":\"tools0\",\"inserted\":true,\"removable\":false,\"locked\":false,\"trayOpen\":false,\"path\":\"/tmp/ClassicMacTools.iso\"}]}\r\n(qemu) "
+        let snapshot = try MediaSnapshot.parse(response)
+        XCTAssertEqual(snapshot[.disc]?.removable, true)
+        XCTAssertEqual(snapshot[.disc]?.locked, true)
+        XCTAssertEqual(snapshot[.disc]?.trayOpen, false)
+        XCTAssertEqual(snapshot[.tools]?.removable, false)
+    }
+
+    func testParseQMPBlockListHandlesAllDriveLayouts() throws {
+        let qmpReturn: [[String: Any]] = [
+            [
+                "device": "cd0",
+                "removable": true,
+                "locked": true,
+                "tray_open": false,
+                "inserted": ["file": "/tmp/Games.iso"],
+            ],
+            [
+                "device": "tools0",
+                "removable": true,
+                "locked": false,
+                "tray_open": false,
+            ],
+            [
+                "device": "",
+                "removable": false,
+                "locked": false,
+                "inserted": [
+                    "file": "/Applications/ClassicMac.app/Contents/Resources/ClassicMacTools.iso",
+                    "node-name": "classicmac-tools",
+                ],
+            ],
+            [
+                "device": "fd0",
+                "removable": true,
+                "locked": false,
+                "tray_open": true,
+            ],
+        ]
+        let pmac = try MediaSnapshot.parseQMPBlockList(qmpReturn, family: .powerMacG4)
+        XCTAssertTrue(pmac.liveChanges)
+        XCTAssertEqual(pmac[.disc]?.removable, true)
+        XCTAssertEqual(pmac[.disc]?.locked, true)
+        XCTAssertEqual(pmac[.disc]?.path, "/tmp/Games.iso")
+        XCTAssertEqual(pmac[.tools]?.removable, false)
+        XCTAssertEqual(pmac[.tools]?.inserted, true)
+        XCTAssertEqual(pmac[.floppy]?.trayOpen, true)
+
+        // When ClassicMac Tools is not attached as Virtio on Power Mac G4,
+        // the empty IDE placeholder tools0 stays marked non-removable.
+        let pmacPlaceholder = try MediaSnapshot.parseQMPBlockList([
+            ["device": "cd0", "removable": true, "locked": false, "tray_open": false],
+            ["device": "tools0", "removable": true, "locked": false, "tray_open": false],
+        ], family: .powerMacG4)
+        XCTAssertEqual(pmacPlaceholder[.disc]?.removable, true)
+        XCTAssertEqual(pmacPlaceholder[.tools]?.removable, false)
+
+        // Quadra 800 keeps tools0 removable (SCSI ID 4 CD drive).
+        let quadra = try MediaSnapshot.parseQMPBlockList([
+            ["device": "cd0", "removable": true, "locked": false, "tray_open": false],
+            ["device": "tools0", "removable": true, "locked": true, "tray_open": false, "inserted": ["file": "/tmp/Tools.iso"]],
+        ], family: .quadra800)
+        XCTAssertEqual(quadra[.tools]?.removable, true)
+        XCTAssertEqual(quadra[.tools]?.locked, true)
+    }
+
+    func testSupportsLiveControlAcrossAllMachineFamilies() {
+        XCTAssertTrue(MediaController.supportsLiveControl(for: .quadra800))
+        XCTAssertTrue(MediaController.supportsLiveControl(for: .powerMacG4))
+        XCTAssertTrue(MediaController.supportsLiveControl(for: .powerMacOSX))
+        XCTAssertTrue(MediaController.supportsLiveControl(for: .powerMacG5))
+        XCTAssertTrue(MediaController.supportsLiveControl(for: .pippin))
+        XCTAssertFalse(MediaController.supportsLiveControl(for: .powerMac7500))
     }
 
     func testStatusRejectsUnsupportedEngineAndMalformedOutput() {
@@ -61,6 +141,86 @@ final class MediaTests: XCTestCase {
         try Data(repeating: 0, count: 2048).write(to: valid)
         XCTAssertNoThrow(try MediaCommand.validateImage(valid.path, device: .disc))
     }
+
+    func testQMPEventMonitorExecutesCommandsAndDeliversTrayAndShutdownEvents() throws {
+        let sockPath = "/tmp/cm-qmp-test-\(UUID().uuidString.prefix(8)).sock"
+        try? FileManager.default.removeItem(atPath: sockPath)
+        defer { try? FileManager.default.removeItem(atPath: sockPath) }
+
+        let serverFD = socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(serverFD, 0)
+        defer { close(serverFD) }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let maxPathLen = MemoryLayout.size(ofValue: addr.sun_path)
+        sockPath.withCString { src in
+            withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: maxPathLen) { dst in
+                    _ = strncpy(dst, src, maxPathLen - 1)
+                }
+            }
+        }
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(serverFD, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(bindRes, 0)
+        XCTAssertEqual(listen(serverFD, 2), 0)
+
+        let trayExpectation = expectation(description: "DEVICE_TRAY_MOVED event delivered")
+        let serverDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { serverDone.signal() }
+            let clientFD = accept(serverFD, nil, nil)
+            guard clientFD >= 0 else { return }
+            defer { close(clientFD) }
+            let greeting = "{\"QMP\":{\"version\":{\"qemu\":{\"major\":11,\"minor\":0,\"micro\":2}},\"capabilities\":[]}}\n"
+            _ = greeting.withCString { write(clientFD, $0, strlen($0)) }
+
+            var buffer = Data()
+            var chunk = [UInt8](repeating: 0, count: 1024)
+            var handled = 0
+            while handled < 2 {
+                let n = read(clientFD, &chunk, chunk.count)
+                if n <= 0 { break }
+                buffer.append(contentsOf: chunk[0..<n])
+                while let nl = buffer.firstIndex(of: 0x0A) {
+                    let line = buffer.prefix(upTo: nl)
+                    buffer.removeSubrange(...nl)
+                    guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                          let cmd = obj["execute"] as? String else { continue }
+                    let id = obj["id"] as? Int ?? 0
+                    if cmd == "qmp_capabilities" {
+                        let rep = "{\"return\":{},\"id\":\(id)}\n"
+                        _ = rep.withCString { write(clientFD, $0, strlen($0)) }
+                        handled += 1
+                    } else if cmd == "query-block" {
+                        let trayEvt = "{\"event\":\"DEVICE_TRAY_MOVED\",\"data\":{\"device\":\"cd0\",\"tray-open\":true}}\n"
+                        let rep = "{\"return\":[{\"device\":\"cd0\",\"removable\":true,\"locked\":false,\"tray_open\":true}],\"id\":\(id)}\n"
+                        let shutEvt = "{\"event\":\"SHUTDOWN\",\"data\":{\"guest\":true,\"reason\":\"guest-reset\"}}\n"
+                        _ = (trayEvt + rep + shutEvt).withCString { write(clientFD, $0, strlen($0)) }
+                        handled += 1
+                    }
+                }
+            }
+        }
+
+        let monitor = QMPEventMonitor(socketPath: sockPath)
+        monitor.onTrayMoved = { dev, trayOpen in
+            if dev == "cd0" && trayOpen { trayExpectation.fulfill() }
+        }
+        monitor.start()
+        defer { monitor.cancel() }
+
+        let result = try monitor.execute("query-block", timeout: 3.0)
+        let snapshot = try MediaSnapshot.parseQMPBlockList(result, family: .powerMacG4)
+        XCTAssertEqual(snapshot[.disc]?.trayOpen, true)
+        wait(for: [trayExpectation], timeout: 3.0)
+        serverDone.wait()
+        XCTAssertEqual(monitor.shutdownReason, "guest-reset")
+    }
 }
 
 @MainActor
@@ -90,23 +250,25 @@ final class MediaStateTests: XCTestCase {
         XCTAssertTrue(MediaRecents(defaults: defaults).items.isEmpty)
     }
 
-    func testRunningPowerMacStagesWithoutContactingUnavailableMonitor() async {
+    func testRunningPowerMacToolsStagesWithoutContactingMonitor() async {
         let controller = MediaController(recents: MediaRecents(defaults: defaults))
         let config = VMConfig(name: "Test", machineFamily: .powerMacG4, ramMB: 512)
-        let success = await controller.change(.disc, path: nil, config: config, running: true, paused: false)
+        let success = await controller.change(.tools, path: nil, config: config, running: true, paused: false)
         XCTAssertTrue(success)
         XCTAssertNil(controller.snapshots[config.id])
         XCTAssertTrue(controller.messages[config.id]?.contains("next startup") == true)
         XCTAssertFalse(controller.busyIDs.contains(config.id))
     }
 
-    func testPausedQuadraRejectsLiveChangeWithoutSavingOrForcingEject() async {
+    func testPausedQuadraAndPowerMacRejectLiveChangeWithoutSavingOrForcingEject() async {
         let controller = MediaController(recents: MediaRecents(defaults: defaults))
-        let config = VMConfig(name: "Test", machineFamily: .quadra800, ramMB: 128)
-        let success = await controller.change(.floppy, path: nil, config: config, running: true, paused: true)
-        XCTAssertFalse(success)
-        XCTAssertTrue(controller.errors[config.id]?.contains("Resume") == true)
-        XCTAssertNil(controller.messages[config.id])
-        XCTAssertFalse(controller.busyIDs.contains(config.id))
+        for (family, device) in [(MachineFamily.quadra800, MediaDevice.floppy), (.powerMacG4, .disc), (.powerMacOSX, .disc), (.powerMacG5, .disc)] {
+            let config = VMConfig(name: "Test", machineFamily: family, ramMB: family.defaultRAMMB)
+            let success = await controller.change(device, path: nil, config: config, running: true, paused: true)
+            XCTAssertFalse(success)
+            XCTAssertTrue(controller.errors[config.id]?.contains("Resume") == true)
+            XCTAssertNil(controller.messages[config.id])
+            XCTAssertFalse(controller.busyIDs.contains(config.id))
+        }
     }
 }
