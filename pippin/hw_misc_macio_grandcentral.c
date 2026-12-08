@@ -40,25 +40,32 @@ static void gc_pic_set_irq(void *opaque, int n, int level)
 {
     GrandCentralState *s = GRANDCENTRAL(opaque);
     uint32_t mask = (n >= 0 && n < 32) ? (1U << n) : 0;
+    bool new_level;
+    bool old_level;
 
     if (!mask) {
         return;
     }
 
-    /* Native mode: 0->1 latches event; 68k mode (MACIO_INT_MODE): both edges latch */
-    if ((s->int_mask & MACIO_INT_MODE) || (level && !(s->int_levels & mask))) {
-        s->int_events |= mask;
-    } else {
-        s->int_events &= ~mask;
-    }
+    new_level = !!level;
+    old_level = !!(s->int_levels & mask);
 
-    if (level) {
+    if (new_level) {
         s->int_levels |= mask;
     } else {
         s->int_levels &= ~mask;
     }
 
-    gc_update_cpu_irq(s);
+    /*
+     * Native mode (MACIO_INT_MODE == 0): latch 0->1 transitions.
+     * Emulated 68k mode (MACIO_INT_MODE == 1): latch both 0->1 and 1->0
+     * transitions. Latched events stay pending until cleared via GC_INT_CLEAR1.
+     */
+    if (new_level != old_level &&
+        (new_level || (s->int_mask & MACIO_INT_MODE))) {
+        s->int_events |= mask;
+        gc_update_cpu_irq(s);
+    }
 }
 
 static uint64_t gc_pic_read(void *opaque, hwaddr addr, unsigned size)
@@ -296,6 +303,10 @@ static void grandcentral_realize(PCIDevice *d, Error **errp)
     memory_region_add_subregion(&s->bar, 0x15000, &s->swim3_mr);
 
     qdev_prop_set_uint64(DEVICE(&s->cuda), "timebase-frequency", s->frequency);
+    qdev_prop_set_bit(DEVICE(&s->cuda), "adb-reply-cmd", true);
+    if (s->cuda.idle_irq_ms == 0 && s->cuda_idle_irq_ms > 0) {
+        qdev_prop_set_uint32(DEVICE(&s->cuda), "idle-irq-ms", s->cuda_idle_irq_ms);
+    }
     if (!qdev_realize(DEVICE(&s->cuda), BUS(&s->macio_bus), errp)) {
         return;
     }
@@ -375,6 +386,7 @@ static void grandcentral_instance_init(Object *obj)
 static const Property grandcentral_properties[] = {
     DEFINE_PROP_UINT64("frequency", GrandCentralState, frequency, 16500000),
     DEFINE_PROP_DRIVE("nvram-drive", GrandCentralState, nvram_blk),
+    DEFINE_PROP_UINT32("cuda-idle-irq-ms", GrandCentralState, cuda_idle_irq_ms, 50),
 };
 
 static const VMStateDescription vmstate_grandcentral = {

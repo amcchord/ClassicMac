@@ -53,10 +53,13 @@
  static bool cuda_cmd_autopoll(CUDAState *s,
                                const uint8_t *in_data, int in_len,
                                uint8_t *out_data, int *out_len)
-@@ -423,16 +448,184 @@
-     return true;
- }
- 
+@@ -420,19 +445,187 @@
+     s->one_second_mode = in_data[0];
+     s->last_second_tick = 0;
+     s->one_second_first_packet = true;
++    return true;
++}
++
 +static bool cuda_cmd_get_6805_addr(CUDAState *s,
 +                                   const uint8_t *in_data, int in_len,
 +                                   uint8_t *out_data, int *out_len)
@@ -85,9 +88,9 @@
 +        out_data[0] = 0;
 +        *out_len = 1;
 +    }
-+    return true;
-+}
-+
+     return true;
+ }
+ 
 +static bool cuda_cmd_set_6805_addr(CUDAState *s,
 +                                   const uint8_t *in_data, int in_len,
 +                                   uint8_t *out_data, int *out_len)
@@ -247,6 +250,58 @@
      int i, out_len = 0;
  
      for (i = 0; i < ARRAY_SIZE(handlers); i++) {
+@@ -489,18 +682,33 @@
+         {
+             uint8_t obuf[ADB_MAX_OUT_LEN + 3];
+             int olen;
+-            olen = adb_request(&s->adb_bus, obuf + 2, data + 1, len - 1);
+-            if (olen > 0) {
++            if (s->adb_reply_cmd) {
++                olen = adb_request(&s->adb_bus, obuf + 3, data + 1, len - 1);
+                 obuf[0] = ADB_PACKET;
+-                obuf[1] = 0x00;
+-                cuda_send_packet_to_host(s, obuf, olen + 2);
++                if (olen > 0) {
++                    obuf[1] = 0x00;
++                    obuf[2] = data[1];
++                    cuda_send_packet_to_host(s, obuf, olen + 3);
++                } else {
++                    /* error */
++                    obuf[1] = -olen;
++                    obuf[2] = data[1];
++                    cuda_send_packet_to_host(s, obuf, 3);
++                }
+             } else {
+-                /* error */
+-                obuf[0] = ADB_PACKET;
+-                obuf[1] = -olen;
+-                obuf[2] = data[1];
+-                olen = 0;
+-                cuda_send_packet_to_host(s, obuf, olen + 3);
++                olen = adb_request(&s->adb_bus, obuf + 2, data + 1, len - 1);
++                if (olen > 0) {
++                    obuf[0] = ADB_PACKET;
++                    obuf[1] = 0x00;
++                    cuda_send_packet_to_host(s, obuf, olen + 2);
++                } else {
++                    /* error */
++                    obuf[0] = ADB_PACKET;
++                    obuf[1] = -olen;
++                    obuf[2] = data[1];
++                    olen = 0;
++                    cuda_send_packet_to_host(s, obuf, olen + 3);
++                }
+             }
+         }
+         break;
+@@ -755,6 +963,7 @@
+     DEFINE_PROP_UINT32("idle-irq-ms", CUDAState, idle_irq_ms, 0),
+     DEFINE_PROP_BOOL("sr-int-on-access", CUDAState, sr_int_on_access, true),
+     DEFINE_PROP_BOOL("sync-sr-hold", CUDAState, sync_sr_hold, true),
++    DEFINE_PROP_BOOL("adb-reply-cmd", CUDAState, adb_reply_cmd, false),
+ };
+ 
+ static void cuda_class_init(ObjectClass *oc, const void *data)
 --- a/include/hw/misc/macio/cuda.h
 +++ b/include/hw/misc/macio/cuda.h
 @@ -57,6 +57,7 @@
@@ -257,7 +312,7 @@
  
  
  /* MOS6522 CUDA */
-@@ -110,8 +111,15 @@
+@@ -110,8 +111,16 @@
      int data_out_index;
  
      qemu_irq irq;
@@ -266,6 +321,7 @@
 +    uint8_t data_in[280];
 +    uint8_t data_out[280];
 +
++    bool adb_reply_cmd;     /* echo ADB command byte in successful ADB replies */
 +    uint8_t pram[256];
 +    BlockBackend *pram_blk;
 +    bool (*i2c_cmd)(void *opaque, uint8_t dev_addr, bool has_subaddr,
