@@ -240,8 +240,8 @@ jobs:
         run: python3 ati/tests/test_radeon_textures.py --qemu output/desktop/runtime/bin/qemu-system-ppc --support output/desktop/runtime/qemu/pc-bios
       - name: Check Mac OS X Radeon 3D texture eviction (>1,024 textures)
         run: |
-          python3 osx/tests/qtest_radeon_texture_eviction.py --qemu output/desktop/runtime/bin/qemu-system-ppc-osx --bios output/desktop/runtime/qemu-osx
-          python3 osx/tests/qtest_radeon_texture_eviction.py --texture-sampling --qemu output/desktop/runtime/bin/qemu-system-ppc-osx --bios output/desktop/runtime/qemu-osx
+          python3 osx/tests/qtest_radeon_texture_eviction.py --qemu output/desktop/runtime/bin/qemu-system-ppc-osx --bios output/desktop/runtime/qemu/pc-bios
+          python3 osx/tests/qtest_radeon_texture_eviction.py --texture-sampling --qemu output/desktop/runtime/bin/qemu-system-ppc-osx --bios output/desktop/runtime/qemu/pc-bios
       - name: Check Quadra shared display pixels
         run: python3 display/tests/test_quadra_frame.py output/desktop/runtime/bin/qemu-system-m68k
       - name: Check Power Mac sound DMA timing
