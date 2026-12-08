@@ -258,7 +258,7 @@ enum G5GraphicsROMDownloader {
 
         let delegate = HTTPSRedirectDelegate()
         var request = URLRequest(url: targetURL)
-        request.setValue("ClassicMac/5.4.0", forHTTPHeaderField: "User-Agent")
+        request.setValue("ClassicMac/5.4.1", forHTTPHeaderField: "User-Agent")
 
         let tempURL = destDir.appendingPathComponent(".\(resolvedDestination.lastPathComponent).part.\(UUID().uuidString)")
         defer { try? fm.removeItem(at: tempURL) }

@@ -198,7 +198,7 @@ Used with an isolated `HOME` and `CFFIXED_USER_HOME` (see `docs/manual/scripts/c
 
 ## Command-Line Game Launching and Frontend Reference
 
-ClassicMac (`ClassicMac.app/Contents/MacOS/ClassicMac` on macOS, `ClassicMac-5.4.0-windows-x64.exe` / `classicmac.exe` on Windows, and `ClassicMac-5.4.0-linux-x64.AppImage` on Linux) supports unified direct-launch and fullscreen command-line options across all desktop platforms for **LaunchBox / Big Box**, **ES-DE**, **Playnite**, **Pegasus**, and shell scripts.
+ClassicMac (`ClassicMac.app/Contents/MacOS/ClassicMac` on macOS, `ClassicMac-5.4.1-windows-x64.exe` / `classicmac.exe` on Windows, and `ClassicMac-5.4.1-linux-x64.AppImage` on Linux) supports unified direct-launch and fullscreen command-line options across all desktop platforms for **LaunchBox / Big Box**, **ES-DE**, **Playnite**, **Pegasus**, and shell scripts.
 
 ### Informational & Direct-Launch CLI Flags
 
@@ -235,11 +235,11 @@ ClassicMac (`ClassicMac.app/Contents/MacOS/ClassicMac` on macOS, `ClassicMac-5.4
 ### LaunchBox Setup Examples (Pippin & PowerPC Mac)
 
 1. **Apple / Bandai Pippin (LaunchBox ROMs = `.iso`, `.cue`, `.bin`, or `.zip`):**
-   - **Emulator Application Path:** `ClassicMac-5.4.0-windows-x64.exe` (or macOS/Linux executable)
+   - **Emulator Application Path:** `ClassicMac-5.4.1-windows-x64.exe` (or macOS/Linux executable)
    - **Default Command-Line Parameters:** `--launch --fullscreen --pippin --cd`
    - **Check:** *Use file name only without file extension or folder path* = **Unchecked** (pass full quoted path)
 2. **PowerPC Mac Games on Mac OS 9 (LaunchBox ROMs = game CD images):**
-   - **Emulator Application Path:** `ClassicMac-5.4.0-windows-x64.exe`
+   - **Emulator Application Path:** `ClassicMac-5.4.1-windows-x64.exe`
    - **Default Command-Line Parameters:** `--launch --fullscreen --machine "Mac OS 9.2" --cd`
    - ClassicMac keeps `bootFromCD = false` so Mac OS 9 boots from its hard disk with ATI 3D acceleration and mounts the game CD directly on the desktop.
 3. **Per-game `.classic` Bundles (LaunchBox ROMs = `config.json` inside each `<Game>.classic` folder):**

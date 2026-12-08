@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.4.1 — ATI Radeon 3D Texture Cache Coherency Fix (2026-12-08)
+
+### Fixed
+
+- **ATI Radeon 3D texture blackout after >1,024 textures (`#55`, macOS, Windows, Linux):**
+  - Replaces the disconnected 4,096-entry direct-mapped device cache (`TEXC_BITS 12`) and 1,024-entry GL renderer LRU cache (`MAX_TEXTURES 1024`) across both the QEMU 11 main engine (`ati/classicmac-texture-eviction.patch`) and QEMU 10 PowerPC OS X engine (`osx/classicmac-texture-eviction-qemu10.patch`) with a single-authority, device-owned 1,024-slot LRU + 4,096-bucket chained hash table passing explicit `(slot, tex_seq)` tokens in strict FIFO order over `GLRCmd`.
+  - Fixes `swp << 30` / `levels << 28` key-bit overlap and NPOT pitch aliasing via full descriptor matching, separates `resident` from `vram_clean` (preserving OS X page invalidation and fixing same-4 KiB-page sibling dirty-bit invalidation on R100), resets GL textures cleanly via `CMD_TEX_RESET` on `ati_vga_reset()` / `ati_vga_exit()`, removes dead `ati_glr_texture_known()`, and adds automated >1,024 / >4,096 texture regression qtests (`ati/tests/test_radeon_textures.py` and `osx/tests/qtest_radeon_texture_eviction.py`).
+
 ## 5.4.0 — Bridged Networking, Live Optical Disc Eject & Pippin Stability (2026-12-08)
 
 ### Added & Improved
