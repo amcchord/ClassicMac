@@ -301,6 +301,9 @@ struct MachinePanel: View {
                         infoRow("Graphics:", graphicsText)
                     }
                     if vm.machineFamily != .pippin {
+                        if vm.machineFamily.supportsNetworking {
+                            infoRow("Network:", networkText)
+                        }
                         infoRow("Sharing:", sharingText)
                         infoRow("Printing:", printingText)
                     }
@@ -385,6 +388,38 @@ struct MachinePanel: View {
         if !vm.machineFamily.supportsSharedFolder { return "Unavailable" }
         guard let path = vm.sharedFolderPath, !path.isEmpty else { return "Off" }
         return "\u{201C}\(URL(fileURLWithPath: path).lastPathComponent)\u{201D}"
+    }
+
+    private var networkText: String {
+        if !vm.machineFamily.supportsNetworking { return "Unavailable" }
+        if !vm.networking { return "Off" }
+        let base: String
+        switch vm.effectiveNetworkMode {
+        case .user:
+            let forwards = vm.networkPortForwards?.count ?? 0
+            base = forwards > 0 ? "Shared NAT (\(forwards) port forward\(forwards == 1 ? "" : "s"))" : "Shared NAT (SLIRP)"
+        case .bridged:
+            let iface = vm.networkInterface ?? "en0"
+            base = "Bridged (\(iface))"
+        case .shared:
+            if let cidr = vm.networkSubnetCIDR, !cidr.isEmpty {
+                base = "VMnet Shared (\(cidr))"
+            } else {
+                base = "VMnet Shared"
+            }
+        case .host:
+            if let cidr = vm.networkSubnetCIDR, !cidr.isEmpty {
+                base = "Host-Only (\(cidr))"
+            } else {
+                base = "Host-Only"
+            }
+        case .socket:
+            base = "Virtual LAN (\(vm.effectiveSocketEndpoint))"
+        }
+        if let customNIC = vm.networkNICModel, customNIC != .auto {
+            return "\(base) · \(customNIC.rawValue)"
+        }
+        return base
     }
 
     private var printingText: String {

@@ -125,6 +125,7 @@ enum MachineFamily: String, Codable, CaseIterable, Identifiable {
     var supportsEnhancedFramebuffer: Bool { self == .quadra800 }
     var supportsSharedFolder: Bool { self == .quadra800 || self == .powerMacG4 || self == .powerMacG5 }
     var supportsSound: Bool { self != .powerMac7500 }
+    var supportsNetworking: Bool { self != .powerMac7500 && self != .pippin }
     var supportsPrinting: Bool { self != .powerMac7500 && self != .pippin }
     var supportsCustomResolution: Bool { self != .powerMac7500 && self != .pippin }
     var supportsFloppyDisk: Bool { self == .quadra800 }
@@ -335,8 +336,16 @@ struct VMConfig: Codable, Identifiable, Hashable {
     private var toolsDeliveryVersion: Int
     private static let currentToolsDeliveryVersion = 1
 
-    // Misc
+    // Misc / Networking
     var networking: Bool
+    var networkMode: NetworkMode?
+    var networkInterface: String?
+    var networkSubnetCIDR: String?
+    var networkMACAddress: String?
+    var networkNICModel: NetworkNICModel?
+    var networkPortForwards: [NetworkPortForward]?
+    var networkSocketMode: NetworkSocketMode?
+    var networkSocketEndpoint: String?
     var sound: Bool
     var printingEnabled: Bool
     var printerName: String?
@@ -399,7 +408,9 @@ struct VMConfig: Codable, Identifiable, Hashable {
         case width, height, depth, useEnhancedFramebuffer, customResolution
         case useBrowserDisplay
         case cdImagePath, bootFromCD, floppyImagePath, bootFromFloppy
-        case networking, sound, printingEnabled, printerName, useG4CPU, useVirtioDisk, sharedFolderPath, graphicsCard
+        case networking, networkMode, networkInterface, networkSubnetCIDR, networkMACAddress
+        case networkNICModel, networkPortForwards, networkSocketMode, networkSocketEndpoint
+        case sound, printingEnabled, printerName, useG4CPU, useVirtioDisk, sharedFolderPath, graphicsCard
         case classicInputHelpers, legacyMouseTracking, mouseDPI, tabletInput, toolsCDInserted
         case toolsDeliveryVersion
         case pippinVideoOut, flashImageName, pippinROMPath, pippinControls
@@ -423,6 +434,14 @@ struct VMConfig: Codable, Identifiable, Hashable {
          bootFromFloppy: Bool = false,
          toolsCDInserted: Bool? = nil,
          networking: Bool = true,
+         networkMode: NetworkMode? = nil,
+         networkInterface: String? = nil,
+         networkSubnetCIDR: String? = nil,
+         networkMACAddress: String? = nil,
+         networkNICModel: NetworkNICModel? = nil,
+         networkPortForwards: [NetworkPortForward]? = nil,
+         networkSocketMode: NetworkSocketMode? = nil,
+         networkSocketEndpoint: String? = nil,
          sound: Bool = true,
          printingEnabled: Bool = false,
          printerName: String? = nil,
@@ -462,6 +481,14 @@ struct VMConfig: Codable, Identifiable, Hashable {
         self.toolsCDInserted = toolsCDInserted ?? (machineFamily == .powerMacG4)
         self.toolsDeliveryVersion = Self.currentToolsDeliveryVersion
         self.networking = networking
+        self.networkMode = networkMode
+        self.networkInterface = networkInterface
+        self.networkSubnetCIDR = networkSubnetCIDR
+        self.networkMACAddress = networkMACAddress
+        self.networkNICModel = networkNICModel
+        self.networkPortForwards = networkPortForwards
+        self.networkSocketMode = networkSocketMode
+        self.networkSocketEndpoint = networkSocketEndpoint
         self.sound = sound
         self.printingEnabled = printingEnabled
         self.printerName = printerName
@@ -560,6 +587,14 @@ struct VMConfig: Codable, Identifiable, Hashable {
         }
         toolsDeliveryVersion = Self.currentToolsDeliveryVersion
         networking = try c.decodeIfPresent(Bool.self, forKey: .networking) ?? true
+        networkMode = try c.decodeIfPresent(NetworkMode.self, forKey: .networkMode)
+        networkInterface = try c.decodeIfPresent(String.self, forKey: .networkInterface)
+        networkSubnetCIDR = try c.decodeIfPresent(String.self, forKey: .networkSubnetCIDR)
+        networkMACAddress = try c.decodeIfPresent(String.self, forKey: .networkMACAddress)
+        networkNICModel = try c.decodeIfPresent(NetworkNICModel.self, forKey: .networkNICModel)
+        networkPortForwards = try c.decodeIfPresent([NetworkPortForward].self, forKey: .networkPortForwards)
+        networkSocketMode = try c.decodeIfPresent(NetworkSocketMode.self, forKey: .networkSocketMode)
+        networkSocketEndpoint = try c.decodeIfPresent(String.self, forKey: .networkSocketEndpoint)
         sound = try c.decodeIfPresent(Bool.self, forKey: .sound) ?? true
         printingEnabled = try c.decodeIfPresent(Bool.self, forKey: .printingEnabled) ?? false
         printerName = try c.decodeIfPresent(String.self, forKey: .printerName)
@@ -766,6 +801,28 @@ struct VMConfig: Codable, Identifiable, Hashable {
         if let dpi = mouseDPI {
             mouseDPI = Self.clampedMouseDPI(dpi)
         }
+        networkInterface = networkInterface?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if networkInterface?.isEmpty == true { networkInterface = nil }
+        networkSubnetCIDR = networkSubnetCIDR?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if networkSubnetCIDR?.isEmpty == true { networkSubnetCIDR = nil }
+        networkMACAddress = NetworkMAC.normalize(networkMACAddress)
+        if networkPortForwards?.isEmpty == true { networkPortForwards = nil }
+        networkSocketEndpoint = networkSocketEndpoint?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if networkSocketEndpoint?.isEmpty == true { networkSocketEndpoint = nil }
+        if !machineFamily.supportsNetworking {
+            networking = false
+            networkMode = nil
+            networkInterface = nil
+            networkSubnetCIDR = nil
+            networkMACAddress = nil
+            networkNICModel = nil
+            networkPortForwards = nil
+            networkSocketMode = nil
+            networkSocketEndpoint = nil
+        } else if machineFamily == .quadra800,
+                  let nic = networkNICModel, nic != .auto && nic != .dp83932 {
+            networkNICModel = .auto
+        }
     }
 
     // Filename extension for a VM package.
@@ -788,6 +845,34 @@ struct VMConfig: Codable, Identifiable, Hashable {
     }
     var effectiveG5GLMode: G5GraphicsGLMode {
         g5GraphicsGLMode ?? .fast
+    }
+    var effectiveNetworkMode: NetworkMode {
+        networkMode ?? .user
+    }
+    var usesSLIRPNetworking: Bool {
+        networking && effectiveNetworkMode == .user
+    }
+    var effectiveNICModel: String {
+        if machineFamily == .quadra800 {
+            return "dp83932"
+        }
+        if let custom = networkNICModel, custom != .auto,
+           NetworkNICModel.supportedModels(for: machineFamily).contains(custom) {
+            return custom.rawValue
+        }
+        return (machineFamily == .powerMacG4 && useVirtioDisk) ? "rtl8139" : "sungem"
+    }
+    var effectiveSocketMode: NetworkSocketMode {
+        networkSocketMode ?? .mcast
+    }
+    var effectiveSocketEndpoint: String {
+        if let trimmed = networkSocketEndpoint?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmed.isEmpty {
+            return trimmed
+        }
+        return effectiveSocketMode == .mcast
+            ? NetworkSocketMode.defaultMulticastEndpoint
+            : NetworkSocketMode.defaultTCPEndpoint
     }
     var configURL: URL { folder.appendingPathComponent("config.json") }
     // The machine's last captured screen, saved when it shuts down.

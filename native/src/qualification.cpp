@@ -1017,6 +1017,56 @@ int selfTest(const QString &fixtures, const QString &output) {
     require(argsOn.contains("cuda.idle-irq-ms=50"),
             "Standard VGA Power Mac must pass cuda.idle-irq-ms=50");
 
+    // Advanced networking modes, MAC validation, port forwards, and SLIRP print guard
+    {
+      auto netCfg = pCfg;
+      netCfg["networkMACAddress"] = "52:54:00:AA:BB:CC";
+      QJsonArray fwds;
+      QJsonObject fwd;
+      fwd["protocol"] = "tcp";
+      fwd["hostAddress"] = "127.0.0.1";
+      fwd["hostPort"] = 18022;
+      fwd["guestPort"] = 22;
+      fwds.append(fwd);
+      netCfg["networkPortForwards"] = fwds;
+      auto validNet = Model::validate(netCfg);
+      require(validNet["networkMACAddress"].toString() == "52:54:00:aa:bb:cc",
+              "networkMACAddress must normalize to lowercase");
+      const Model::Machine netMac{"/fixture/Net.classic", validNet};
+      const auto netArgs = Model::qemuArguments(netMac, 6000, QStringLiteral("none"), {});
+      const int nIdx = netArgs.indexOf(QStringLiteral("-nic"));
+      require(nIdx >= 0 && netArgs[nIdx + 1].contains("mac=52:54:00:aa:bb:cc") &&
+                  netArgs[nIdx + 1].contains("hostfwd=tcp:127.0.0.1:18022-:22"),
+              "SLIRP custom MAC and hostfwd must appear in -nic");
+
+      auto sockCfg = pCfg;
+      sockCfg["networkMode"] = "socket";
+#ifdef Q_OS_WIN
+      sockCfg["networkSocketMode"] = "listen";
+      sockCfg["networkSocketEndpoint"] = "127.0.0.1:4444";
+      const QString expectedSock = QStringLiteral("socket,model=sungem,listen=127.0.0.1:4444");
+#else
+      sockCfg["networkSocketEndpoint"] = "230.0.0.1:1234";
+      const QString expectedSock = QStringLiteral("socket,model=sungem,mcast=230.0.0.1:1234");
+#endif
+      sockCfg["printingEnabled"] = true;
+      const Model::Machine sockMac{"/fixture/Sock.classic", Model::validate(sockCfg)};
+      const auto sockArgs = Model::qemuArguments(sockMac, 6000, QStringLiteral("none"), ports);
+      const int sIdx = sockArgs.indexOf(QStringLiteral("-nic"));
+      require(sIdx >= 0 && sockArgs[sIdx + 1] == expectedSock,
+              "Socket mode must emit platform endpoint without SLIRP guestfwd");
+
+      auto badMacCfg = pCfg;
+      badMacCfg["networkMACAddress"] = "01:00:5e:00:00:01";
+      bool badMacRejected = false;
+      try {
+        Model::validate(badMacCfg);
+      } catch (const std::exception &) {
+        badMacRejected = true;
+      }
+      require(badMacRejected, "Multicast MAC address must be rejected");
+    }
+
     if (Model::supportsHostSharing()) {
       auto atiPrintCfg = pOnCfg;
       atiPrintCfg["graphicsCard"] = "atiRadeon";

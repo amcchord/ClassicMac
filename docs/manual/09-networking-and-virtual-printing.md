@@ -1,24 +1,61 @@
 # 9. Networking & Virtual Printing
 
-ClassicMac connects your classic Macs to the modern Internet through QEMU's zero-configuration user-mode (SLIRP) network stack, and includes a built-in **Virtual Print System** (`LPD`, `IPP`, and `JetDirect`) that turns PostScript jobs from System 7, Mac OS 8/9, and Mac OS X Tiger into **searchable PDFs** or sends them straight to **any real printer** on your host computer.
+ClassicMac connects your classic Macs to the modern Internet, your local physical LAN, host-only virtual networks, or multi-VM peer Ethernet LANs, and includes a built-in **Virtual Print System** (`LPD`, `IPP`, and `JetDirect`) that turns PostScript jobs from System 7, Mac OS 8/9, and Mac OS X Tiger into **searchable PDFs** or sends them straight to **any real printer** on your host computer.
 
 ---
 
-## QEMU SLIRP User-Mode Networking
+## Networking Modes (`Get Info → Network`)
 
-Networking is enabled by default (`"networking": true`, controlled by **Use this computer's Internet connection** in **Get Info → General Information**). Because QEMU uses user-mode SLIRP (`-nic user,model=...`), no administrator privileges, TAP/TUN kernel extensions, or host firewall changes are required.
+Networking is enabled by default (`"networking": true`, controlled by **Enable Ethernet networking** in **Get Info → Network** or **General Information**). Choose any of five QEMU network backends per machine:
 
-### Emulated Network Adapters
+<p align="center">
+  <img src="../screenshots/manual/get-info-network.png" width="540" alt="Get Info Network pane showing Connection Mode, Host Interface discovery, Port Forwarding, Adapter model, and MAC Address controls">
+</p>
 
-| Machine Family | Emulated NIC (`model=`) | Notes |
+| Mode (`networkMode`) | Host Mechanism | Use Case |
 | :--- | :--- | :--- |
-| **Quadra 800** | `dp83932` | Onboard National Semiconductor SONIC Ethernet. |
-| **Power Mac G4 & Mac OS X** | `sungem` | Onboard Apple SunGEM Ethernet. |
-| **Power Mac G4 (Legacy 8.5/8.6 Virtio profile)** | `rtl8139` | Realtek 8139 (`rtl8139.romfile=`, `rtl8139.tx-delay-ns=1000000`) when `useVirtioDisk` is enabled. |
+| **`user` (Shared NAT / SLIRP, Default)** | Zero-privilege QEMU user-mode stack (`10.0.2.0/24`) | General Internet access, **Port Forwarding** (`hostfwd`), and **Virtual Printing** (`10.0.2.4`). |
+| **`bridged` (Bridged Network)** | macOS `vmnet` (`ClassicMacNetHelper` via `dgram`), Linux `-nic bridge`, Windows `-nic tap` | Guest receives its own LAN IP via your router’s DHCP server, visible directly to other devices on the network. |
+| **`shared` (VMnet Shared NAT)** | macOS `vmnet` `VMNET_SHARED_MODE` (`ClassicMacNetHelper`) | Host-managed NAT subnet with optional custom IPv4 CIDR (`networkSubnetCIDR`, e.g. `192.168.64.1/24`). |
+| **`host` (Host-Only Network)** | macOS `vmnet` `VMNET_HOST_MODE` (`ClassicMacNetHelper`) | Private isolated network reachable only between this Mac and guest VMs (with optional `networkSubnetCIDR`). |
+| **`socket` (Virtual LAN)** | QEMU `-nic socket` (`mcast`, `listen`, `connect`) | Connects multiple ClassicMac VMs together over UDP multicast (default `230.0.0.1:1234` on macOS/Linux) or TCP `listen`/`connect` streams (default `127.0.0.1:4444` on Windows, where Winsock2 forbids direct multicast group `bind()`). |
 
-### Virtual Network Addressing (`10.0.2.0/24`)
+### Bridged, VMnet Shared & Host-Only on macOS (`ClassicMacNetHelper`)
 
-QEMU's SLIRP router provides a built-in DHCP server and virtual subnet:
+Apple restricts `vmnet` interface creation (`VMNET_BRIDGED_MODE`, `VMNET_SHARED_MODE`, `VMNET_HOST_MODE`) to privileged services or apps carrying the `com.apple.vm.networking` entitlement. To keep Standard/Shared NAT zero-config while supporting full LAN bridging:
+
+1. ClassicMac discovers host BSD interfaces (such as `en0` Ethernet and Wi-Fi) via `vmnet_copy_shared_interface_list()` (`CVMNetInfo`) and `SCNetworkInterfaceCopyAll()`.
+2. When you click **Install Helper** in **Get Info → Network**, ClassicMac registers its bundled LaunchDaemon (`Contents/Library/LaunchDaemons/com.classicmac.nethelper.plist` / `ClassicMacNetHelper`) with `SMAppService.daemon` (approve once in **System Settings → General → Login Items**).
+3. At VM launch, `NetHelperSession` connects over `/var/run/com.classicmac.nethelper.sock` (or `CLASSICMAC_NETHELPER_SOCKET`), creates a private `AF_UNIX` datagram socket pair inside `/tmp/ClassicMac-<uid>/`, and connects QEMU via `-netdev dgram` + `-net nic,model=...,netdev=net0`.
+
+```mermaid
+flowchart LR
+    VM["Guest Mac NIC (sungem / rtl8139 / e1000 / dp83932)"] -->|"AF_UNIX SOCK_DGRAM"| NETDEV["QEMU (-netdev dgram,id=net0)"]
+    NETDEV -->|"Local Unix Datagram Socket"| HELPER["ClassicMacNetHelper (SMAppService LaunchDaemon)"]
+    HELPER -->|"vmnet_read / vmnet_write"| VMNET["macOS vmnet.framework (Bridged en0 / Shared / Host-Only)"]
+```
+
+### Emulated Network Adapters & MAC Addresses
+
+You can leave **Adapter** (`networkNICModel`) on **Automatic** or choose an explicit controller supported by your machine family:
+
+| Machine Family | Emulated NIC (`networkNICModel`) | Notes |
+| :--- | :--- | :--- |
+| **Quadra 800** | `dp83932` | Onboard National Semiconductor SONIC Ethernet. Custom MACs (`networkMACAddress`) must start with Apple’s `08:00:07` OUI prefix. |
+| **Power Mac G4, G5 & Mac OS X** | `sungem` *(default)* | Onboard Apple SunGEM Gigabit Ethernet (supported out of the box in Mac OS 9 & Mac OS X). |
+| **Power Mac G4 (Legacy 8.5/8.6)** | `rtl8139` *(default with Virtio)* | Realtek 8139 (`rtl8139.romfile=`, `rtl8139.tx-delay-ns=1000000`) automatically selected when `useVirtioDisk` is enabled. |
+| **Optional PCI NICs (Power Mac / OS X / G5)** | `ne2k_pci`, `pcnet`, `e1000` | Selectable for specialized guest driver compatibility (`e1000` on Intel/PPC Mac OS X extensions or Open Transport drivers). |
+
+> [!NOTE]
+> **Virtual Printing Requires SLIRP (`user`) or Offline Mode:** QEMU’s `guestfwd` rules (`10.0.2.4:515/631/9100`) only run on SLIRP (`"networkMode": "user"` or `"networking": false` with `"printingEnabled": true`). When a machine uses `bridged`, `shared`, `host`, or `socket` networking, the virtual `PrintServer` is automatically disabled (`Get Info → Printing` shows a status reminder).
+
+### Port Forwarding in Shared NAT (`SLIRP`)
+
+In **Shared NAT (SLIRP)** mode, add `hostfwd` rules in **Get Info → Network** (persisted under `networkPortForwards`) to expose guest services—such as SSH on Mac OS X Tiger (`hostPort: 18022` → `guestPort: 22`) or an FTP/web server inside Mac OS 9—to `127.0.0.1` on the host.
+
+### QEMU SLIRP User-Mode Networking Details (`10.0.2.0/24`)
+
+When `networkMode` is omitted or `"user"`, QEMU's SLIRP router provides a built-in DHCP server and virtual subnet with zero host privileges required:
 
 | Role | IP Address | Purpose |
 | :--- | :--- | :--- |
@@ -44,7 +81,7 @@ In **Mac OS X 10.4.11 Tiger**, **Built-in Ethernet** automatically receives `10.
 - **FTP & AppleShare over TCP/IP:** **Transmit 1.6** (included on `ClassicMacTools.iso`) and **Chooser → AppleShare → Server IP Address…** connect cleanly to TCP/IP servers on your LAN or the Internet.
 - **No raw ICMP `ping`:** QEMU SLIRP translates TCP and UDP sockets at user space without raw ICMP privileges, so `ping` from the guest to external hosts times out even when web browsing works normally.
 - **No inbound LAN discovery or EtherTalk:** Guest Macs sit behind QEMU's NAT at `10.0.2.15` and cannot receive unsolicited inbound connections or broadcast AppleTalk DDP packets across your physical LAN.
-- **Offline printing mode:** If you uncheck **Use this computer's Internet connection** (`networking: false`) while **Enable virtual printer** is checked, ClassicMac passes `user,restrict=on` so the guest stays isolated from the Internet while still reaching the virtual printer at `10.0.2.4`.
+- **Offline printing mode:** If you uncheck **Enable Ethernet networking** (`networking: false`) while **Enable virtual printer** is checked, ClassicMac passes `user,restrict=on` so the guest stays isolated from the Internet while still reaching the virtual printer at `10.0.2.4`.
 
 ---
 

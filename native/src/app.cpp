@@ -2349,6 +2349,10 @@ void App::showEditor(bool create) {
                        &d, "small", true));
   QMap<QString, PButton *> checks;
   PCombo *printerCombo = nullptr;
+  PCombo *networkModeCombo = nullptr;
+  PCombo *nicModelCombo = nullptr;
+  PEdit *networkTargetEdit = nullptr;
+  PEdit *networkMacEdit = nullptr;
   PEdit *mouseDpiEdit = nullptr;
   if (!create) {
     for (auto pair : QList<QPair<QString, QString>>{
@@ -2475,6 +2479,71 @@ void App::showEditor(bool create) {
                          "IPP: 631 · JetDirect: 9100")
               .arg(guestAddr),
           &d, "small", true));
+
+      auto netModeRow = new QHBoxLayout;
+      netModeRow->setSpacing(6);
+      netModeRow->addWidget(label("Network Mode:", &d));
+      networkModeCombo = new PCombo(&d);
+      networkModeCombo->setObjectName("networkModeCombo");
+      networkModeCombo->addItem("Shared NAT (SLIRP)", "user");
+      networkModeCombo->addItem("Bridged Network", "bridged");
+#ifndef Q_OS_WIN
+      networkModeCombo->addItem("Virtual LAN (UDP Multicast)", "socket:mcast");
+      const QString defaultSockMode = QStringLiteral("mcast");
+#else
+      const QString defaultSockMode = QStringLiteral("listen");
+#endif
+      networkModeCombo->addItem("Virtual LAN (TCP Listen)", "socket:listen");
+      networkModeCombo->addItem("Virtual LAN (TCP Connect)", "socket:connect");
+      const QString savedNetMode = c["networkMode"].toString("user");
+      const QString savedSockMode = c["networkSocketMode"].toString(defaultSockMode);
+      const QString modeKey = savedNetMode == QLatin1String("socket")
+                                  ? QStringLiteral("socket:") + (savedSockMode.isEmpty() ? defaultSockMode : savedSockMode)
+                                  : (savedNetMode.isEmpty() ? QStringLiteral("user") : savedNetMode);
+      int nmIdx = networkModeCombo->findData(modeKey);
+      networkModeCombo->setCurrentIndex(nmIdx >= 0 ? nmIdx : 0);
+      netModeRow->addWidget(networkModeCombo, 1);
+      v->addLayout(netModeRow);
+
+      auto nicRow = new QHBoxLayout;
+      nicRow->setSpacing(6);
+      nicRow->addWidget(label("Adapter:", &d));
+      nicModelCombo = new PCombo(&d);
+      nicModelCombo->setObjectName("nicModelCombo");
+      nicModelCombo->addItem("Automatic", "auto");
+      if (quadra) {
+        nicModelCombo->addItem("Sonic DP83932", "dp83932");
+      } else {
+        nicModelCombo->addItem("Apple SunGEM", "sungem");
+        nicModelCombo->addItem("Realtek RTL8139", "rtl8139");
+        nicModelCombo->addItem("Novell NE2000 PCI", "ne2k_pci");
+        nicModelCombo->addItem("AMD PCnet-PCI II", "pcnet");
+        nicModelCombo->addItem("Intel PRO/1000 (e1000)", "e1000");
+      }
+      const QString savedNIC = c["networkNICModel"].toString("auto");
+      int nicIdx = nicModelCombo->findData(savedNIC.isEmpty() ? "auto" : savedNIC);
+      nicModelCombo->setCurrentIndex(nicIdx >= 0 ? nicIdx : 0);
+      nicRow->addWidget(nicModelCombo);
+      nicRow->addWidget(label("MAC:", &d));
+      networkMacEdit = new PEdit(c["networkMACAddress"].toString(), &d);
+      networkMacEdit->setObjectName("networkMacEdit");
+      networkMacEdit->setPlaceholderText("Automatic");
+      networkMacEdit->setMaximumWidth(140);
+      nicRow->addWidget(networkMacEdit);
+      v->addLayout(nicRow);
+
+      auto netTargetRow = new QHBoxLayout;
+      netTargetRow->setSpacing(6);
+      netTargetRow->addWidget(label("Bridge / Socket Target:", &d));
+      const QString initialTarget =
+          savedNetMode == "socket"
+              ? c["networkSocketEndpoint"].toString(savedSockMode == QLatin1String("mcast") ? "230.0.0.1:1234" : "127.0.0.1:4444")
+              : c["networkInterface"].toString();
+      networkTargetEdit = new PEdit(initialTarget, &d);
+      networkTargetEdit->setObjectName("networkTargetEdit");
+      networkTargetEdit->setPlaceholderText("Bridge/TAP name or host:port (127.0.0.1:4444)");
+      netTargetRow->addWidget(networkTargetEdit, 1);
+      v->addLayout(netTargetRow);
     }
     if (!isPippin) {
       auto dpiRow = new QHBoxLayout;
@@ -2644,6 +2713,43 @@ void App::showEditor(bool create) {
                             next.remove("printerName");
                           else
                             next["printerName"] = chosenPrinter;
+                        }
+                        if (networkModeCombo && !copland && !isPippin) {
+                          const QString nmRaw = networkModeCombo->currentData().toString();
+                          QString nm = nmRaw;
+                          if (nmRaw.startsWith("socket:")) {
+                            nm = QStringLiteral("socket");
+                            next["networkMode"] = nm;
+                            next["networkSocketMode"] = nmRaw.section(':', 1, 1);
+                          } else {
+                            next.remove("networkSocketMode");
+                            if (nm.isEmpty() || nm == "user")
+                              next.remove("networkMode");
+                            else
+                              next["networkMode"] = nm;
+                          }
+                          const QString nic = nicModelCombo ? nicModelCombo->currentData().toString() : QString();
+                          if (nic.isEmpty() || nic == "auto")
+                            next.remove("networkNICModel");
+                          else
+                            next["networkNICModel"] = nic;
+                          const QString mac = networkMacEdit ? networkMacEdit->text().trimmed() : QString();
+                          if (mac.isEmpty())
+                            next.remove("networkMACAddress");
+                          else
+                            next["networkMACAddress"] = mac;
+                          const QString tgt = networkTargetEdit ? networkTargetEdit->text().trimmed() : QString();
+                          if (nm == "socket") {
+                            if (tgt.isEmpty())
+                              next.remove("networkSocketEndpoint");
+                            else
+                              next["networkSocketEndpoint"] = tgt;
+                          } else if (nm == "bridged") {
+                            if (tgt.isEmpty())
+                              next.remove("networkInterface");
+                            else
+                              next["networkInterface"] = tgt;
+                          }
                         }
                         if (mouseDpiEdit) {
                           const QString dpiText = mouseDpiEdit->text().trimmed();

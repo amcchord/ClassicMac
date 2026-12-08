@@ -102,6 +102,7 @@ final class QEMUManager: ObservableObject {
     private var processes: [UUID: Process] = [:]
     private var browserServers: [UUID: BrowserDisplayServer] = [:]
     private var printServers: [UUID: PrintServer] = [:]
+    private var netSessions: [UUID: NetHelperSession] = [:]
     private var qmpMonitors: [UUID: QMPEventMonitor] = [:]
     private var previewTimers: [UUID: Timer] = [:]
     private var lastPreviewGenerations: [UUID: UInt64] = [:]
@@ -276,8 +277,35 @@ final class QEMUManager: ObservableObject {
             }
         }
 
+        let netSession: NetHelperSession?
+        if config.networking && config.machineFamily.supportsNetworking && config.effectiveNetworkMode.requiresPrivilegedHelper {
+            do {
+                netSession = try NetHelperSession.start(
+                    for: config,
+                    controlSocketPath: NetworkHelperManager.shared.activeControlSocketPath
+                )
+            } catch {
+                if let displayServer {
+                    if browserServers[config.id] === displayServer {
+                        stopBrowserDisplay(for: config.id)
+                    } else {
+                        displayServer.stop()
+                    }
+                }
+                GuestWindows.shared.machineStopped(config.id)
+                activeConfigs.removeValue(forKey: config.id)
+                lastError = AppError(
+                    "Couldn't Start \u{201C}\(config.name)\u{201D}",
+                    error.localizedDescription
+                )
+                return
+            }
+        } else {
+            netSession = nil
+        }
+
         let printServer: PrintServer?
-        if config.printingEnabled && config.machineFamily.supportsPrinting {
+        if config.printingEnabled && config.machineFamily.supportsPrinting && (config.usesSLIRPNetworking || !config.networking) {
             GuestPrinterProvisioner.ensurePrinterIfApplicable(for: config)
             let server = PrintServer(
                 targetPrinter: config.printerName,
@@ -302,6 +330,7 @@ final class QEMUManager: ObservableObject {
                         displayServer.stop()
                     }
                 }
+                netSession?.stop()
                 GuestWindows.shared.machineStopped(config.id)
                 activeConfigs.removeValue(forKey: config.id)
                 lastError = AppError(
@@ -316,7 +345,11 @@ final class QEMUManager: ObservableObject {
 
         let process = Process()
         process.executableURL = AppPaths.qemuBinary(for: config.machineFamily)
-        process.arguments = QEMUManager.buildArguments(for: config, printerPorts: printServer?.ports)
+        process.arguments = QEMUManager.buildArguments(
+            for: config,
+            printerPorts: printServer?.ports,
+            dgramSockets: netSession?.sockets
+        )
         process.currentDirectoryURL = config.folder
         intentionalForceStopIDs.remove(config.id)
 
@@ -393,6 +426,7 @@ final class QEMUManager: ObservableObject {
                 self.stopPreviewUpdates(for: config.id)
                 self.lastPreviewGenerations.removeValue(forKey: config.id)
                 self.printServers.removeValue(forKey: config.id)?.stop()
+                self.netSessions.removeValue(forKey: config.id)?.stop()
                 let wasIntentionalForceStop = self.intentionalForceStopIDs.remove(config.id) != nil
                 if displayServer != nil {
                     try? FileManager.default.removeItem(
@@ -512,6 +546,8 @@ final class QEMUManager: ObservableObject {
         } catch {
             printServer?.stop()
             printServers.removeValue(forKey: config.id)
+            netSession?.stop()
+            netSessions.removeValue(forKey: config.id)
             GuestWindows.shared.machineStopped(config.id)
             activeConfigs.removeValue(forKey: config.id)
             coplandControls.removeValue(forKey: config.id)
@@ -532,6 +568,9 @@ final class QEMUManager: ObservableObject {
         processes[config.id] = process
         if let printServer {
             printServers[config.id] = printServer
+        }
+        if let netSession {
+            netSessions[config.id] = netSession
         }
         runningFamilies[config.id] = config.machineFamily
         runningNames[config.id] = config.name
@@ -1284,29 +1323,107 @@ final class QEMUManager: ObservableObject {
     private static func nicArgument(
         model: String,
         networking: Bool,
+        mac: String? = nil,
+        portForwards: [NetworkPortForward]? = nil,
         printerPorts: PrinterForwardPorts?
     ) -> String {
+        let macOpt = mac.map { ",mac=\($0)" } ?? ""
+        let forwardTokens = (networking ? (portForwards ?? []) : [])
+            .map { ",\($0.qemuHostfwdToken())" }
+            .joined()
         guard let p = printerPorts else {
-            return networking ? "user,model=\(model)" : "none"
+            return networking ? "user,model=\(model)\(macOpt)\(forwardTokens)" : "none"
         }
         let restrict = networking ? "" : ",restrict=on"
-        return "user\(restrict),model=\(model)"
+        return "user\(restrict),model=\(model)\(macOpt)\(forwardTokens)"
             + ",guestfwd=tcp:10.0.2.4:515-cmd:/usr/bin/nc 127.0.0.1 \(p.lpd)"
             + ",guestfwd=tcp:10.0.2.4:631-cmd:/usr/bin/nc 127.0.0.1 \(p.ipp)"
             + ",guestfwd=tcp:10.0.2.4:9100-cmd:/usr/bin/nc 127.0.0.1 \(p.raw)"
     }
 
-    static func buildArguments(for config: VMConfig, printerPorts: PrinterForwardPorts? = nil) -> [String] {
+    static func networkArguments(
+        for config: VMConfig,
+        dgramSockets: NetHelperDgramSockets? = nil,
+        printerPorts: PrinterForwardPorts? = nil
+    ) -> [String] {
+        let nicModel = config.effectiveNICModel
+        let mac = config.networkMACAddress
+        let macOpt = mac.map { ",mac=\($0)" } ?? ""
+        var args: [String] = []
+
+        if !config.networking {
+            args += ["-nic", nicArgument(model: nicModel, networking: false, mac: mac, printerPorts: printerPorts)]
+        } else {
+            switch config.effectiveNetworkMode {
+            case .user:
+                args += [
+                    "-nic",
+                    nicArgument(
+                        model: nicModel,
+                        networking: true,
+                        mac: mac,
+                        portForwards: config.networkPortForwards,
+                        printerPorts: printerPorts
+                    )
+                ]
+            case .socket:
+                let modeKey = config.effectiveSocketMode.rawValue
+                let endpoint = qemuEscape(config.effectiveSocketEndpoint)
+                args += ["-nic", "socket,model=\(nicModel)\(macOpt),\(modeKey)=\(endpoint)"]
+            case .bridged, .shared, .host:
+                if let dgramSockets {
+                    let qPath = qemuEscape(dgramSockets.qemuSocketPath)
+                    let hPath = qemuEscape(dgramSockets.helperSocketPath)
+                    let macaddrOpt = mac.map { ",macaddr=\($0)" } ?? ""
+                    args += ["-netdev", "dgram,id=net0,local.type=unix,local.path=\(qPath),remote.type=unix,remote.path=\(hPath)"]
+                    args += ["-net", "nic,model=\(nicModel),netdev=net0\(macaddrOpt)"]
+                } else {
+                    args += ["-nic", nicArgument(model: nicModel, networking: true, mac: mac, printerPorts: printerPorts)]
+                }
+            }
+        }
+
+        if nicModel == "rtl8139" && (config.networking || printerPorts != nil) {
+            args += ["-global", "rtl8139.romfile=", "-global", "rtl8139.tx-delay-ns=1000000"]
+        }
+        return args
+    }
+
+    static func buildArguments(
+        for config: VMConfig,
+        printerPorts: PrinterForwardPorts? = nil,
+        dgramSockets: NetHelperDgramSockets? = nil
+    ) -> [String] {
         let display = BrowserDisplayEndpoint(vmID: config.id)
         switch config.machineFamily {
         case .quadra800:
-            return buildQuadraArguments(for: config, display: display, printerPorts: printerPorts)
+            return buildQuadraArguments(
+                for: config,
+                display: display,
+                printerPorts: printerPorts,
+                dgramSockets: dgramSockets
+            )
         case .powerMacG4:
-            return buildPowerMacArguments(for: config, display: display, printerPorts: printerPorts)
+            return buildPowerMacArguments(
+                for: config,
+                display: display,
+                printerPorts: printerPorts,
+                dgramSockets: dgramSockets
+            )
         case .powerMacOSX:
-            return buildOSXArguments(for: config, display: display, printerPorts: printerPorts)
+            return buildOSXArguments(
+                for: config,
+                display: display,
+                printerPorts: printerPorts,
+                dgramSockets: dgramSockets
+            )
         case .powerMacG5:
-            return buildG5Arguments(for: config, display: display, printerPorts: printerPorts)
+            return buildG5Arguments(
+                for: config,
+                display: display,
+                printerPorts: printerPorts,
+                dgramSockets: dgramSockets
+            )
         case .powerMac7500:
             return CoplandMachine.arguments(for: config)
         case .pippin:
@@ -1325,7 +1442,8 @@ final class QEMUManager: ObservableObject {
     private static func buildOSXArguments(
         for config: VMConfig,
         display: BrowserDisplayEndpoint,
-        printerPorts: PrinterForwardPorts? = nil
+        printerPorts: PrinterForwardPorts? = nil,
+        dgramSockets: NetHelperDgramSockets? = nil
     ) -> [String] {
         let firmware = AppPaths.osxFirmwareDir
         let name = qemuEscape(config.name)
@@ -1362,7 +1480,9 @@ final class QEMUManager: ObservableObject {
             "-device", config.tabletInput
                 ? (tabletInset ? "usb-tablet,bus=osx-usb.0,macosx-compat=on" : "usb-tablet,bus=osx-usb.0")
                 : "usb-mouse,bus=osx-usb.0",
-            "-nic", nicArgument(model: "sungem", networking: config.networking, printerPorts: printerPorts),
+        ]
+        args += networkArguments(for: config, dgramSockets: dgramSockets, printerPorts: printerPorts)
+        args += [
             "-serial", "none", "-action", "reboot=shutdown",
             "-monitor", "unix:\(qemuEscape(monitorSocketURL(for: config.id).path)),server=on,wait=off",
             "-qmp", "unix:\(qemuEscape(qmpSocketURL(for: config.id).path)),server=on,wait=off",
@@ -1385,7 +1505,8 @@ final class QEMUManager: ObservableObject {
     private static func buildG5Arguments(
         for config: VMConfig,
         display: BrowserDisplayEndpoint,
-        printerPorts: PrinterForwardPorts? = nil
+        printerPorts: PrinterForwardPorts? = nil,
+        dgramSockets: NetHelperDgramSockets? = nil
     ) -> [String] {
         let firmware = AppPaths.g5FirmwareDir
         let name = qemuEscape(config.name)
@@ -1458,8 +1579,8 @@ final class QEMUManager: ObservableObject {
                 "-device", "virtio-9p-pci,bus=pcix1,addr=0x2,fsdev=hostshare,mount_tag=\(qemuEscape(config.sharedVolumeName))",
             ]
         }
+        args += networkArguments(for: config, dgramSockets: dgramSockets, printerPorts: printerPorts)
         args += [
-            "-nic", nicArgument(model: "sungem", networking: config.networking, printerPorts: printerPorts),
             "-serial", "none",
             "-action", "reboot=shutdown",
             "-monitor", "unix:\(qemuEscape(monitorSocketURL(for: config.id).path)),server=on,wait=off",
@@ -1623,7 +1744,8 @@ final class QEMUManager: ObservableObject {
     private static func buildPowerMacArguments(
         for config: VMConfig,
         display: BrowserDisplayEndpoint,
-        printerPorts: PrinterForwardPorts? = nil
+        printerPorts: PrinterForwardPorts? = nil,
+        dgramSockets: NetHelperDgramSockets? = nil
     ) -> [String] {
         var args: [String] = []
 
@@ -1829,12 +1951,8 @@ final class QEMUManager: ObservableObject {
             ]
         }
 
-        // User-mode networking through the mac99 onboard sungem ethernet.
-        let nicModel = legacy ? "rtl8139" : "sungem"
-        args += ["-nic", nicArgument(model: nicModel, networking: config.networking, printerPorts: printerPorts)]
-        if legacy && (config.networking || printerPorts != nil) {
-            args += ["-global", "rtl8139.romfile=", "-global", "rtl8139.tx-delay-ns=1000000"]
-        }
+        // Networking (default: user-mode SLIRP through onboard sungem / rtl8139).
+        args += networkArguments(for: config, dgramSockets: dgramSockets, printerPorts: printerPorts)
 
         // Shared folder via virtio-9p-pci and the classicvirtio ndrvloader.
         // The loader is placed in guest RAM by QEMU's generic loader device and
@@ -1843,7 +1961,7 @@ final class QEMUManager: ObservableObject {
         if needsNdrvLoader {
             args += ["-device", "loader,addr=0x4000000,file=\(qemuEscape(AppPaths.ndrvLoader.path))"]
             args += ["-prom-env", "boot-command=init-program go"]
-            let hasSungem = config.networking || printerPorts != nil
+            let hasSungem = config.effectiveNICModel == "sungem" && (config.networking || printerPorts != nil)
             if tablet {
                 // Automatic slot 18 shares Sungem's interrupt when ATI and
                 // Tools are present. Mac OS 9 can stall during startup.
@@ -1882,7 +2000,8 @@ final class QEMUManager: ObservableObject {
     private static func buildQuadraArguments(
         for config: VMConfig,
         display: BrowserDisplayEndpoint,
-        printerPorts: PrinterForwardPorts? = nil
+        printerPorts: PrinterForwardPorts? = nil,
+        dgramSockets: NetHelperDgramSockets? = nil
     ) -> [String] {
         var args: [String] = []
 
@@ -1982,10 +2101,8 @@ final class QEMUManager: ObservableObject {
         }
         args += ["-drive", floppy]
 
-        // User-mode networking through the Quadra's built-in SONIC ethernet.
-        // The q800 machine creates the onboard dp8393x and binds it to nd_table[0],
-        // so networking is configured with -nic (not a separate -device).
-        args += ["-nic", nicArgument(model: "dp83932", networking: config.networking, printerPorts: printerPorts)]
+        // Networking through the Quadra's built-in SONIC ethernet (dp8393x).
+        args += networkArguments(for: config, dgramSockets: dgramSockets, printerPorts: printerPorts)
 
         // Shared folder via the classicvirtio NuBus virtio transport. The
         // nubus-virtio-mmio card must be created before the nubus-qfb framebuffer

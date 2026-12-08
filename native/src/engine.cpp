@@ -649,7 +649,10 @@ void Engine::start() {
   });
   stopPrintServer();
   Model::PrintPorts printPorts;
-  if (machine.config["printingEnabled"].toBool()) {
+  const QString netMode = machine.config["networkMode"].toString(QStringLiteral("user"));
+  const bool slirpPrintingActive =
+      !machine.config["networking"].toBool() || netMode.isEmpty() || netMode == QLatin1String("user");
+  if (machine.config["printingEnabled"].toBool() && slirpPrintingActive) {
     printServer = new Printer::Server(
         machine.config["printerName"].toString(),
         Printer::defaultPdfDir(machine), false, this);

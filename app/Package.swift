@@ -9,6 +9,7 @@ let package = Package(
     ],
     products: [
         .executable(name: "ClassicMac", targets: ["ClassicMac"]),
+        .executable(name: "ClassicMacNetHelper", targets: ["ClassicMacNetHelper"]),
         .library(name: "PlatinumKit", targets: ["PlatinumKit"])
     ],
     targets: [
@@ -32,14 +33,34 @@ let package = Package(
             name: "CDisplaySocket",
             path: "Sources/CDisplaySocket"
         ),
+        // Thin C shim for vmnet shared-interface discovery.
+        .target(
+            name: "CVMNetInfo",
+            path: "Sources/CVMNetInfo",
+            linkerSettings: [.linkedFramework("vmnet")]
+        ),
+        // Bundled privileged helper bridging QEMU dgram sockets to macOS vmnet.
+        .executableTarget(
+            name: "ClassicMacNetHelper",
+            path: "Sources/ClassicMacNetHelper",
+            linkerSettings: [
+                .linkedFramework("vmnet"),
+                .linkedFramework("Security"),
+                .linkedFramework("CoreFoundation")
+            ]
+        ),
         .executableTarget(
             name: "ClassicMac",
-            dependencies: ["PlatinumKit", "CDisplaySocket", "CMachineArchive"],
+            dependencies: ["PlatinumKit", "CDisplaySocket", "CMachineArchive", "CVMNetInfo"],
             path: "Sources/ClassicMac",
             swiftSettings: [
                 // The app predates Swift 6 strict concurrency; keep the v5
                 // language mode until the concurrency audit is done.
                 .swiftLanguageMode(.v5)
+            ],
+            linkerSettings: [
+                .linkedFramework("vmnet"),
+                .linkedFramework("SystemConfiguration")
             ]
         ),
         .testTarget(
