@@ -39,7 +39,7 @@ jobs:
             vendor/qemu/COPYING.LIB
             vendor/qemu/LICENSE
             output/desktop/source-main.tar.gz
-          key: linux-engine-main-${{ hashFiles('ati/*.c', 'ati/*.h', 'ati/*.patch', 'qfb/*', 'screamer/*', 'shared/*', 'pippin/*', 'display/*', 'powermac/*', 'cpu/*', 'timers/*', 'startup/*', 'ppcvid/qemu_vga.ndrv', 'scripts/build-qemu.sh', 'desktop/scripts/build-linux.sh') }}
+          key: linux-engine-main-${{ hashFiles('ati/*.c', 'ati/*.h', 'ati/*.patch', 'qfb/*', 'screamer/*', 'shared/*', 'pippin/*', 'display/*', 'powermac/*', 'cpu/*', 'timers/*', 'startup/*', 'monitor/*', 'ppcvid/qemu_vga.ndrv', 'scripts/build-qemu.sh', 'desktop/scripts/build-linux.sh') }}
       - name: Install build dependencies
         if: inputs.use_github_runner && steps.cache.outputs.cache-hit != 'true'
         run: |
