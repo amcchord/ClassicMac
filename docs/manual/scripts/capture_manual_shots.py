@@ -373,10 +373,11 @@ def main() -> int:
         shutil.copy2(find_shot(raw_dir / "t2-dialogs", "del", "window"), out / "delete-mac-dialog.png")
         shutil.copy2(find_shot(raw_dir / "t2-dialogs", "qmedia", "Media"), out / "media-quadra.png")
 
-        # Tour 3: Get Info panes (general, display, sharing, printing) + Power Mac Media + WindowShade + Update
+        # Tour 3: Get Info panes (general, display, network, sharing, printing) + Power Mac Media + WindowShade + Update
         for pane, fname in [
             ("general", "get-info-general.png"),
             ("display", "get-info-display.png"),
+            ("network", "get-info-network.png"),
             ("sharing", "get-info-sharing.png"),
             ("printing", "get-info-printing.png"),
         ]:

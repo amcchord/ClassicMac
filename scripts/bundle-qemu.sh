@@ -178,7 +178,9 @@ command -v dylibbundler >/dev/null 2>&1 || die "dylibbundler is required (brew i
 log "Building ClassicMac app (release)"
 ( cd "$APP_SRC_DIR" && swift build -c release )
 APP_BIN="$APP_SRC_DIR/.build/release/ClassicMac"
+NETHELPER_BIN="$APP_SRC_DIR/.build/release/ClassicMacNetHelper"
 [ -x "$APP_BIN" ] || die "Swift build did not produce the ClassicMac executable."
+[ -x "$NETHELPER_BIN" ] || die "Swift build did not produce the ClassicMacNetHelper executable."
 
 # ---------------------------------------------------------------------------
 # 2. Assemble the .app skeleton in the private staging directory
@@ -212,6 +214,9 @@ cp "$COPLAND_BIN" "$COPLAND_APP/Contents/MacOS/dingusppc"
 cp "$ROOT_DIR/Resources/MachineIcon.icns" "$COPLAND_APP/Contents/Resources/MachineIcon.icns"
 cp "$ROOT_DIR/copland/runtime-libraries.json" "$COPLAND_APP/Contents/Resources/release-libraries.json"
 cp "$APP_BIN" "$MACOS_DIR/ClassicMac"
+mkdir -p "$CONTENTS/Library/HelperTools" "$CONTENTS/Library/LaunchDaemons"
+cp "$NETHELPER_BIN" "$CONTENTS/Library/HelperTools/ClassicMacNetHelper"
+cp "$APP_SRC_DIR/Resources/com.classicmac.nethelper.plist" "$CONTENTS/Library/LaunchDaemons/com.classicmac.nethelper.plist"
 cp "$QEMU_BUILD_DIR/qemu-system-m68k" "$QUADRA_APP/Contents/MacOS/"
 cp "$QEMU_BUILD_DIR/qemu-img" "$QUADRA_APP/Contents/MacOS/"
 cp "$QEMU_BUILD_DIR/qemu-system-ppc" "$PPC_APP/Contents/MacOS/"
@@ -647,6 +652,7 @@ codesign --force --sign "$SIGN_IDENTITY" "$TIMESTAMP_FLAG" \
 codesign --force --sign "$SIGN_IDENTITY" "$TIMESTAMP_FLAG" \
   --options runtime --entitlements "$ENTITLEMENTS" "$G5_APP"
 codesign --force --sign "$SIGN_IDENTITY" "$TIMESTAMP_FLAG" --options runtime "$COPLAND_APP"
+codesign --force --sign "$SIGN_IDENTITY" "$TIMESTAMP_FLAG" --options runtime "$CONTENTS/Library/HelperTools/ClassicMacNetHelper"
 codesign --force --sign "$SIGN_IDENTITY" "$TIMESTAMP_FLAG" --options runtime "$MACOS_DIR/ClassicMac"
 
 # Sign the whole bundle last.

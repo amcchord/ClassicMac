@@ -397,6 +397,9 @@ def has_notice(formula: str) -> bool:
     return False
 
 check_macho(app / "Contents/MacOS/ClassicMac")
+nethelper = app / "Contents/Library/HelperTools/ClassicMacNetHelper"
+if nethelper.exists():
+    check_macho(nethelper)
 
 for helper in sorted((app / "Contents/Helpers").glob("*.app")):
     frameworks = helper / "Contents/Frameworks"

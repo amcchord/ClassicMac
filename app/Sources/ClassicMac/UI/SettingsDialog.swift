@@ -8,16 +8,26 @@ import PlatinumKit
 struct SettingsDialog: View {
     static let size = NSSize(width: 540, height: 600)
 
-    enum Pane: Hashable { case general, display, controls, sharing, printing }
+    enum Pane: Hashable { case general, display, controls, network, sharing, printing }
 
     let original: VMConfig
     let handle: DialogHandle
     @State private var config: VMConfig
     @State private var pane: Pane
     @ObservedObject private var controllerManager = PippinControllerManager.shared
+    @ObservedObject private var helperManager = NetworkHelperManager.shared
     @State private var widthText: String
     @State private var heightText: String
     @State private var mouseDPIText: String
+    @State private var hostInterfaces: [HostNetworkInterface] = []
+    @State private var macAddressText: String
+    @State private var subnetCIDRText: String
+    @State private var socketEndpointText: String
+    @State private var portForwards: [NetworkPortForward]
+    @State private var newForwardProto = "tcp"
+    @State private var newForwardHost = "127.0.0.1"
+    @State private var newForwardHostPort = ""
+    @State private var newForwardGuestPort = ""
     @State private var errorMessage: String?
     @State private var printers: [HostPrinter] = []
     @State private var defaultPrinterQueue: String?
@@ -35,6 +45,7 @@ struct SettingsDialog: View {
             switch ProcessInfo.processInfo.environment["CLASSICMAC_UI_SETTINGS_PANE"] {
             case "display": return .display
             case "controls": return original.machineFamily == .pippin ? .controls : .general
+            case "network": return original.machineFamily.supportsNetworking ? .network : .general
             case "sharing": return .sharing
             case "printing": return .printing
             default: return .general
@@ -44,6 +55,10 @@ struct SettingsDialog: View {
         _widthText = State(initialValue: String(original.width))
         _heightText = State(initialValue: String(original.height))
         _mouseDPIText = State(initialValue: original.mouseDPI.map(String.init) ?? "")
+        _macAddressText = State(initialValue: original.networkMACAddress ?? "")
+        _subnetCIDRText = State(initialValue: original.networkSubnetCIDR ?? "")
+        _socketEndpointText = State(initialValue: original.networkSocketEndpoint ?? original.effectiveSocketEndpoint)
+        _portForwards = State(initialValue: original.networkPortForwards ?? [])
     }
 
     private var running: Bool { manager.isRunning(original.id) }
@@ -59,12 +74,16 @@ struct SettingsDialog: View {
                 (Pane.controls, "Controls"),
             ]
         }
-        return [
+        var options: [(Pane, String)] = [
             (Pane.general, "General Information"),
             (Pane.display, "Display"),
-            (Pane.sharing, "Sharing"),
-            (Pane.printing, "Printing"),
         ]
+        if config.machineFamily.supportsNetworking {
+            options.append((Pane.network, "Network"))
+        }
+        options.append((Pane.sharing, "Sharing"))
+        options.append((Pane.printing, "Printing"))
+        return options
     }
 
     var body: some View {
@@ -88,6 +107,7 @@ struct SettingsDialog: View {
                 case .general: generalPane
                 case .display: displayPane
                 case .controls: controlsPane
+                case .network: networkPane
                 case .sharing: sharingPane
                 case .printing: printingPane
                 }
@@ -126,6 +146,7 @@ struct SettingsDialog: View {
         .onAppear {
             coerceDepth()
             refreshPrinters()
+            refreshNetworkState()
         }
         .onDisappear { stopAllCaptures() }
         .onChange(of: pane) { _, _ in stopAllCaptures() }
@@ -166,6 +187,65 @@ struct SettingsDialog: View {
                 errorMessage = "Mouse DPI must be Auto or a number between 100 and 100000."
                 NSSound.beep()
                 return
+            }
+        }
+        if config.machineFamily.supportsNetworking && config.networking {
+            if let normalizedMAC = NetworkMAC.normalize(macAddressText) {
+                guard NetworkMAC.isValid(normalizedMAC, family: config.machineFamily) else {
+                    errorMessage = config.machineFamily == .quadra800
+                        ? "Invalid MAC address. Quadra 800 requires unicast 08:00:07:xx:xx:xx."
+                        : "Invalid unicast MAC address (expected aa:bb:cc:dd:ee:ff)."
+                    NSSound.beep()
+                    return
+                }
+                config.networkMACAddress = normalizedMAC
+            } else {
+                config.networkMACAddress = nil
+            }
+
+            switch config.effectiveNetworkMode {
+            case .bridged:
+                let chosen = (config.networkInterface ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !chosen.isEmpty else {
+                    errorMessage = "Choose a host interface (such as en0) for Bridged networking."
+                    NSSound.beep()
+                    return
+                }
+                config.networkInterface = chosen
+                config.networkSubnetCIDR = nil
+                config.networkPortForwards = nil
+            case .shared, .host:
+                let trimmedCIDR = subnetCIDRText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedCIDR.isEmpty {
+                    guard NetworkCIDR.parseIPv4CIDR(trimmedCIDR) != nil else {
+                        errorMessage = "Invalid IPv4 subnet CIDR (example: 192.168.64.1/24)."
+                        NSSound.beep()
+                        return
+                    }
+                    config.networkSubnetCIDR = trimmedCIDR
+                } else {
+                    config.networkSubnetCIDR = nil
+                }
+                config.networkPortForwards = nil
+            case .socket:
+                let trimmedEndpoint = socketEndpointText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolved = trimmedEndpoint.isEmpty ? config.effectiveSocketEndpoint : trimmedEndpoint
+                guard NetworkCIDR.validateEndpoint(resolved) else {
+                    errorMessage = "Socket endpoint must be host:port (example: 230.0.0.1:1234)."
+                    NSSound.beep()
+                    return
+                }
+                config.networkSocketEndpoint = resolved
+                config.networkSubnetCIDR = nil
+                config.networkPortForwards = nil
+            case .user:
+                if !portForwards.isEmpty, let validationError = NetworkPortForward.validate(portForwards) {
+                    errorMessage = validationError
+                    NSSound.beep()
+                    return
+                }
+                config.networkPortForwards = portForwards.isEmpty ? nil : portForwards
+                config.networkSubnetCIDR = nil
             }
         }
         coerceDepth()
@@ -703,6 +783,329 @@ struct SettingsDialog: View {
         controllerManager.cancelGamepadCapture()
     }
 
+    // MARK: Network
+
+    @ViewBuilder
+    private var networkPane: some View {
+        if !config.machineFamily.supportsNetworking {
+            Text(pippin ? "Networking is unavailable for Apple Pippin." : "Networking is unavailable for Copland.")
+                .platinumText(.body)
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                PlatinumCheckbox("Enable Ethernet networking", isOn: $config.networking)
+
+                if config.networking {
+                    PlatinumGroupBox("Connection Mode") {
+                        VStack(alignment: .leading, spacing: 7) {
+                            HStack(spacing: 10) {
+                                Text("Mode:").platinumText(.emphasis)
+                                PlatinumPopUp(
+                                    selection: networkModeBinding,
+                                    options: NetworkMode.allCases.map { ($0, $0.label) },
+                                    width: 220
+                                )
+                                Spacer()
+                            }
+                            Text(config.effectiveNetworkMode.summary)
+                                .platinumText(.detail)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            switch config.effectiveNetworkMode {
+                            case .bridged:
+                                bridgedModeControls
+                            case .shared, .host:
+                                vmnetSubnetControls
+                            case .socket:
+                                socketModeControls
+                            case .user:
+                                portForwardControls
+                            }
+                        }
+                    }
+
+                    PlatinumGroupBox("Ethernet Hardware") {
+                        VStack(alignment: .leading, spacing: 7) {
+                            HStack(spacing: 10) {
+                                Text("Adapter:").platinumText(.emphasis)
+                                PlatinumPopUp(
+                                    selection: nicModelBinding,
+                                    options: NetworkNICModel.supportedModels(for: config.machineFamily)
+                                        .map { ($0, $0.label) },
+                                    width: 245
+                                )
+                                Spacer()
+                            }
+                            HStack(spacing: 8) {
+                                Text("MAC Address:").platinumText(.emphasis)
+                                PlatinumTextField(
+                                    config.machineFamily == .quadra800 ? "Automatic (08:00:07:…)" : "Automatic",
+                                    text: $macAddressText,
+                                    width: 175
+                                )
+                                PlatinumButton("Generate", minWidth: 74) {
+                                    macAddressText = NetworkMAC.randomUnicast(for: config.machineFamily)
+                                    errorMessage = nil
+                                }
+                                if !macAddressText.isEmpty {
+                                    PlatinumButton("Clear", minWidth: 54) {
+                                        macAddressText = ""
+                                        errorMessage = nil
+                                    }
+                                }
+                            }
+                            if config.machineFamily == .quadra800 {
+                                Text("Quadra 800 enforces Apple\u{2019}s 08:00:07 OUI prefix on SONIC Ethernet.")
+                                    .platinumText(.detail)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var bridgedModeControls: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("Interface:").platinumText(.small)
+                PlatinumPopUp(
+                    selection: bridgedInterfaceBinding,
+                    options: bridgedInterfaceOptions,
+                    width: 260
+                )
+                PlatinumButton("Refresh", minWidth: 66) {
+                    refreshNetworkState()
+                }
+            }
+            helperStatusBlock
+        }
+    }
+
+    @ViewBuilder
+    private var vmnetSubnetControls: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("Subnet CIDR:").platinumText(.small)
+                PlatinumTextField("192.168.64.1/24", text: $subnetCIDRText, width: 150)
+                Text("Optional IPv4 CIDR").platinumText(.detail)
+            }
+            helperStatusBlock
+        }
+    }
+
+    @ViewBuilder
+    private var helperStatusBlock: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text("Helper Service: \(helperManager.statusDescription)")
+                    .platinumText(.detail)
+                    .lineLimit(2)
+                Spacer()
+                if helperManager.status == .enabled {
+                    PlatinumButton("Uninstall", minWidth: 72) {
+                        helperManager.unregisterHelper()
+                    }
+                } else if ProcessInfo.processInfo.environment["CLASSICMAC_NETHELPER_SOCKET"] == nil {
+                    PlatinumButton("Install Helper", minWidth: 96) {
+                        helperManager.registerHelper()
+                    }
+                }
+            }
+            if let statusErr = helperManager.lastStatusMessage {
+                Text(statusErr)
+                    .platinumText(.detail)
+                    .foregroundStyle(Platinum.errorText.color)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if ProcessInfo.processInfo.environment["CLASSICMAC_NETHELPER_SOCKET"] == nil &&
+                      helperManager.status != .enabled {
+                Text("Requires macOS background daemon approval (System Settings \u{2192} Login Items) for vmnet access.")
+                    .platinumText(.detail)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var socketModeControls: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("Socket Role:").platinumText(.small)
+                PlatinumPopUp(
+                    selection: socketModeBinding,
+                    options: NetworkSocketMode.allCases.map { ($0, $0.label) },
+                    width: 190
+                )
+            }
+            HStack(spacing: 8) {
+                Text("Endpoint:").platinumText(.small)
+                PlatinumTextField(
+                    config.effectiveSocketMode == .mcast
+                        ? NetworkSocketMode.defaultMulticastEndpoint
+                        : NetworkSocketMode.defaultTCPEndpoint,
+                    text: $socketEndpointText,
+                    width: 185
+                )
+                Text("host:port").platinumText(.detail)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var portForwardControls: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if portForwards.isEmpty {
+                Text("No port forwards configured (guest sees gateway 10.0.2.2).")
+                    .platinumText(.detail)
+            } else {
+                ForEach(portForwards) { rule in
+                    HStack(spacing: 8) {
+                        Text("\(rule.normalizedProto.uppercased()) \(rule.effectiveHostAddress):\(rule.hostPort) \u{2192} guest:\(rule.guestPort)")
+                            .platinumText(.small)
+                        Spacer()
+                        PlatinumButton("Remove", minWidth: 64) {
+                            portForwards.removeAll { $0.id == rule.id }
+                        }
+                    }
+                }
+            }
+            HStack(spacing: 6) {
+                PlatinumPopUp(
+                    selection: $newForwardProto,
+                    options: [("tcp", "TCP"), ("udp", "UDP")],
+                    width: 68
+                )
+                PlatinumTextField("127.0.0.1", text: $newForwardHost, width: 96)
+                PlatinumTextField("Host Port", text: $newForwardHostPort, width: 72, alignment: .trailing)
+                Text("\u{2192}").platinumText(.small)
+                PlatinumTextField("Guest", text: $newForwardGuestPort, width: 64, alignment: .trailing)
+                PlatinumButton("Add", minWidth: 50) {
+                    addPortForward()
+                }
+            }
+        }
+    }
+
+    private var networkModeBinding: Binding<NetworkMode> {
+        Binding(
+            get: { config.effectiveNetworkMode },
+            set: { newMode in
+                config.networkMode = newMode == .user ? nil : newMode
+                if newMode == .bridged && (config.networkInterface ?? "").isEmpty {
+                    config.networkInterface = hostInterfaces.first(where: { $0.isUp })?.bsdName
+                        ?? hostInterfaces.first?.bsdName
+                        ?? "en0"
+                }
+                if newMode == .socket && socketEndpointText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    socketEndpointText = config.effectiveSocketMode == .mcast
+                        ? NetworkSocketMode.defaultMulticastEndpoint
+                        : NetworkSocketMode.defaultTCPEndpoint
+                }
+                errorMessage = nil
+            }
+        )
+    }
+
+    private var nicModelBinding: Binding<NetworkNICModel> {
+        Binding(
+            get: { config.networkNICModel ?? .auto },
+            set: { newNIC in
+                config.networkNICModel = newNIC == .auto ? nil : newNIC
+                errorMessage = nil
+            }
+        )
+    }
+
+    private var socketModeBinding: Binding<NetworkSocketMode> {
+        Binding(
+            get: { config.effectiveSocketMode },
+            set: { newSocketMode in
+                let prevDefault = config.effectiveSocketMode == .mcast
+                    ? NetworkSocketMode.defaultMulticastEndpoint
+                    : NetworkSocketMode.defaultTCPEndpoint
+                config.networkSocketMode = newSocketMode == .mcast ? nil : newSocketMode
+                if socketEndpointText.isEmpty || socketEndpointText == prevDefault {
+                    socketEndpointText = newSocketMode == .mcast
+                        ? NetworkSocketMode.defaultMulticastEndpoint
+                        : NetworkSocketMode.defaultTCPEndpoint
+                }
+                errorMessage = nil
+            }
+        )
+    }
+
+    private var bridgedInterfaceOptions: [(String, String)] {
+        var options = hostInterfaces.map { ($0.bsdName, $0.pickerLabel) }
+        if options.isEmpty {
+            options.append(("en0", "en0 \u{2014} Built-in Interface"))
+        }
+        if let selected = config.networkInterface,
+           !selected.isEmpty,
+           !options.contains(where: { $0.0 == selected }) {
+            options.append((selected, "\(selected) (Custom)"))
+        }
+        return options
+    }
+
+    private var bridgedInterfaceBinding: Binding<String> {
+        Binding(
+            get: {
+                if let selected = config.networkInterface, !selected.isEmpty {
+                    return selected
+                }
+                return hostInterfaces.first(where: { $0.isUp })?.bsdName
+                    ?? hostInterfaces.first?.bsdName
+                    ?? "en0"
+            },
+            set: { value in
+                config.networkInterface = value
+                errorMessage = nil
+            }
+        )
+    }
+
+    private func addPortForward() {
+        guard let hPort = Int(newForwardHostPort.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let gPort = Int(newForwardGuestPort.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            errorMessage = "Enter numeric Host Port and Guest Port values (1\u{2013}65535)."
+            NSSound.beep()
+            return
+        }
+        let rule = NetworkPortForward(
+            proto: newForwardProto,
+            hostAddress: newForwardHost.trimmingCharacters(in: .whitespacesAndNewlines),
+            hostPort: hPort,
+            guestPort: gPort
+        )
+        var candidate = portForwards
+        candidate.append(rule)
+        if let err = NetworkPortForward.validate(candidate) {
+            errorMessage = err
+            NSSound.beep()
+            return
+        }
+        portForwards = candidate
+        newForwardHostPort = ""
+        newForwardGuestPort = ""
+        errorMessage = nil
+    }
+
+    private func refreshNetworkState() {
+        helperManager.refreshStatus()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let discovered = NetworkInterfaceDiscovery.bridgableInterfaces()
+            DispatchQueue.main.async {
+                hostInterfaces = discovered
+                if config.effectiveNetworkMode == .bridged,
+                   (config.networkInterface ?? "").isEmpty {
+                    config.networkInterface = discovered.first(where: { $0.isUp })?.bsdName
+                        ?? discovered.first?.bsdName
+                        ?? "en0"
+                }
+            }
+        }
+    }
+
     // MARK: Sharing
 
     @ViewBuilder
@@ -798,6 +1201,12 @@ struct SettingsDialog: View {
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
+                    if config.networking && !config.usesSLIRPNetworking {
+                        Text("Note: Virtual Printing (10.0.2.4) uses SLIRP guestfwd and is inactive while Network mode is \(config.effectiveNetworkMode.shortLabel). Switch to Shared NAT (SLIRP) or turn off Ethernet networking to use Virtual Printing.")
+                            .platinumText(.detail)
+                            .foregroundStyle(Platinum.errorText.color)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     Text("Guest connection: 10.0.2.4 · LPD queue classicmac · IPP ipp://10.0.2.4:631/printers/classicmac · JetDirect 9100.")
                         .platinumText(.detail)
                         .fixedSize(horizontal: false, vertical: true)

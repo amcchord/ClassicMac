@@ -249,9 +249,130 @@ QJsonObject validate(QJsonObject c) {
         c["printerName"] = trimmed;
     }
   }
-  if (copland) {
+  if (copland || pippin) {
+    c["networking"] = false;
     c["printingEnabled"] = false;
     c.remove("printerName");
+    c.remove("networkMode");
+    c.remove("networkInterface");
+    c.remove("networkSubnetCIDR");
+    c.remove("networkMACAddress");
+    c.remove("networkNICModel");
+    c.remove("networkPortForwards");
+    c.remove("networkSocketMode");
+    c.remove("networkSocketEndpoint");
+  } else {
+    if (c.contains("networkMode") && !c["networkMode"].isNull()) {
+      if (!c["networkMode"].isString())
+        fail("Invalid networkMode option.");
+      const QString mode = c["networkMode"].toString().trimmed();
+      if (mode.isEmpty() || mode == "user") {
+        c.remove("networkMode");
+      } else if (QStringList{"bridged", "shared", "host", "socket"}.contains(mode)) {
+        c["networkMode"] = mode;
+      } else {
+        fail("Unsupported networkMode option.");
+      }
+    } else {
+      c.remove("networkMode");
+    }
+    for (auto netStrKey : {"networkInterface", "networkSubnetCIDR", "networkSocketEndpoint"}) {
+      if (c.contains(netStrKey)) {
+        if (c[netStrKey].isNull()) {
+          c.remove(netStrKey);
+        } else {
+          if (!c[netStrKey].isString() ||
+              c[netStrKey].toString().contains(QRegularExpression("[\\x00-\\x1f\\x7f]")))
+            fail(QString("Invalid %1 option.").arg(netStrKey));
+          const QString trimmed = c[netStrKey].toString().trimmed();
+          if (trimmed.isEmpty())
+            c.remove(netStrKey);
+          else
+            c[netStrKey] = trimmed;
+        }
+      }
+    }
+    if (c.contains("networkMACAddress") && !c["networkMACAddress"].isNull()) {
+      if (!c["networkMACAddress"].isString())
+        fail("Invalid networkMACAddress option.");
+      QString mac = c["networkMACAddress"].toString().trimmed().toLower();
+      mac.replace('-', ':');
+      if (mac.isEmpty()) {
+        c.remove("networkMACAddress");
+      } else {
+        if (!QRegularExpression("^([0-9a-f]{2}:){5}[0-9a-f]{2}$").match(mac).hasMatch())
+          fail("Invalid networkMACAddress format (expected aa:bb:cc:dd:ee:ff).");
+        const int firstOctet = mac.left(2).toInt(nullptr, 16);
+        if ((firstOctet & 0x01) != 0 || mac == "00:00:00:00:00:00" || mac == "ff:ff:ff:ff:ff:ff")
+          fail("networkMACAddress must be a valid unicast Ethernet address.");
+        if (quad && !mac.startsWith("08:00:07:"))
+          fail("Quadra 800 requires Apple OUI prefix 08:00:07 for networkMACAddress.");
+        c["networkMACAddress"] = mac;
+      }
+    } else {
+      c.remove("networkMACAddress");
+    }
+    if (c.contains("networkNICModel") && !c["networkNICModel"].isNull()) {
+      if (!c["networkNICModel"].isString())
+        fail("Invalid networkNICModel option.");
+      QString nic = c["networkNICModel"].toString().trimmed();
+      if (nic.isEmpty() || nic == "auto") {
+        c.remove("networkNICModel");
+      } else if (!QStringList{"sungem", "rtl8139", "ne2k_pci", "pcnet", "e1000", "dp83932"}.contains(nic)) {
+        fail("Unsupported networkNICModel option.");
+      } else if (quad && nic != "dp83932") {
+        c.remove("networkNICModel");
+      } else {
+        c["networkNICModel"] = nic;
+      }
+    } else {
+      c.remove("networkNICModel");
+    }
+    if (c.contains("networkSocketMode") && !c["networkSocketMode"].isNull()) {
+      if (!c["networkSocketMode"].isString())
+        fail("Invalid networkSocketMode option.");
+      const QString sm = c["networkSocketMode"].toString().trimmed();
+      if (sm.isEmpty() || sm == "mcast")
+        c.remove("networkSocketMode");
+      else if (QStringList{"listen", "connect"}.contains(sm))
+        c["networkSocketMode"] = sm;
+      else
+        fail("Unsupported networkSocketMode option.");
+    } else {
+      c.remove("networkSocketMode");
+    }
+    if (c.contains("networkPortForwards") && !c["networkPortForwards"].isNull()) {
+      if (!c["networkPortForwards"].isArray())
+        fail("Invalid networkPortForwards option.");
+      QJsonArray cleanedForwards;
+      const auto rawArr = c["networkPortForwards"].toArray();
+      for (const auto &entry : rawArr) {
+        if (!entry.isObject())
+          fail("Invalid networkPortForwards entry.");
+        const auto obj = entry.toObject();
+        const QString proto = obj["protocol"].toString("tcp").toLower();
+        if (proto != "tcp" && proto != "udp")
+          fail("Port forward protocol must be tcp or udp.");
+        const int hp = obj["hostPort"].toInt(-1);
+        const int gp = obj["guestPort"].toInt(-1);
+        if (hp < 1 || hp > 65535 || gp < 1 || gp > 65535)
+          fail("Port forward ports must be between 1 and 65535.");
+        QJsonObject cleanObj;
+        cleanObj["protocol"] = proto;
+        const QString ha = obj["hostAddress"].toString().trimmed();
+        if (!ha.isEmpty())
+          cleanObj["hostAddress"] = ha;
+        cleanObj["hostPort"] = hp;
+        cleanObj["guestPort"] = gp;
+        cleanedForwards.append(cleanObj);
+      }
+      if (cleanedForwards.isEmpty())
+        c.remove("networkPortForwards");
+      else
+        c["networkPortForwards"] = cleanedForwards;
+    } else {
+      c.remove("networkPortForwards");
+    }
   }
   int mouseDpi = integer(c, "mouseDPI", 0, 0, 100000);
   if (mouseDpi != 0 && mouseDpi < 100)
@@ -721,19 +842,67 @@ QStringList qemuArguments(const Machine &m, int port,
        sharing = !cdBoot && !s("sharedFolderPath").isEmpty(),
        needsNdrvLoader =
            ppc && (tools || b("tabletInput") || ati || legacy || compatCD || sharing);
+  const QString customNIC = s("networkNICModel");
   const QString nicModel =
-      (isOSXFamily(m.family()) || ppc)
-          ? (legacy ? QStringLiteral("rtl8139") : QStringLiteral("sungem"))
-          : QStringLiteral("dp83932");
+      (!ppc && !isOSXFamily(m.family()))
+          ? QStringLiteral("dp83932")
+          : ((!customNIC.isEmpty() && customNIC != "auto" && customNIC != "dp83932")
+                 ? customNIC
+                 : (legacy ? QStringLiteral("rtl8139") : QStringLiteral("sungem")));
+  const QString netMode = s("networkMode").isEmpty() ? QStringLiteral("user") : s("networkMode");
+  const QString macAddr = s("networkMACAddress");
+  const QString macOpt = macAddr.isEmpty() ? QString() : QStringLiteral(",mac=") + macAddr;
   auto buildNicArg = [&]() -> QString {
-    if (!b("printingEnabled"))
-      return b("networking") ? QStringLiteral("user,model=") + nicModel
-                             : QStringLiteral("none");
-    QString nic = QStringLiteral("user");
-    if (!b("networking"))
-      nic += QStringLiteral(",restrict=on");
-    nic += QStringLiteral(",model=") + nicModel;
-    if (printPorts.active()) {
+    const bool netOn = b("networking");
+    const bool slirp = !netOn || netMode == QLatin1String("user");
+    if (!netOn) {
+      if (!b("printingEnabled"))
+        return QStringLiteral("none");
+      QString nic = QStringLiteral("user,restrict=on,model=") + nicModel + macOpt;
+      if (printPorts.active()) {
+        const QString bridge = opt(printPorts.bridgePath);
+        nic += QString(",guestfwd=tcp:10.0.2.4:515-cmd:%1 --tcp-bridge 127.0.0.1 %2")
+                   .arg(bridge)
+                   .arg(printPorts.lpd);
+        nic += QString(",guestfwd=tcp:10.0.2.4:631-cmd:%1 --tcp-bridge 127.0.0.1 %2")
+                   .arg(bridge)
+                   .arg(printPorts.ipp);
+        nic += QString(",guestfwd=tcp:10.0.2.4:9100-cmd:%1 --tcp-bridge 127.0.0.1 %2")
+                   .arg(bridge)
+                   .arg(printPorts.raw);
+      }
+      return nic;
+    }
+    if (netMode == QLatin1String("socket")) {
+      const QString sockMode = s("networkSocketMode").isEmpty() ? QStringLiteral("mcast") : s("networkSocketMode");
+      const QString endpoint = s("networkSocketEndpoint").isEmpty()
+                                   ? (sockMode == QLatin1String("mcast") ? QStringLiteral("230.0.0.1:1234")
+                                                                         : QStringLiteral("127.0.0.1:4444"))
+                                   : s("networkSocketEndpoint");
+      return QStringLiteral("socket,model=") + nicModel + macOpt + QStringLiteral(",") + sockMode + QStringLiteral("=") + opt(endpoint);
+    }
+    if (netMode == QLatin1String("bridged") && !s("networkInterface").isEmpty()) {
+#ifdef Q_OS_WIN
+      return QStringLiteral("tap,model=") + nicModel + QStringLiteral(",ifname=") + opt(s("networkInterface")) + macOpt;
+#else
+      return QStringLiteral("bridge,model=") + nicModel + QStringLiteral(",br=") + opt(s("networkInterface")) + macOpt;
+#endif
+    }
+    QString nic = QStringLiteral("user,model=") + nicModel + macOpt;
+    if (c["networkPortForwards"].isArray()) {
+      for (const auto &entry : c["networkPortForwards"].toArray()) {
+        const auto obj = entry.toObject();
+        const QString proto = obj["protocol"].toString("tcp").toLower();
+        const QString host = obj["hostAddress"].toString().trimmed().isEmpty()
+                                 ? QStringLiteral("127.0.0.1")
+                                 : obj["hostAddress"].toString().trimmed();
+        nic += QString(",hostfwd=%1:%2:%3-:%4")
+                   .arg(proto, host)
+                   .arg(obj["hostPort"].toInt())
+                   .arg(obj["guestPort"].toInt());
+      }
+    }
+    if (b("printingEnabled") && slirp && printPorts.active()) {
       const QString bridge = opt(printPorts.bridgePath);
       nic += QString(",guestfwd=tcp:10.0.2.4:515-cmd:%1 --tcp-bridge 127.0.0.1 %2")
                  .arg(bridge)
@@ -993,7 +1162,7 @@ QStringList qemuArguments(const Machine &m, int port,
     if (needsNdrvLoader)
       a << "-device" << "loader,addr=0x4000000,file=" + opt(r + "/ndrvloader")
         << "-prom-env" << "boot-command=init-program go";
-    const bool hasNic = b("networking") || b("printingEnabled");
+    const bool hasNic = nicModel == QLatin1String("sungem") && (b("networking") || b("printingEnabled"));
     if (b("tabletInput")) {
       QString tablet = "virtio-tablet-pci";
       // With ATI, Sungem and Tools present, automatic allocation puts the
@@ -1091,7 +1260,7 @@ QStringList qemuArguments(const Machine &m, int port,
       << dev + ",fsdev=share0,mount_tag=" + opt(tag);
   }
   a << "-nic" << buildNicArg();
-  if (legacy && (b("networking") || b("printingEnabled")))
+  if (nicModel == QLatin1String("rtl8139") && (b("networking") || b("printingEnabled")))
     a << "-global" << "rtl8139.romfile=" << "-global"
       << "rtl8139.tx-delay-ns=1000000";
   return a;

@@ -81,7 +81,15 @@ Every virtual machine stores its settings in `<Machine>.classic/config.json`. Al
 
 | JSON Key | Type | Default | Valid Values / Bounds (`sanitize` / `validate`) | Restart / Platform Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| `networking` | Bool | `true` | `true` enables SLIRP user-mode NIC (`dp83932`, `sungem`, or `rtl8139`); `false` disables NIC (or sets `,restrict=on` if printing is enabled). | Forced `false` on `powerMac7500`. Must stop VM to change. |
+| `networking` | Bool | `true` | `true` enables guest Ethernet networking using the configured `networkMode`; `false` disables NIC (or uses `user,restrict=on` when `printingEnabled` is `true`). | Forced `false` on `powerMac7500` and `pippin`. Must stop VM to change. |
+| `networkMode` | String? | `null` (`"user"`) | `"user"` (SLIRP NAT), `"bridged"` (host LAN via `vmnet` / OS bridge), `"shared"` (`vmnet` shared NAT), `"host"` (`vmnet` host-only), or `"socket"` (virtual LAN). | Bridged/`shared`/`host` on macOS use `ClassicMacNetHelper`; cleared on `powerMac7500`/`pippin`. |
+| `networkInterface` | String? | `null` | Host interface name for `"bridged"` mode (for example `"en0"`, `"br0"`, or Windows TAP adapter name). | Cleared when blank or on unsupported families. |
+| `networkSubnetCIDR` | String? | `null` | Optional IPv4 CIDR subnet for `"shared"` or `"host"` modes (for example `"192.168.64.1/24"`, prefix `/8–/30`). | Defaults to macOS `vmnet` automatic range when `null`. |
+| `networkMACAddress` | String? | `null` | Explicit unicast 6-octet MAC address (`"aa:bb:cc:dd:ee:ff"`), normalized lowercase. | `quadra800` requires Apple OUI prefix `08:00:07`. |
+| `networkNICModel` | String? | `null` (`"auto"`) | `"auto"`, `"sungem"`, `"rtl8139"`, `"ne2k_pci"`, `"pcnet"`, `"e1000"`, or `"dp83932"`. | `quadra800` accepts only `"auto"` / `"dp83932"`. |
+| `networkPortForwards` | Array? | `null` | Array of SLIRP forward rules `{ "protocol": "tcp"\|"udp", "hostAddress": "127.0.0.1", "hostPort": 18022, "guestPort": 22 }`. | Active in `"user"` SLIRP mode only (`hostfwd=...`). |
+| `networkSocketMode` | String? | `null` (`"mcast"`) | `"mcast"` (UDP multicast), `"listen"` (TCP server), or `"connect"` (TCP client) for `"socket"` mode. | Paired with `networkSocketEndpoint`. |
+| `networkSocketEndpoint` | String? | `null` | `host:port` endpoint for `"socket"` mode (defaults to `"230.0.0.1:1234"` for `"mcast"` or `"127.0.0.1:4444"` for TCP). | Cleared on `powerMac7500` and `pippin`. |
 | `sound` | Bool | `true` | `true` enables CoreAudio / PulseAudio / DirectSound audio; `false` passes `-audiodev none,id=snd0`. | Forced `false` on `powerMac7500`. Must stop VM to change. |
 | `printingEnabled` | Bool | `false` | `true` starts virtual LPD/IPP/RAW server (`515`/`631`/`9100`) forwarded to `10.0.2.4` and auto-provisions OS 9 printer on macOS. | Forced `false` on `powerMac7500`. Must stop VM to change. |
 | `printerName` | String? | `null` | `null` or `"pdf"` saves to **Printed PDFs**; any other non-blank string names a host print queue (`<= 256` chars on Qt). | Cleared on `powerMac7500` or when blank. |
@@ -162,6 +170,7 @@ All `CLASSICMAC_*` variables recognized by the application, emulators, and build
 | `CLASSICMAC_RUNTIME` | Windows/Linux (`machine.cpp`) | Overrides the bundled `runtime/` directory containing QEMU binaries and firmware. |
 | `CLASSICMAC_TEST_HOME` | Windows/Linux | Isolates `library.json`, `settings.json`, and download cache (`Downloads/`) for testing. |
 | `CLASSICMAC_TEST_DOCUMENTS` | Windows/Linux | Isolates the default `Documents/ClassicMac` bundle folder for testing. |
+| `CLASSICMAC_NETHELPER_SOCKET` | macOS | Overrides the UNIX domain socket path used to connect to `ClassicMacNetHelper` (defaults to `/var/run/com.classicmac.nethelper.sock`; used with `--socket --mock-loopback` testing). |
 | `CLASSICMAC_QUALIFY` | Windows/Linux | Marks an automated qualification run (disables first-run/update prompts). |
 | `CLASSICMAC_ORIG_LD_LIBRARY_PATH` / `CLASSICMAC_ORIG_QT_PLUGIN_PATH` | Linux AppImage | Restores original host library/Qt paths when spawning child QEMU processes. |
 | `UserDefaults: ClassicMacUseQEMUWindow` | macOS (`GuestWindow.swift`) | `defaults write com.classicmac.emulator ClassicMacUseQEMUWindow -bool true` uses QEMU's Cocoa window instead of Platinum's window. |
@@ -179,7 +188,7 @@ Used with an isolated `HOME` and `CFFIXED_USER_HOME` (see `docs/manual/scripts/c
 | `CLASSICMAC_UI_SNAPSHOTS=<folder>` | Enables automated UI tour mode, saves window PNGs (and `*-displays.json` / raw frames) into `<folder>`, and quits when finished. *(Also set `CLASSICMAC_UI_SNAPSHOT=1` or `CLASSICMAC_DISABLE_UPDATE_CHECK=1` to suppress update prompts.)* |
 | `CLASSICMAC_UI_TOUR=<steps>` | Comma-separated actions: `library`, `about`, `newmac`, `pippinwizard`, `pippinrom`, `icons`, `guestwindow`, `settings`, `checkpoints`, `update`, `paste`, `delete`, `media`, `shutdown`, `alert`, `start`, `collapse`, `stop`, `addicons`, `wait:<seconds>`, `shot:<prefix>`, `select:<index>`, `guest-size:<WxH>`, `guest-activate`. |
 | `CLASSICMAC_UI_STAY=1` | Keeps the app running after the tour instead of stopping VMs and terminating. |
-| `CLASSICMAC_UI_SETTINGS_PANE` | Pre-selects a Get Info tab: `general`, `display`, `controls` (`pippin`), `sharing`, or `printing`. |
+| `CLASSICMAC_UI_SETTINGS_PANE` | Pre-selects a Get Info tab: `general`, `display`, `controls` (`pippin`), `network`, `sharing`, or `printing`. |
 | `CLASSICMAC_UI_NEWMAC_FAMILY` | Pre-selects the **New Mac** machine family during snapshot tours (for example `powerMacG5` or `pippin`). |
 | `CLASSICMAC_UI_PIPPIN_WIZARD_STEP` | Pre-selects a step in the Pippin Setup Wizard during snapshot tours: `welcome`, `rom`, `game`, `controls`, or `ready`. |
 | `CLASSICMAC_UI_PASTE_SAMPLE` | Pre-fills the **Paste Text** dialog text box during snapshot tours. |
