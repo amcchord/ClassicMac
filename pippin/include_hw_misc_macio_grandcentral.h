@@ -89,6 +89,7 @@ struct GrandCentralState {
     uint8_t nvram_data[GC_NVRAM_SIZE];
     BlockBackend *nvram_blk;
     uint64_t frequency;
+    uint32_t cuda_idle_irq_ms;
 };
 
 #endif /* HW_MISC_MACIO_GRANDCENTRAL_H */

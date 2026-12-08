@@ -14,8 +14,9 @@
 #include "ui/input.h"
 #include "adb-internal.h"
 
-#define APPLEJACK_DEFAULT_HANDLER_ID 0x01
-#define APPLEJACK_HANDLER_ID         0x46
+#define APPLEJACK_DEFAULT_HANDLER_ID   0x01
+#define APPLEJACK_EXT_MOUSE_HANDLER_ID 0x04
+#define APPLEJACK_HANDLER_ID           0x46
 
 /*
  * AppleJack 18-bit internal button state (active high, matching AppleJack
@@ -55,6 +56,7 @@ struct ADBAppleJackState {
     bool buttons_changed;
     bool triggers_changed;
     bool has_mouse_data;
+    bool srq_enabled;
 };
 
 struct ADBAppleJackClass {
@@ -174,20 +176,29 @@ static int applejack_adb_request(ADBDevice *d, uint8_t *obuf,
             if (len != 3) {
                 return 0;
             }
-            if (buf[2] == ADB_CMD_SELF_TEST) {
+            switch (buf[2]) {
+            case ADB_CMD_SELF_TEST:
                 return 0;
-            }
-            if (buf[2] == ADB_CMD_CHANGE_ID_AND_ENABLE ||
-                buf[2] == ADB_CMD_CHANGE_ID ||
-                buf[2] == ADB_CMD_CHANGE_ID_AND_ACT) {
+            case ADB_CMD_CHANGE_ID_AND_ENABLE:
+                /* Set device address and SRQ enable; preserve handler ID. */
                 d->devaddr = buf[1] & 0x0F;
-                return 0;
-            }
-            d->devaddr = buf[1] & 0x0F;
-            if (buf[2] == APPLEJACK_HANDLER_ID ||
-                buf[2] == APPLEJACK_DEFAULT_HANDLER_ID ||
-                buf[2] == 0x02) {
+                s->srq_enabled = !!(buf[1] & 0x20);
+                break;
+            case ADB_CMD_CHANGE_ID:
+            case ADB_CMD_CHANGE_ID_AND_ACT:
+                /* Move to new address; preserve handler ID and SRQ enable. */
+                d->devaddr = buf[1] & 0x0F;
+                break;
+            case APPLEJACK_DEFAULT_HANDLER_ID:
+            case 0x02:
+            case APPLEJACK_EXT_MOUSE_HANDLER_ID:
+            case APPLEJACK_HANDLER_ID:
+                /* Switching handlers must never alter the ADB device address. */
                 d->handler = buf[2];
+                break;
+            default:
+                /* Ignore unsupported handler IDs. */
+                break;
             }
             break;
         default:
@@ -199,8 +210,19 @@ static int applejack_adb_request(ADBDevice *d, uint8_t *obuf,
         switch (reg) {
         case 0:
             return applejack_adb_poll(d, obuf);
+        case 1:
+            /* Extended Mouse Device ID: 300 cpi trackball, 2 primary buttons */
+            obuf[0] = 'a';
+            obuf[1] = 'p';
+            obuf[2] = 'p';
+            obuf[3] = 'l';
+            obuf[4] = 0x01;
+            obuf[5] = 0x2C;
+            obuf[6] = 0x02;
+            obuf[7] = 0x02;
+            return 8;
         case 3:
-            obuf[0] = (d->devaddr & 0x0F) | 0x20;
+            obuf[0] = (d->devaddr & 0x0F) | 0x40 | (s->srq_enabled ? 0x20 : 0x00);
             obuf[1] = d->handler;
             return 2;
         default:
@@ -229,6 +251,7 @@ static void adb_applejack_reset_hold(Object *obj, ResetType type)
     s->buttons_changed = false;
     s->triggers_changed = false;
     s->has_mouse_data = false;
+    s->srq_enabled = true;
 }
 
 static const QemuInputHandler applejack_mouse_handler = {
@@ -247,15 +270,18 @@ static void adb_applejack_realizefn(DeviceState *dev, Error **errp)
 
     d->devaddr = ADB_DEVID_MOUSE;
     d->handler = APPLEJACK_DEFAULT_HANDLER_ID;
+    s->srq_enabled = true;
     s->mouse_hs = qemu_input_handler_register(dev, &applejack_mouse_handler);
 }
 
 static void adb_applejack_initfn(Object *obj)
 {
+    ADBAppleJackState *s = ADB_APPLEJACK(obj);
     ADBDevice *d = ADB_DEVICE(obj);
 
     d->devaddr = ADB_DEVID_MOUSE;
     d->handler = APPLEJACK_DEFAULT_HANDLER_ID;
+    s->srq_enabled = true;
 }
 
 static void applejack_get_buttons_prop(Object *obj, Visitor *v,
@@ -300,8 +326,8 @@ static void applejack_set_buttons_prop(Object *obj, Visitor *v,
 
 static const VMStateDescription vmstate_adb_applejack = {
     .name = "adb_applejack",
-    .version_id = 3,
-    .minimum_version_id = 3,
+    .version_id = 4,
+    .minimum_version_id = 4,
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT(parent_obj, ADBAppleJackState, 0,
                        vmstate_adb_device, ADBDevice),
@@ -310,6 +336,7 @@ static const VMStateDescription vmstate_adb_applejack = {
         VMSTATE_BOOL_ARRAY(mouse_btns, ADBAppleJackState, 2),
         VMSTATE_BOOL_ARRAY(last_mouse_btns, ADBAppleJackState, 2),
         VMSTATE_UINT32(aj_buttons, ADBAppleJackState),
+        VMSTATE_BOOL(srq_enabled, ADBAppleJackState),
         VMSTATE_END_OF_LIST()
     }
 };

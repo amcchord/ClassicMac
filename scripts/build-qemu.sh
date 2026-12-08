@@ -832,6 +832,8 @@ fi
   "$QEMU_PPC_BIN" "$QEMU_DIR/pc-bios" || die "ClassicMac display backend test failed"
 "$PYTHON_BIN" "$DISPLAY_DIR/tests/test_quadra_frame.py" \
   "$QEMU_BIN" || die "Quadra shared display pixel test failed"
+"$PYTHON_BIN" "$PIPPIN_DIR/tests/test_pippin_hw.py" \
+  "$QEMU_PPC_BIN" || die "Pippin hardware test failed"
 for via in mos6522-cuda mos6522-pmu; do
   VIA_HELP="$("$QEMU_PPC_BIN" -device "$via,help" 2>&1 || true)"
   for property in coherent-timers t2-hold x-t2-hold-quiet-us x-t2-hold-max-us; do
@@ -849,6 +851,11 @@ for property in sync-sr-hold sr-int-on-access; do
   printf '%s\n' "$CUDA_HELP" | grep -Eq "^ *$property=.*default: on" || \
     die "cuda property $property missing or not on by default"
 done
+printf '%s\n' "$CUDA_HELP" | grep -Eq "^ *adb-reply-cmd=.*default: off" || \
+  die "cuda property adb-reply-cmd missing or not off by default"
+GC_HELP="$("$QEMU_PPC_BIN" -device grandcentral,help 2>&1 || true)"
+printf '%s\n' "$GC_HELP" | grep -Eq "^ *cuda-idle-irq-ms=.*default: 50" || \
+  die "grandcentral property cuda-idle-irq-ms missing or not 50 by default"
 printf '    OK  Cuda sync handshake hold and shift interrupt on access (ppc)\n'
 MACIO_IDE_HELP="$("$QEMU_PPC_BIN" -device macio-ide,help 2>&1 || true)"
 if printf '%s\n' "$MACIO_IDE_HELP" | grep -q "dma-completion-delay-ns"; then
