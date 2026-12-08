@@ -154,7 +154,7 @@ enum CLILauncher {
            !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return v
         }
-        return "5.3.0"
+        return "5.4.0"
     }
 
     static func canonicalFamily(for raw: String) -> MachineFamily? {

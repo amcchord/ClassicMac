@@ -1,5 +1,17 @@
 # Changelog
 
+## 5.4.0 — Bridged Networking, Live Optical Disc Eject & Pippin Stability (2026-12-08)
+
+### Added & Improved
+
+- **Bridged Networking, VMnet Helper & Advanced Network Modes (`#50`, `#54`, macOS, Windows, Linux):**
+  - Adds **Bridged Ethernet** (`vmnet` on macOS via bundled `ClassicMacNetHelper` LaunchDaemon helper + `CVMNetInfo`, TAP/bridge on Linux and Windows), **VMnet Shared / Host-Only**, **Virtual LAN (`socket`)** UDP multicast and TCP listen/connect, customizable guest NIC model (`sungem`, `ne2k_pci`, `rtl8139`, `dp83932`) and MAC address, and **SLIRP TCP/UDP host port forwarding** rules.
+  - Adds cross-platform **Get Info → Network** configuration UI (`NetworkConfig.swift`, `SettingsDialog.swift`, `native/src/app.cpp`, `native/src/machine.cpp`) plus unit and qualification checks (`NetworkTests.swift`, `native/src/qualification.cpp`).
+- **Live Optical Disc Eject & Hot-Swap Without Reboot (`#49`, `#53`, macOS, Windows, Linux):**
+  - Adds live QMP `blockdev-open-tray` / `blockdev-remove-medium` / `blockdev-insert-medium` / `blockdev-close-tray` (`monitor/media-control.patch`) and `DEVICE_TRAY_MOVED` event tracking (`MediaController.swift`, `QMPEventMonitor.swift`, `MediaDrawerView.swift`, `native/src/engine.cpp`, `native/src/app.cpp`) for CD-ROM and DVD-ROM drives across Power Mac G3/G4, Power Mac G4 OS X, Power Mac G5, Quadra 800, and Apple / Bandai Pippin without restarting the guest.
+- **Apple / Bandai Pippin Input & IRQ Stability (`#51`, `#52`, macOS, Windows, Linux):**
+  - Fixes CUDA ADB reply command-byte echoing (`adb-reply-cmd`), separates AppleJack `LISTEN R3` handler switches from device-address relocation (`hw_input_adb-applejack.c`), adds Extended Mouse `0x04` and 8-byte `TALK R1` support, fixes GrandCentral PIC interrupt latching in native/68k modes (`hw_misc_macio_grandcentral.c`), and enables `cuda-idle-irq-ms=50` idle timer ticks (`pippin/tests/test_pippin_hw.py`).
+
 ## 5.3.0 — Command-Line Game Launching & Frontend Support (2026-11-29)
 
 ### Added

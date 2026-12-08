@@ -21,7 +21,7 @@
 ---
 
 <p align="center">
-  <img src="docs/screenshots/platinum/running-ati.png" width="720" alt="ClassicMac 5.3.0 in the Apple Platinum appearance, with Mac OS 9.2.2 Mega Deluxe running on the emulated ATI Radeon">
+  <img src="docs/screenshots/platinum/running-ati.png" width="720" alt="ClassicMac 5.4.0 in the Apple Platinum appearance, with Mac OS 9.2.2 Mega Deluxe running on the emulated ATI Radeon">
 </p>
 
 <p align="center">
@@ -29,15 +29,15 @@
   <img src="docs/screenshots/powermacg4-macos92.png" width="410" alt="Mac OS 9.2.2 Mega Deluxe on the emulated Power Mac G4">
 </p>
 
-## Download ClassicMac 5.3.0
+## Download ClassicMac 5.4.0
 
 | System | Download | Requirements |
 | --- | --- | --- |
-| Windows | [Portable EXE](https://github.com/amcchord/ClassicMac/releases/download/v5.3.0/ClassicMac-5.3.0-windows-x64.exe) | Windows 11 x64; unsigned. |
-| macOS | [DMG](https://github.com/amcchord/ClassicMac/releases/download/v5.3.0/ClassicMac-5.3.0.dmg) · [ZIP](https://github.com/amcchord/ClassicMac/releases/download/v5.3.0/ClassicMac-5.3.0.zip) | Apple Silicon, macOS 15+; signed and notarized. |
-| Linux | [AppImage](https://github.com/amcchord/ClassicMac/releases/download/v5.3.0/ClassicMac-5.3.0-linux-x64.AppImage) | x64, glibc 2.39+ and a desktop. |
+| Windows | [Portable EXE](https://github.com/amcchord/ClassicMac/releases/download/v5.4.0/ClassicMac-5.4.0-windows-x64.exe) | Windows 11 x64; unsigned. |
+| macOS | [DMG](https://github.com/amcchord/ClassicMac/releases/download/v5.4.0/ClassicMac-5.4.0.dmg) · [ZIP](https://github.com/amcchord/ClassicMac/releases/download/v5.4.0/ClassicMac-5.4.0.zip) | Apple Silicon, macOS 15+; signed and notarized. |
+| Linux | [AppImage](https://github.com/amcchord/ClassicMac/releases/download/v5.4.0/ClassicMac-5.4.0-linux-x64.AppImage) | x64, glibc 2.39+ and a desktop. |
 
-[Release notes, checksums and engine sources](https://github.com/amcchord/ClassicMac/releases/tag/v5.3.0).
+[Release notes, checksums and engine sources](https://github.com/amcchord/ClassicMac/releases/tag/v5.4.0).
 Windows runs directly. Drag the Mac app to Applications. On Linux, mark the
 AppImage executable; use `--appimage-extract-and-run` if FUSE is unavailable.
 
@@ -50,12 +50,26 @@ ClassicMac is a sister project to **[RetroBoot](https://github.com/amcchord/Retr
 
 ## User Manual & Complete Documentation
 
-See the full **[ClassicMac 5.3 User Manual](docs/manual/README.md)** (13 chapters with architecture diagrams, configuration schemas, and screenshots):
+See the full **[ClassicMac 5.4 User Manual](docs/manual/README.md)** (13 chapters with architecture diagrams, configuration schemas, and screenshots):
 
 - **Getting started & requirements:** [System Requirements](docs/manual/01-system-requirements.md) · [Architecture & How It Works](docs/manual/02-architecture-how-it-works.md) · [Installation & First Run](docs/manual/03-installation-and-first-run.md)
 - **Operating systems & consoles:** [Mac OS Library & Editions](docs/manual/04-mac-os-library-and-editions.md) · [Creating Custom Macs & Manual OS Installs](docs/manual/05-installing-your-own-mac-os.md) · [Everyday Use & Input](docs/manual/06-everyday-use-and-input.md) · [Apple / Bandai Pippin Support](docs/manual/13-apple-bandai-pippin.md)
 - **Devices & I/O:** [Display, 3D Graphics & Sound](docs/manual/07-display-3d-graphics-and-sound.md) · [Media Drawer, Tools CD & Shared Folders](docs/manual/08-media-tools-and-sharing.md) · [Networking & Virtual Printing](docs/manual/09-networking-and-virtual-printing.md)
 - **Hosting & reference:** [Creating & Serving Custom Images](docs/manual/10-creating-and-serving-images.md) · [Checkpoints, Updates & Troubleshooting](docs/manual/11-checkpoints-updates-and-troubleshooting.md) · [Configuration, Bundles & CLI Reference](docs/manual/12-configuration-and-cli-reference.md)
+
+## New in ClassicMac 5.4.0
+
+- **Bridged Networking, VMnet Helper & Advanced Network Modes (macOS, Windows, Linux, `#50`, `#54`):** Connect emulated Macs to your physical LAN via **Bridged Ethernet** (`vmnet` via `ClassicMacNetHelper` on macOS, TAP/bridge on Linux/Windows), **VMnet Shared / Host-Only**, or **Virtual LAN (`socket`)** UDP multicast / TCP links, customize the guest NIC model (`sungem`, `ne2k_pci`, `rtl8139`, `dp83932`) and MAC address, and configure **SLIRP TCP/UDP port forwarding** in **Get Info → Network**.
+- **Live Optical Disc Eject & Hot-Swap Without Reboot (macOS, Windows, Linux, `#49`, `#53`):** Eject, swap, and insert `.iso` / CD / DVD images on the fly via the **Media Drawer** across Power Mac G3/G4, Power Mac G4 OS X, Power Mac G5, Quadra 800, and Apple / Bandai Pippin without rebooting the guest OS.
+- **Apple / Bandai Pippin Input & IRQ Stability (`#51`, `#52`):** Fixes CUDA ADB command echoing, AppleJack `LISTEN R3` handler switching vs. address relocation, GrandCentral PIC interrupt latching, and CUDA idle IRQ ticks.
+
+## Download ClassicMac 5.3.0 (previous)
+
+| System | Download | Requirements |
+| --- | --- | --- |
+| Windows | [Portable EXE](https://github.com/amcchord/ClassicMac/releases/download/v5.3.0/ClassicMac-5.3.0-windows-x64.exe) | Windows 11 x64; unsigned. |
+| macOS | [DMG](https://github.com/amcchord/ClassicMac/releases/download/v5.3.0/ClassicMac-5.3.0.dmg) · [ZIP](https://github.com/amcchord/ClassicMac/releases/download/v5.3.0/ClassicMac-5.3.0.zip) | Apple Silicon, macOS 15+; signed and notarized. |
+| Linux | [AppImage](https://github.com/amcchord/ClassicMac/releases/download/v5.3.0/ClassicMac-5.3.0-linux-x64.AppImage) | x64, glibc 2.39+ and a desktop. |
 
 ## New in ClassicMac 5.3.0
 
@@ -414,16 +428,16 @@ See the [desktop build and platform support guide](desktop/README.md).
   and lets you add more collections from your own copies.
 
 <p align="center">
-  <img src="docs/screenshots/platinum/guest-window.png" width="720" alt="Mac OS 9.2.2 Mega Deluxe in ClassicMac 5.3.0's Platinum window with the toolbar along the bottom">
+  <img src="docs/screenshots/platinum/guest-window.png" width="720" alt="Mac OS 9.2.2 Mega Deluxe in ClassicMac 5.4.0's Platinum window with the toolbar along the bottom">
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/platinum/main-window.png" width="410" alt="ClassicMac 5.3.0 Home window with Apple Platinum chrome">
-  <img src="docs/screenshots/manual/guest-osx-tiger.png" width="410" alt="Mac OS X 10.4.11 Tiger running inside ClassicMac 5.3.0">
+  <img src="docs/screenshots/platinum/main-window.png" width="410" alt="ClassicMac 5.4.0 Home window with Apple Platinum chrome">
+  <img src="docs/screenshots/manual/guest-osx-tiger.png" width="410" alt="Mac OS X 10.4.11 Tiger running inside ClassicMac 5.4.0">
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/pippin-super-marathon.png" width="410" alt="Super Marathon running on the emulated Apple / Bandai Pippin in ClassicMac 5.3.0">
+  <img src="docs/screenshots/pippin-super-marathon.png" width="410" alt="Super Marathon running on the emulated Apple / Bandai Pippin in ClassicMac 5.4.0">
   <img src="docs/screenshots/manual/pippin-get-info-controls.png" width="410" alt="Pippin Get Info Controls pane for keyboard and game controller mapping">
 </p>
 
