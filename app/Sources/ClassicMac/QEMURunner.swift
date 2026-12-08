@@ -543,12 +543,18 @@ final class QEMUManager: ObservableObject {
         }
         runningIDs.insert(config.id)
 
-        // The QEMU families report shutdown/restart intent over QMP (see
-        // relaunchReasons above); watch the event stream for this run.
+        // The QEMU families report shutdown/restart intent and media tray
+        // transitions over QMP; watch the event stream for this run.
         if config.machineFamily != .powerMac7500 {
             let monitor = QMPEventMonitor(
                 socketPath: QEMUManager.qmpSocketURL(for: config.id).path
             )
+            let vmID = config.id
+            monitor.onTrayMoved = { _, _ in
+                Task { @MainActor in
+                    await MediaController.shared.refresh(vmID, running: true)
+                }
+            }
             monitor.start()
             qmpMonitors[config.id] = monitor
         }
@@ -609,6 +615,10 @@ final class QEMUManager: ObservableObject {
     }
 
     // MARK: Machine display
+
+    func qmpMonitor(for id: UUID) -> QMPEventMonitor? {
+        qmpMonitors[id]
+    }
 
     // Opens the optional VNC viewer or brings the native Cocoa window forward.
     func activate(_ id: UUID) {

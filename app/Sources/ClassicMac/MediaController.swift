@@ -2,8 +2,9 @@ import AppKit
 import SwiftUI
 import PlatinumKit
 
-// The same three drive identities are used by the launcher, native menu, and
-// HMP bridge. Never expose arbitrary monitor commands through the media UI.
+// The same three drive identities are used by the launcher, native menu, QMP
+// block layer, and HMP bridge. Never expose arbitrary monitor commands through
+// the media UI.
 enum MediaDevice: String, Codable, CaseIterable {
     case disc = "cd0", tools = "tools0", floppy = "fd0"
 
@@ -46,6 +47,45 @@ struct MediaDriveState: Decodable, Equatable {
     let device: MediaDevice
     let path: String?
     let inserted: Bool
+    let removable: Bool
+    let locked: Bool
+    let trayOpen: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case device, path, inserted, removable, locked, trayOpen
+    }
+
+    init(
+        device: MediaDevice,
+        path: String?,
+        inserted: Bool,
+        removable: Bool = true,
+        locked: Bool = false,
+        trayOpen: Bool = false
+    ) {
+        self.device = device
+        self.path = path
+        self.inserted = inserted
+        self.removable = removable
+        self.locked = locked
+        self.trayOpen = trayOpen
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        device = try c.decode(MediaDevice.self, forKey: .device)
+        path = try c.decodeIfPresent(String.self, forKey: .path)
+        inserted = try c.decode(Bool.self, forKey: .inserted)
+        removable = try c.decodeIfPresent(Bool.self, forKey: .removable) ?? true
+        locked = try c.decodeIfPresent(Bool.self, forKey: .locked) ?? false
+        trayOpen = try c.decodeIfPresent(Bool.self, forKey: .trayOpen) ?? false
+    }
+}
+
+struct PendingForceMediaChange: Equatable {
+    let device: MediaDevice
+    let path: String?
+    let config: VMConfig
 }
 
 struct MediaSnapshot: Decodable, Equatable {
@@ -66,6 +106,64 @@ struct MediaSnapshot: Decodable, Equatable {
         }
         if let error = snapshot.error { throw MediaError(error) }
         return snapshot
+    }
+
+    static func parseQMPBlockList(_ raw: Any, family: MachineFamily? = nil) throws -> Self {
+        guard let entries = raw as? [[String: Any]] else {
+            throw MediaError("The Mac's media controls aren't responding. Wait for startup to finish, or shut down the Mac to change its media.")
+        }
+
+        let virtioTools = entries.contains { entry in
+            let inserted = entry["inserted"] as? [String: Any]
+            return inserted?["node-name"] as? String == "classicmac-tools"
+        }
+
+        var drives: [MediaDriveState] = []
+        for entry in entries {
+            let insertedInfo = entry["inserted"] as? [String: Any]
+            let nodeName = insertedInfo?["node-name"] as? String
+            let rawDevice = entry["device"] as? String ?? ""
+
+            if virtioTools && rawDevice == "tools0" {
+                continue
+            }
+
+            if nodeName == "classicmac-tools" {
+                drives.append(
+                    MediaDriveState(
+                        device: .tools,
+                        path: insertedInfo?["file"] as? String,
+                        inserted: insertedInfo != nil,
+                        removable: false,
+                        locked: false,
+                        trayOpen: false
+                    )
+                )
+                continue
+            }
+
+            guard let device = MediaDevice(rawValue: rawDevice) else { continue }
+            let rawRemovable = entry["removable"] as? Bool ?? false
+            // On Power Mac G4, ClassicMac Tools is delivered as a startup Virtio
+            // volume; any empty IDE `tools0` placeholder is kept inactive.
+            let removable = (family == .powerMacG4 && device == .tools) ? false : rawRemovable
+            drives.append(
+                MediaDriveState(
+                    device: device,
+                    path: insertedInfo?["file"] as? String,
+                    inserted: insertedInfo != nil,
+                    removable: removable,
+                    locked: entry["locked"] as? Bool ?? false,
+                    trayOpen: entry["tray_open"] as? Bool ?? false
+                )
+            )
+        }
+
+        return MediaSnapshot(
+            drives: drives,
+            liveChanges: drives.contains { $0.removable },
+            error: nil
+        )
     }
 }
 
@@ -144,6 +242,7 @@ final class MediaController: NSObject, ObservableObject, NSWindowDelegate {
     @Published private(set) var busyIDs: Set<UUID> = []
     @Published private(set) var messages: [UUID: String] = [:]
     @Published private(set) var errors: [UUID: String] = [:]
+    @Published private(set) var pendingForceChanges: [UUID: PendingForceMediaChange] = [:]
     private(set) var resolvedPaths: [UUID: String?] = [:]
     private var refreshingIDs: Set<UUID> = []
     private var windows: [UUID: NSWindow] = [:]
@@ -153,6 +252,15 @@ final class MediaController: NSObject, ObservableObject, NSWindowDelegate {
     init(recents: MediaRecents? = nil) {
         recentMedia = recents ?? .shared
         super.init()
+    }
+
+    nonisolated static func supportsLiveControl(for family: MachineFamily) -> Bool {
+        family != .powerMac7500
+    }
+
+    func clearPendingForce(for id: UUID) {
+        pendingForceChanges.removeValue(forKey: id)
+        errors[id] = nil
     }
 
     func startListening() {
@@ -193,15 +301,54 @@ final class MediaController: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func refresh(_ id: UUID, running: Bool) async {
-        guard running else { snapshots[id] = nil; return }
+        guard running else {
+            snapshots[id] = nil
+            pendingForceChanges[id] = nil
+            return
+        }
         guard !refreshingIDs.contains(id), !busyIDs.contains(id) else { return }
+        let family = VMStore.shared.vms.first(where: { $0.id == id })?.machineFamily
+        if let family, !Self.supportsLiveControl(for: family) {
+            snapshots[id] = nil
+            return
+        }
         refreshingIDs.insert(id)
         defer { refreshingIDs.remove(id) }
-        do { snapshots[id] = try await request("classicmac-media status", id: id) }
-        catch { snapshots[id] = nil }
+        do {
+            let latest = try await fetchSnapshot(id: id, family: family)
+            snapshots[id] = latest
+            if let pending = pendingForceChanges[id],
+               let drive = latest[pending.device],
+               !drive.inserted || !drive.locked || drive.trayOpen {
+                pendingForceChanges[id] = nil
+                errors[id] = nil
+            }
+        } catch {
+            snapshots[id] = nil
+        }
     }
 
-    private func request(_ command: String, id: UUID) async throws -> MediaSnapshot {
+    private func fetchSnapshot(id: UUID, family: MachineFamily?) async throws -> MediaSnapshot {
+        if let monitor = QEMUManager.shared.qmpMonitor(for: id) {
+            return try await Task.detached(priority: .userInitiated) {
+                let blockList = try monitor.execute("query-block")
+                return try MediaSnapshot.parseQMPBlockList(blockList, family: family)
+            }.value
+        }
+        return try await requestHMP("classicmac-media status", id: id)
+    }
+
+    private func executeQMP(
+        _ command: String,
+        arguments: [String: Any]? = nil,
+        monitor: QMPEventMonitor
+    ) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            _ = try monitor.execute(command, arguments: arguments)
+        }.value
+    }
+
+    private func requestHMP(_ command: String, id: UUID) async throws -> MediaSnapshot {
         let socketPath = QEMUManager.monitorSocketURL(for: id).path
         return try await Task.detached(priority: .userInitiated) {
             try MediaSnapshot.parse(HMPClient.command(command, socketPath: socketPath))
@@ -209,11 +356,21 @@ final class MediaController: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     // Configuration writes happen only after a live operation is confirmed.
-    // Power Macs stage settings only: OS 9 does not reliably notice IDE swaps.
-    func change(_ device: MediaDevice, path: String?, config: VMConfig, running: Bool, paused: Bool) async -> Bool {
+    // Removable drives (SCSI/IDE optical discs and Quadra's removable Virtio
+    // floppy) apply immediately while running; startup-only Virtio disks
+    // (such as Power Mac G4 Tools) stage changes for the next startup.
+    func change(
+        _ device: MediaDevice,
+        path: String?,
+        config: VMConfig,
+        running: Bool,
+        paused: Bool,
+        force: Bool = false
+    ) async -> Bool {
         let id = config.id
         guard !busyIDs.contains(id) else { return false }
         busyIDs.insert(id)
+        pendingForceChanges[id] = nil
         errors[id] = nil
         messages[id] = nil
         defer { busyIDs.remove(id) }
@@ -236,41 +393,162 @@ final class MediaController: NSObject, ObservableObject, NSWindowDelegate {
                     }
                 }
             }
-            if running && config.machineFamily == .quadra800 {
-                guard !paused else { throw MediaError("Resume the Mac before changing its media so it can safely finish disk activity.") }
-                let current = try await request("classicmac-media status", id: id)
-                guard current.liveChanges, current[device] != nil else { throw MediaError("This drive does not support changes while the Mac is running. Shut down the Mac first.") }
-                // The writable floppy must finish its guest-side eject before
-                // insertion. Never force-replace a mounted writable image.
-                if device == .floppy, current[device]?.inserted == true, resolvedPath != nil {
-                    throw MediaError("Eject the floppy disk first, then insert the replacement after the Mac finishes using it.")
+
+            let canTryLive = running &&
+                Self.supportsLiveControl(for: config.machineFamily) &&
+                !(config.machineFamily == .powerMacG4 && device == .tools)
+
+            if canTryLive {
+                guard !paused else {
+                    throw MediaError("Resume the Mac before changing its media so it can safely finish disk activity.")
                 }
-                var result = try await request(MediaCommand.change(device, path: resolvedPath), id: id)
-                if device == .floppy && resolvedPath == nil {
-                    messages[id] = "Waiting for the Mac to finish using the floppy disk…"
-                    let deadline = Date().addingTimeInterval(12)
-                    while result[device]?.inserted == true && Date() < deadline {
-                        guard QEMUManager.shared.isRunning(id), !QEMUManager.shared.isPaused(id) else {
-                            throw MediaError("The Mac stopped or paused before the floppy eject finished. Check the disk after resuming.")
+                let current = try await fetchSnapshot(id: id, family: config.machineFamily)
+                let currentDrive = current[device]
+                let driveIsLive = currentDrive?.removable == true
+
+                if driveIsLive, let currentDrive {
+                    let monitor = QEMUManager.shared.qmpMonitor(for: id)
+                    var result = current
+
+                    if device == .floppy {
+                        // The writable floppy must finish its guest-side eject
+                        // before insertion. Never force-replace a mounted image.
+                        if currentDrive.inserted && resolvedPath != nil {
+                            throw MediaError("Eject the floppy disk first, then insert the replacement after the Mac finishes using it.")
                         }
-                        try await Task.sleep(nanoseconds: 250_000_000)
-                        result = try await request("classicmac-media status", id: id)
+                        if resolvedPath == nil {
+                            if currentDrive.inserted {
+                                if let monitor {
+                                    try await executeQMP(
+                                        "blockdev-open-tray",
+                                        arguments: ["device": device.rawValue, "force": false],
+                                        monitor: monitor
+                                    )
+                                } else {
+                                    _ = try await requestHMP(MediaCommand.change(device, path: nil), id: id)
+                                }
+                                messages[id] = "Waiting for the Mac to finish using the floppy disk…"
+                                let deadline = Date().addingTimeInterval(12)
+                                result = try await fetchSnapshot(id: id, family: config.machineFamily)
+                                while result[device]?.inserted == true && Date() < deadline {
+                                    guard QEMUManager.shared.isRunning(id), !QEMUManager.shared.isPaused(id) else {
+                                        throw MediaError("The Mac stopped or paused before the floppy eject finished. Check the disk after resuming.")
+                                    }
+                                    try await Task.sleep(nanoseconds: 250_000_000)
+                                    result = try await fetchSnapshot(id: id, family: config.machineFamily)
+                                }
+                            }
+                        } else if let resolvedPath {
+                            if let monitor {
+                                try await executeQMP(
+                                    "blockdev-change-medium",
+                                    arguments: [
+                                        "device": device.rawValue,
+                                        "filename": resolvedPath,
+                                        "format": "raw",
+                                        "force": false,
+                                        "read-only-mode": "read-write",
+                                    ],
+                                    monitor: monitor
+                                )
+                                result = try await fetchSnapshot(id: id, family: config.machineFamily)
+                            } else {
+                                result = try await requestHMP(MediaCommand.change(device, path: resolvedPath), id: id)
+                            }
+                        }
+                    } else {
+                        // Optical media (cd0 on all QEMU families; tools0 on Quadra 800).
+                        var latestDrive = currentDrive
+                        if !force && latestDrive.inserted && latestDrive.locked && !latestDrive.trayOpen {
+                            if let monitor {
+                                try? await executeQMP(
+                                    "blockdev-open-tray",
+                                    arguments: ["device": device.rawValue, "force": false],
+                                    monitor: monitor
+                                )
+                                for _ in 0..<4 {
+                                    try await Task.sleep(nanoseconds: 250_000_000)
+                                    let polled = try await fetchSnapshot(id: id, family: config.machineFamily)
+                                    result = polled
+                                    if let d = polled[device] {
+                                        latestDrive = d
+                                        if !d.inserted || !d.locked || d.trayOpen { break }
+                                    }
+                                }
+                            }
+                            if latestDrive.inserted && latestDrive.locked && !latestDrive.trayOpen {
+                                pendingForceChanges[id] = PendingForceMediaChange(
+                                    device: device,
+                                    path: resolvedPath,
+                                    config: config
+                                )
+                                if resolvedPath == nil {
+                                    throw MediaError("Mac OS is currently using this disc. Eject it from the Mac desktop (drag to Trash or press \u{2318}Y / \u{2318}E) for a clean unmount, or choose Force Eject.")
+                                } else {
+                                    throw MediaError("Mac OS is currently using the current disc. Eject it from the Mac desktop first so the replacement mounts automatically, or choose Force Replace.")
+                                }
+                            }
+                        }
+
+                        if let monitor {
+                            if let resolvedPath {
+                                try await executeQMP(
+                                    "blockdev-change-medium",
+                                    arguments: [
+                                        "device": device.rawValue,
+                                        "filename": resolvedPath,
+                                        "format": "raw",
+                                        "force": force || !latestDrive.locked || latestDrive.trayOpen,
+                                        "read-only-mode": "read-only",
+                                    ],
+                                    monitor: monitor
+                                )
+                            } else if latestDrive.inserted {
+                                try await executeQMP(
+                                    "eject",
+                                    arguments: [
+                                        "device": device.rawValue,
+                                        "force": force || !latestDrive.locked || latestDrive.trayOpen,
+                                    ],
+                                    monitor: monitor
+                                )
+                            }
+                            result = try await fetchSnapshot(id: id, family: config.machineFamily)
+                        } else {
+                            result = try await requestHMP(MediaCommand.change(device, path: resolvedPath), id: id)
+                        }
                     }
-                }
-                snapshots[id] = result
-                guard let drive = result[device], drive.inserted == (resolvedPath != nil), resolvedPath == nil || drive.path == resolvedPath else {
-                    throw MediaError(device == .floppy ? "The Mac is still using the floppy. Eject it from the Mac desktop, then try again. Nothing was forced out." : "The media change could not be confirmed. Wait a moment, then try again.")
-                }
-                if resolvedPath == nil {
-                    messages[id] = "\(device.label) ejected."
-                } else if device == .floppy {
-                    messages[id] = "Floppy disk inserted."
+
+                    snapshots[id] = result
+                    guard let drive = result[device],
+                          drive.inserted == (resolvedPath != nil),
+                          resolvedPath == nil || drive.path == resolvedPath else {
+                        throw MediaError(
+                            device == .floppy
+                                ? "The Mac is still using the floppy. Eject it from the Mac desktop, then try again. Nothing was forced out."
+                                : "The media change could not be confirmed. Wait a moment, then try again."
+                        )
+                    }
+                    if resolvedPath == nil {
+                        messages[id] = force
+                            ? "\(device.label) force-ejected."
+                            : "\(device.label) ejected."
+                    } else if device == .floppy {
+                        messages[id] = "Floppy disk inserted."
+                    } else if config.machineFamily == .quadra800 {
+                        messages[id] = "\(device.label) inserted in its drive. If it does not appear in Mac OS, restart the Mac."
+                    } else if force {
+                        messages[id] = "\(device.label) replaced. If a previous disc icon remains in Mac OS, eject it from the desktop."
+                    } else {
+                        messages[id] = "\(device.label) inserted."
+                    }
                 } else {
-                    messages[id] = "\(device.label) inserted in its drive. If it does not appear in Mac OS, restart the Mac."
+                    messages[id] = "Saved for the next startup. Shut down and start the Mac to apply this change."
                 }
             } else {
                 messages[id] = running ? "Saved for the next startup. Shut down and start the Mac to apply this change." : "Media saved."
             }
+
             let latest = VMStore.shared.vms.first(where: { $0.id == id }) ?? config
             var updated = device.setting(path: resolvedPath, in: latest)
             if updated.machineFamily == .pippin && device == .disc {

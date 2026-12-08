@@ -9,20 +9,11 @@ with the next startup choice and recent images.
 ## Behavior
 
 - When shut down, changes save directly to the machine's configuration.
-- On a running Power Mac, changes are saved for the next startup. The drawer
-  separately shows the image currently attached and the next startup image.
-  Mac OS 9 does not reliably notice IDE swaps, so the app never claims those
-  changes have appeared in the guest. Tools is a startup-mounted Virtio disk.
-- On a running Quadra, the drawer reads actual drive state before each change
-  and confirms it afterward. Disc/Tools changes confirm host drive insertion;
-  whether Mac OS mounts a new CD also depends on its guest driver. The drawer
-  explains that a restart may be needed if a disc does not appear in Mac OS.
-  Floppy insertion is disabled until the current writable disk is
-  ejected. Eject requests the classicvirtio guest flush/eject handshake and
-  polls for completion for up to twelve seconds, with an actionable error if
-  the Mac is still busy. It never force-ejects or force-replaces a floppy.
-- Live operations are disabled while paused or when status is unavailable.
-  Power Mac next-startup settings may still be edited while paused.
+- On all running QEMU-backed machines (`Quadra 800`, `Power Mac G4`, `Mac OS X`, `Power Mac G5`, and `Apple Pippin`), the drawer reads actual drive state via QMP `query-block` (with HMP `classicmac-media` fallback) and listens for `DEVICE_TRAY_MOVED` guest tray events.
+- **Optical discs (`cd0`, and Quadra `tools0`):** Changes apply live without rebooting via QMP `eject` / `blockdev-change-medium`. When Mac OS has the optical tray locked (`locked: true`), the drawer first sends `blockdev-open-tray(force: false)` and waits briefly; if Mac OS still holds the disc open, it offers a safe error advising a desktop eject (`⌘Y` / `⌘E` / Trash) alongside an explicit **Force Eject** or **Force Replace** action. Inserting a disc when empty or tray-open mounts cleanly in Mac OS 9 and Mac OS X Finder without rebooting.
+- **Power Mac G4 ClassicMac Tools (`tools0`):** Delivered via read-only Virtio (`classicmac-tools`) when not booting from an installer CD; changes to `toolsCDInserted` stage for the next startup while any empty IDE `tools0` placeholder stays inactive. Similarly, the G3 8.5/8.6 Virtio-only profile (`useVirtioDisk: true` without `cd0`) stages CD changes if no IDE `cd0` tray exists.
+- **Quadra 800 Floppy (`fd0`):** Insertion is disabled until the current writable floppy is ejected. Eject requests the `classicvirtio` guest flush/eject handshake via `blockdev-open-tray(force: false)` and polls for completion for up to twelve seconds, returning an actionable error if the Mac is still busy. It never force-ejects or force-replaces a floppy.
+- Live operations are disabled while paused or when status is unavailable. Staged settings (`bootFromCD`, `bootFromFloppy`, and Power Mac G4 `toolsCDInserted`) remain editable while paused.
 - A guest-side eject can leave the saved next-startup image unchanged; both
   states are shown explicitly when different.
 - Choosing a game disc does not change the startup device. Ejecting the selected
@@ -55,11 +46,17 @@ boot-clock HMP patches. The latter modifies `hmp-commands.hx`,
 build script's reset list. The integration owner registers both patches.
 
 `classicmac-media status` returns a single `CLASSICMAC_MEDIA` JSON line with
-`liveChanges` and `drives`. The other commands are `insert <drive> <filename>`
-and `eject <drive>`. Only `cd0`, `tools0`, and `fd0` are accepted; runtime writes
-are rejected unless the Quadra's floppy backend is present and the guest is
-running. Paths use HMP quoting, and the app rejects control characters. Errors
-are returned in the JSON result, never mistaken for a successful transaction.
+`liveChanges` and `drives` (including `removable`, `locked`, and `trayOpen`
+flags). The other commands are `insert <drive> <filename>` and
+`eject <drive>`. Only `cd0`, `tools0`, and `fd0` are accepted; runtime writes
+are gated by `blk_dev_has_removable_media(blk)` and require the VM to be
+running (`runstate_is_running()`). On the host, `MediaController` and the
+native Qt engine talk directly to QEMU over QMP (`query-block`,
+`blockdev-open-tray`, `eject`, `blockdev-change-medium`, and `DEVICE_TRAY_MOVED`
+events), falling back to `classicmac-media` HMP when needed. Paths use HMP
+quoting in HMP mode, and the app rejects control characters. Errors are returned
+in QMP `"error"` / JSON `error` fields and never mistaken for a successful
+transaction.
 
 Power Mac Tools uses a `-blockdev` node, which creates an unnamed BlockBackend.
 The monitor resolves `inserted.node_name == "classicmac-tools"` and reports it

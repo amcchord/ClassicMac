@@ -1,20 +1,36 @@
 import Foundation
 import Darwin
 
-// Listens on QEMU's QMP socket for the SHUTDOWN event, which carries the
-// reason the emulator is exiting (e.g. "guest-shutdown" vs "guest-reset").
-// VMs run with -action reboot=shutdown, so a guest-initiated restart surfaces
-// here as a SHUTDOWN event with reason "guest-reset" followed by a clean
-// process exit. QEMUManager uses the recorded reason to relaunch the VM. This
-// avoids mac99's broken in-place reset and gives installer boots a safe point
-// at which to inspect the hard disk's blessing.
+struct QMPCommandError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+// Bidirectional QMP client over QEMU's unix socket. It watches asynchronous
+// lifecycle events (SHUTDOWN reason for restart handling, DEVICE_TRAY_MOVED
+// for guest optical ejects) and also executes synchronous JSON commands such as
+// query-block / eject / blockdev-change-medium without interfering with HMP.
 final class QMPEventMonitor: @unchecked Sendable {
+    private final class PendingRequest {
+        let condition = NSCondition()
+        var done = false
+        var value: Any?
+        var error: Error?
+    }
+
     private let socketPath: String
-    private let lock = NSLock()
+    private let stateCondition = NSCondition()
+    private let writeLock = NSLock()
     private var fd: Int32 = -1
     private var recordedReason: String?
+    private var capabilitiesReady = false
     private var finished = false
     private var cancelled = false
+    private var nextRequestID = 1
+    private var pendingRequests: [Int: PendingRequest] = [:]
+
+    var onTrayMoved: (@Sendable (String, Bool) -> Void)?
 
     init(socketPath: String) {
         self.socketPath = socketPath
@@ -23,14 +39,14 @@ final class QMPEventMonitor: @unchecked Sendable {
     // The SHUTDOWN reason seen on the event stream, if any arrived before the
     // stream closed.
     var shutdownReason: String? {
-        lock.lock()
-        defer { lock.unlock() }
+        stateCondition.lock()
+        defer { stateCondition.unlock() }
         return recordedReason
     }
 
     private var isFinished: Bool {
-        lock.lock()
-        defer { lock.unlock() }
+        stateCondition.lock()
+        defer { stateCondition.unlock() }
         return finished
     }
 
@@ -54,15 +70,85 @@ final class QMPEventMonitor: @unchecked Sendable {
         return shutdownReason
     }
 
-    // Stops listening and unblocks the reader thread.
+    // Executes a QMP command over the negotiated socket and waits for its JSON
+    // response (`"return"` or `"error"`). Safe to call from background threads.
+    func execute(
+        _ command: String,
+        arguments: [String: Any]? = nil,
+        timeout: TimeInterval = 5.0
+    ) throws -> Any {
+        let deadline = Date().addingTimeInterval(timeout)
+
+        stateCondition.lock()
+        while !capabilitiesReady && !finished && !cancelled {
+            if !stateCondition.wait(until: deadline) {
+                break
+            }
+        }
+        guard !cancelled, !finished, capabilitiesReady, fd >= 0 else {
+            stateCondition.unlock()
+            throw QMPCommandError("The Mac's control connection is not ready yet.")
+        }
+        let socketFD = fd
+        let requestID = nextRequestID
+        nextRequestID += 1
+        let pending = PendingRequest()
+        pendingRequests[requestID] = pending
+        stateCondition.unlock()
+
+        var payload: [String: Any] = [
+            "execute": command,
+            "id": requestID,
+        ]
+        if let arguments {
+            payload["arguments"] = arguments
+        }
+        var serialized: Data
+        do {
+            serialized = try JSONSerialization.data(withJSONObject: payload, options: [])
+        } catch {
+            removePending(id: requestID)
+            throw error
+        }
+        serialized.append(0x0A)
+
+        if !writeAll(serialized, to: socketFD) {
+            removePending(id: requestID)
+            throw QMPCommandError("Could not send command to QEMU.")
+        }
+
+        pending.condition.lock()
+        while !pending.done {
+            if !pending.condition.wait(until: deadline) {
+                break
+            }
+        }
+        let resultValue = pending.value
+        let resultError = pending.error
+        let done = pending.done
+        pending.condition.unlock()
+
+        if !done {
+            removePending(id: requestID)
+            throw QMPCommandError("Timed out waiting for QEMU to respond to \(command).")
+        }
+        if let resultError {
+            throw resultError
+        }
+        return resultValue ?? [:]
+    }
+
+    // Stops listening and unblocks the reader thread and pending callers.
     func cancel() {
-        lock.lock()
+        stateCondition.lock()
         cancelled = true
         let currentFD = fd
-        lock.unlock()
+        stateCondition.broadcast()
+        stateCondition.unlock()
         if currentFD >= 0 {
             shutdown(currentFD, SHUT_RDWR)
         }
+        failAllPending(with: QMPCommandError("The Mac stopped before the command completed."))
     }
 
     private func run() {
@@ -71,22 +157,20 @@ final class QMPEventMonitor: @unchecked Sendable {
             return
         }
 
-        lock.lock()
+        stateCondition.lock()
         if cancelled {
-            lock.unlock()
+            stateCondition.unlock()
             close(socketFD)
             markFinished()
             return
         }
         fd = socketFD
-        lock.unlock()
+        stateCondition.unlock()
 
-        // QMP delivers events only after capability negotiation. The greeting
-        // and the command response are consumed by the read loop below.
-        let handshake = "{\"execute\":\"qmp_capabilities\"}\n"
-        _ = handshake.withCString { ptr in
-            write(socketFD, ptr, strlen(ptr))
-        }
+        // QMP delivers events only after capability negotiation. Using id=0 lets
+        // handle(line:) distinguish the negotiation reply from command replies.
+        let handshake = "{\"execute\":\"qmp_capabilities\",\"id\":0}\n"
+        _ = writeAll(Data(handshake.utf8), to: socketFD)
 
         var buffer = Data()
         var chunk = [UInt8](repeating: 0, count: 4096)
@@ -104,30 +188,108 @@ final class QMPEventMonitor: @unchecked Sendable {
         }
 
         close(socketFD)
-        lock.lock()
+        stateCondition.lock()
         fd = -1
-        lock.unlock()
+        capabilitiesReady = false
+        stateCondition.broadcast()
+        stateCondition.unlock()
+        failAllPending(with: QMPCommandError("The Mac's control connection closed."))
         markFinished()
     }
 
     private func handle(line: Data) {
-        guard
-            let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-            object["event"] as? String == "SHUTDOWN",
-            let data = object["data"] as? [String: Any],
-            let reason = data["reason"] as? String
-        else {
+        guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
             return
         }
-        lock.lock()
-        recordedReason = reason
-        lock.unlock()
+
+        if let event = object["event"] as? String {
+            let data = object["data"] as? [String: Any]
+            if event == "SHUTDOWN", let reason = data?["reason"] as? String {
+                stateCondition.lock()
+                recordedReason = reason
+                stateCondition.unlock()
+            } else if event == "DEVICE_TRAY_MOVED",
+                      let device = data?["device"] as? String,
+                      let trayOpen = data?["tray-open"] as? Bool {
+                onTrayMoved?(device, trayOpen)
+            }
+            return
+        }
+
+        guard let requestID = object["id"] as? Int else {
+            return
+        }
+
+        if requestID == 0 {
+            stateCondition.lock()
+            capabilitiesReady = object["error"] == nil
+            stateCondition.broadcast()
+            stateCondition.unlock()
+            return
+        }
+
+        stateCondition.lock()
+        let pending = pendingRequests.removeValue(forKey: requestID)
+        stateCondition.unlock()
+        guard let pending else { return }
+
+        pending.condition.lock()
+        if let errDict = object["error"] as? [String: Any],
+           let desc = errDict["desc"] as? String {
+            pending.error = QMPCommandError(desc)
+        } else {
+            pending.value = object["return"] ?? [:]
+        }
+        pending.done = true
+        pending.condition.broadcast()
+        pending.condition.unlock()
+    }
+
+    private func removePending(id: Int) {
+        stateCondition.lock()
+        pendingRequests.removeValue(forKey: id)
+        stateCondition.unlock()
+    }
+
+    private func failAllPending(with error: Error) {
+        stateCondition.lock()
+        let waiting = Array(pendingRequests.values)
+        pendingRequests.removeAll()
+        stateCondition.unlock()
+
+        for pending in waiting {
+            pending.condition.lock()
+            if !pending.done {
+                pending.error = error
+                pending.done = true
+                pending.condition.broadcast()
+            }
+            pending.condition.unlock()
+        }
+    }
+
+    private func writeAll(_ data: Data, to socketFD: Int32) -> Bool {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        let bytes = Array(data)
+        var sent = 0
+        while sent < bytes.count {
+            let count = bytes.withUnsafeBytes { rawBuffer in
+                write(socketFD, rawBuffer.baseAddress!.advanced(by: sent), bytes.count - sent)
+            }
+            if count <= 0 {
+                return false
+            }
+            sent += count
+        }
+        return true
     }
 
     private func markFinished() {
-        lock.lock()
+        stateCondition.lock()
         finished = true
-        lock.unlock()
+        stateCondition.broadcast()
+        stateCondition.unlock()
     }
 
     // QEMU creates the QMP server socket during startup, moments after the
@@ -135,9 +297,9 @@ final class QMPEventMonitor: @unchecked Sendable {
     private func connectWithRetry() -> Int32? {
         let deadline = Date().addingTimeInterval(5)
         while Date() < deadline {
-            lock.lock()
+            stateCondition.lock()
             let stop = cancelled
-            lock.unlock()
+            stateCondition.unlock()
             if stop {
                 return nil
             }
@@ -154,6 +316,9 @@ final class QMPEventMonitor: @unchecked Sendable {
         if socketFD < 0 {
             return nil
         }
+
+        var noSignal: Int32 = 1
+        _ = setsockopt(socketFD, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout.size(ofValue: noSignal)))
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)

@@ -1,6 +1,6 @@
 --- a/monitor/hmp-cmds.c
 +++ b/monitor/hmp-cmds.c
-@@ -35,6 +35,112 @@
+@@ -35,6 +35,128 @@
  #include "system/memory.h"
  #include "system/system.h"
  #include "disas/disas.h"
@@ -12,21 +12,31 @@
 +#include "system/block-backend-io.h"
 +#include "system/runstate.h"
 +
-+/* ClassicMac's host media drawer uses HMP so the dedicated QMP connection
-+ * remains available for lifecycle events. Responses are single-line JSON.
-+ * Only the three user-facing drives are exposed. The Quadra's writable floppy
-+ * must use the classicvirtio guest eject handshake; never force-replace it. */
++/* ClassicMac's host media drawer uses HMP/QMP so live removable drives
++ * (SCSI/IDE optical discs across all QEMU families and Quadra's removable
++ * Virtio floppy) can be inspected and changed at runtime. Only user-facing
++ * drives are exposed. Quadra's writable floppy must use the classicvirtio
++ * guest eject handshake; never force-replace it. */
 +void hmp_classicmac_media(Monitor *mon, const QDict *args)
 +{
 +    const char *action = qdict_get_str(args, "action");
 +    const char *device = qdict_get_try_str(args, "device");
 +    const char *filename = qdict_get_try_str(args, "filename");
-+    bool live = blk_by_name("fd0") != NULL;
++    static const char *const live_devices[] = {"cd0", "tools0", "fd0"};
++    bool live = false;
 +    Error *err = NULL;
 +    QDict *result = qdict_new();
 +    QList *drives = qlist_new();
 +    BlockInfoList *blocks, *entry;
 +    GString *json;
++
++    for (size_t i = 0; i < G_N_ELEMENTS(live_devices); i++) {
++        BlockBackend *candidate = blk_by_name(live_devices[i]);
++        if (candidate && blk_dev_has_removable_media(candidate)) {
++            live = true;
++            break;
++        }
++    }
 +
 +    if (strcmp(action, "status")) {
 +        if (!device || (strcmp(device, "cd0") && strcmp(device, "tools0") &&
@@ -38,8 +48,8 @@
 +            error_setg(&err, "Resume the Mac before changing its media.");
 +        } else {
 +            BlockBackend *blk = blk_by_name(device);
-+            if (!blk) {
-+                error_setg(&err, "The selected drive is unavailable.");
++            if (!blk || !blk_dev_has_removable_media(blk)) {
++                error_setg(&err, "The selected drive is unavailable or not removable.");
 +            } else if (!strcmp(action, "eject")) {
 +                if (!strcmp(device, "fd0")) {
 +                    if (blk_is_inserted(blk)) {
@@ -80,6 +90,7 @@
 +    for (entry = blocks; entry; entry = entry->next) {
 +        BlockInfo *info = entry->value;
 +        const char *name = info->device;
++        bool virtio_node = false;
 +        if (!name) {
 +            continue;
 +        }
@@ -91,12 +102,17 @@
 +        if (info->inserted && info->inserted->node_name &&
 +            !strcmp(info->inserted->node_name, "classicmac-tools")) {
 +            name = "tools0";
++            virtio_node = true;
 +        }
 +        if (!strcmp(name, "cd0") || !strcmp(name, "tools0") ||
 +            !strcmp(name, "fd0")) {
 +            QDict *drive = qdict_new();
 +            qdict_put_str(drive, "device", name);
 +            qdict_put_bool(drive, "inserted", info->inserted != NULL);
++            qdict_put_bool(drive, "removable", info->removable && !virtio_node);
++            qdict_put_bool(drive, "locked", info->locked);
++            qdict_put_bool(drive, "trayOpen",
++                           info->has_tray_open && info->tray_open);
 +            if (info->inserted) {
 +                qdict_put_str(drive, "path", info->inserted->file);
 +            }
@@ -115,29 +131,30 @@
  {
 --- a/include/monitor/hmp.h
 +++ b/include/monitor/hmp.h
-@@ -16,6 +16,8 @@
- 
+@@ -17,6 +17,8 @@
  #include "qemu/readline.h"
  #include "qapi/qapi-types-common.h"
-+
-+void hmp_classicmac_media(Monitor *mon, const QDict *qdict);
  
++void hmp_classicmac_media(Monitor *mon, const QDict *qdict);
++
  bool hmp_handle_error(Monitor *mon, Error *err);
  void hmp_help_cmd(Monitor *mon, const char *name);
+ strList *hmp_split_at_comma(const char *str);
 --- a/hmp-commands.hx
 +++ b/hmp-commands.hx
-@@ -5,6 +5,14 @@
- HXCOMM Text between SRST and ERST is rST format documentation.
- HXCOMM HXCOMM can be used for comments, discarded from both rST and C.
+@@ -7,6 +7,15 @@
  
-+
-+    {
+ 
+     {
 +        .name       = "classicmac-media",
 +        .args_type  = "action:s,device:s?,filename:s?",
 +        .params     = "status | insert device filename | eject device",
 +        .help       = "inspect or safely change ClassicMac removable media",
 +        .cmd        = hmp_classicmac_media,
 +    },
- 
-     {
++
++
++    {
          .name       = "help|?",
+         .args_type  = "name:S?",
+         .params     = "[cmd]",

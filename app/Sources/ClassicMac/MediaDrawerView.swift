@@ -16,8 +16,24 @@ struct MediaDrawerView: View {
     private enum StartupMedia: Hashable { case hardDisk, cd, floppy }
 
     private var busy: Bool { controller.busyIDs.contains(config.id) }
-    private var live: Bool { isRunning && config.machineFamily == .quadra800 }
     private var snapshot: MediaSnapshot? { controller.snapshots[config.id] }
+    private var liveEngine: Bool { isRunning && MediaController.supportsLiveControl(for: config.machineFamily) }
+
+    private func isLive(_ device: MediaDevice) -> Bool {
+        guard liveEngine else { return false }
+        if config.machineFamily == .powerMacG4 && device == .tools {
+            return false
+        }
+        if let drive = snapshot?[device] {
+            return drive.removable
+        }
+        switch device {
+        case .disc:
+            return !(config.machineFamily == .powerMacG4 && config.useVirtioDisk)
+        case .tools, .floppy:
+            return config.machineFamily == .quadra800
+        }
+    }
 
     private var startupSelection: Binding<StartupMedia> {
         Binding(
@@ -105,7 +121,7 @@ struct MediaDrawerView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Platinum.face.color)
         .task(id: "\(config.id):\(isRunning)") {
-            guard config.machineFamily == .quadra800 || config.machineFamily == .powerMacG4 else { return }
+            guard MediaController.supportsLiveControl(for: config.machineFamily) else { return }
             while !Task.isCancelled {
                 await controller.refresh(config.id, running: isRunning)
                 do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
@@ -119,6 +135,23 @@ struct MediaDrawerView: View {
             HStack(spacing: 8) {
                 Text(controller.messages[config.id] ?? "Updating media…").platinumText(.small)
                 PlatinumProgressBar(value: nil).frame(width: 140)
+            }
+        } else if let pending = controller.pendingForceChanges[config.id],
+                  let error = controller.errors[config.id] {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 6) {
+                    PlatinumIcon("caution", size: 16)
+                    Text(error).platinumText(.small).fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: Platinum.buttonGap) {
+                    PlatinumButton(pending.path == nil ? "Force Eject" : "Force Replace") {
+                        change(pending.device, path: pending.path, force: true)
+                    }
+                    PlatinumButton("Cancel") {
+                        controller.clearPendingForce(for: config.id)
+                    }
+                }
+                .padding(.leading, 22)
             }
         } else if let error = controller.errors[config.id] {
             HStack(spacing: 6) {
@@ -179,10 +212,18 @@ struct MediaDrawerView: View {
 
     private var guidance: String {
         if !isRunning { return "Choose what is inserted when this Mac starts up." }
-        if !live { return "Changes are saved for the next startup. Shut down and start the Mac to use them." }
-        if isPaused { return "Resume the Mac before changing media so it can finish disk activity." }
+        if !MediaController.supportsLiveControl(for: config.machineFamily) {
+            return "Changes are saved for the next startup. Shut down and start the Mac to use them."
+        }
+        if isPaused { return "Resume the Mac before changing live media so it can finish disk activity." }
         if snapshot == nil { return "Waiting for the Mac's drives. You can change media once startup finishes." }
-        return "Changes go straight to the Mac's drives. Eject a floppy before inserting another."
+        if config.machineFamily == .quadra800 {
+            return "Changes go straight to the Mac's drives. Eject a floppy before inserting another."
+        }
+        if config.machineFamily == .powerMacG4 {
+            return "CD changes go straight to the running drive (eject mounted discs from the Mac desktop first for a clean unmount). ClassicMac Tools applies on next startup."
+        }
+        return "Disc changes go straight to the running drive. Eject mounted discs from the Mac desktop first for a clean unmount."
     }
 
     @ViewBuilder
@@ -190,10 +231,14 @@ struct MediaDrawerView: View {
         let savedPath = device.path(in: config)
         let runningDrive = snapshot?[device]
         let runningPath = runningDrive?.inserted == true ? runningDrive?.path : nil
-        let checking = isRunning && snapshot == nil && !config.machineFamily.isOSXFamily && config.machineFamily != .pippin
-        let displayedPath = isRunning && !config.machineFamily.isOSXFamily && config.machineFamily != .pippin ? runningPath : savedPath
+        let checking = liveEngine && snapshot == nil
+        let deviceLive = isLive(device)
+        let showLiveState = liveEngine && snapshot != nil && (deviceLive || runningDrive != nil)
+        let displayedPath = showLiveState ? runningPath : savedPath
         let available = displayedPath.map { FileManager.default.isReadableFile(atPath: $0) } ?? true
-        let liveBlocked = live && (isPaused || snapshot == nil)
+        let liveBlocked = deviceLive && (isPaused || snapshot == nil)
+        let canEject = deviceLive ? (runningDrive?.inserted == true) : (savedPath != nil)
+        let isInsertedNow = deviceLive ? (runningPath != nil) : (savedPath != nil)
         HStack(alignment: .center, spacing: 10) {
             PlatinumIcon(icon, size: 16, dimmed: displayedPath == nil)
             VStack(alignment: .leading, spacing: 1) {
@@ -202,7 +247,16 @@ struct MediaDrawerView: View {
                     .platinumText(displayedPath == nil ? .disabled : .emphasis)
                     .lineLimit(1).truncationMode(.middle)
                     .help(displayedPath ?? "")
-                if isRunning && (config.machineFamily == .powerMacG4 || config.machineFamily.isOSXFamily || config.machineFamily == .pippin || (live && runningPath != savedPath && snapshot != nil)) {
+                if deviceLive, let runningDrive, runningDrive.inserted {
+                    if runningDrive.trayOpen {
+                        Text("Ejected in Mac OS (tray open) \u{2014} ready to eject or replace.")
+                            .platinumText(.detail).lineLimit(1).truncationMode(.middle)
+                    } else if runningDrive.locked {
+                        Text("Mounted in Mac OS")
+                            .platinumText(.detail).lineLimit(1).truncationMode(.middle)
+                    }
+                }
+                if isRunning && ((!deviceLive && (config.machineFamily != .powerMacG4 || device != .tools || snapshot != nil)) || (deviceLive && snapshot != nil && runningPath != savedPath)) {
                     Text("Next startup: \(savedPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "nothing")")
                         .platinumText(.detail).lineLimit(1).truncationMode(.middle)
                 }
@@ -215,11 +269,11 @@ struct MediaDrawerView: View {
                 PlatinumButton(savedPath == nil ? "Insert" : "Reinsert") { change(.tools, path: AppPaths.toolsCD?.path) }
                     .disabled(AppPaths.toolsCD == nil || busy || liveBlocked)
             } else {
-                PlatinumButton((live ? runningPath : savedPath) == nil ? "Choose…" : "Replace…") { choose(device) }
-                    .disabled(busy || liveBlocked || (live && device == .floppy && runningDrive?.inserted == true))
+                PlatinumButton(!isInsertedNow ? "Choose…" : "Replace…") { choose(device) }
+                    .disabled(busy || liveBlocked || (deviceLive && device == .floppy && runningDrive?.inserted == true))
             }
             PlatinumButton("Eject") { change(device, path: nil) }
-                .disabled(!(live ? runningDrive?.inserted == true : savedPath != nil) || busy || liveBlocked)
+                .disabled(!canEject || busy || liveBlocked)
         }
     }
 
@@ -227,7 +281,7 @@ struct MediaDrawerView: View {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        panel.prompt = isRunning && !live ? "Use Next Startup" : "Insert"
+        panel.prompt = isRunning && !isLive(device) ? "Use Next Startup" : "Insert"
         let extensions = device == .floppy
             ? ["img", "dsk", "ima", "raw"]
             : (config.machineFamily == .pippin ? ["iso", "bin", "cue", "toast", "cdr", "img", "raw"] : ["iso", "toast", "cdr", "img", "raw"])
@@ -242,11 +296,11 @@ struct MediaDrawerView: View {
         change(device, path: url.path, replacingRecent: replacingRecent)
     }
 
-    private func change(_ device: MediaDevice, path: String?, replacingRecent: RecentMedia? = nil) {
+    private func change(_ device: MediaDevice, path: String?, replacingRecent: RecentMedia? = nil, force: Bool = false) {
         let vmID = config.id
         let fallback = config
         Task {
-            if await controller.change(device, path: path, config: fallback, running: isRunning, paused: isPaused) {
+            if await controller.change(device, path: path, config: fallback, running: isRunning, paused: isPaused, force: force) {
                 let effectivePath = controller.resolvedPaths[vmID] ?? path
                 let latest = VMStore.shared.vms.first(where: { $0.id == vmID }) ?? fallback
                 var updated = device.setting(path: effectivePath, in: latest)

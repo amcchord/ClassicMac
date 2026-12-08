@@ -21,7 +21,7 @@ The `-M pippin` emulation engine (`qemu-system-ppc`) ships on **macOS**, **Windo
 | **Automated Kinka 1.3 ROM Download** | Inline inside Pippin Setup Wizard, **New Mac…**, **Get Info…**, or automatic **Start Up** prompt | Inline inside Pippin Setup Wizard or automatic **Start Up** prompt |
 | **Controller Remapping (`adb-applejack`)** | Live **Controls…** / **Get Info → Controls** (`GameController` gamepads + keyboard bindings + stick-to-trackball) | Live **Controls…** / **Get Info** (`XInput` on Windows, `/dev/input/js*` on Linux + Carbon-compatible keyboard bindings + stick-to-trackball via QMP) |
 | **Video Output (`ntsc` / `pal` / `vga`)** | Configurable in Setup Wizard, **New Mac…**, and **Get Info → Display** + optional **Browser Display** | Configurable in Setup Wizard and **Get Info** (`pippinVideoOut` & resolution preset) |
-| **Checkpoints & Media** | Save Flash (`128 KB`) APFS `clonefile` Checkpoints & **Media…** CD staging (with auto `.bin`/`.cue` -> `.iso`) | Save Flash (`128 KB`) sparse/reflink Checkpoints & **Media…** CD staging (with auto `.bin`/`.cue` -> `.iso`) |
+| **Checkpoints & Media** | Save Flash (`128 KB`) APFS `clonefile` Checkpoints & live **Media…** CD hot-swap (with auto `.bin`/`.cue` -> `.iso`) | Save Flash (`128 KB`) sparse/reflink Checkpoints & live **Media…** CD hot-swap (with auto `.bin`/`.cue` -> `.iso`) |
 
 ---
 
@@ -168,7 +168,7 @@ In **New Mac…** and **Media…**, ClassicMac accepts **`.iso`**, **`.bin`**, *
 </p>
 
 - Unlike Quadra 800 or Power Mac G4, the Pippin **Media…** window shows only the **CD** drive (`cd0`) and recent Pippin disc images—**ClassicMac Tools**, **Floppy Disk**, and **Start up from:** selectors are hidden.
-- Changing or ejecting a disc while a Pippin is running stages the change in `config.json` (**"Next startup: ..."**). Click **Restart** (or **Shut Down…** and **Start Up**) to boot from the newly chosen disc.
+- Changing or ejecting a disc while a Pippin is running applies live over QMP (`eject` / `blockdev-change-medium`) and saves the new choice in `config.json`. If you are booting a different title from cold startup, click **Restart** (or **Shut Down…** and **Start Up**).
 - Always use **Eject** before deleting a disc file you no longer need; inserting a CD automatically sets `bootFromCD = true`, and ejecting it sets `bootFromCD = false`.
 
 ---
@@ -369,9 +369,9 @@ Super Marathon (Pippin).classic/
 | **Caution banner or ROM prompt on Start Up** | No valid 4 MB Pippin Kinka ROM was found in `pippinROMPath`, the bundle, or `ROMs/pippin.rom`. | Click **Start Up** -> **Download ROM** (after acknowledging the copyright notice) or choose a local `4,194,304`-byte Kinka ROM in **Get Info… → General Information**. |
 | **"Pippin boot ROMs must be exactly 4 MB"** | Selected file is compressed (`.zip`), truncated, or not a flat 4 MiB ROM dump. | Extract any `.zip` archive first or use the built-in **Download…** button to fetch and SHA-256-verify Kinka 1.3 automatically. |
 | **Archive.org ROM download fails** | Offline host, temporary `archive.org` HTTP 5xx, or corporate proxy interference. | Retry **Download ROM** (ClassicMac automatically tries its second Archive.org mirror), set `CLASSICMAC_PIPPIN_ROM_URL` to an alternate HTTPS mirror matching Kinka 1.3's SHA-256, or choose a local 4 MB ROM file. |
-| **Console shows animated *Insert CD* screen** | No `cdImagePath` is attached, or a disc was swapped while running without restarting. | Open **Media…**, attach a Pippin `.iso`/`.bin`/`.cue`/`.toast`/`.cdr` disc image, and click **Restart** (or **Shut Down…** -> **Start Up**). |
+| **Console shows animated *Insert CD* screen** | No `cdImagePath` is attached, or a disc was ejected. | Open **Media…** to attach a Pippin `.iso`/`.bin`/`.cue`/`.toast`/`.cdr` disc image live or for the next startup, and click **Restart** if the title requires a cold ROM boot. |
 | **Raw `.bin`/`.cue` fails to load or locate track** | `.cue` references a renamed or missing `.bin` file in its `FILE "..."` line. | Keep the `.cue` and `.bin` files in the same folder with matching filenames, or select the `.bin` directly so `PippinMachine.convertRawBinToISO` can extract the 2048-byte ISO sectors. |
-| **Disc changes in `Media…` didn't take effect** | Pippin's MESH SCSI optical tray applies disc swaps on the next boot rather than hot-plugging live. | Click **Restart** in the toolbar after picking a new disc in **Media…**. |
+| **Disc changes in `Media…` didn't take effect** | The guest ROM or game only reads the disc during cold startup or locked the drive tray. | Use **Force Replace** in **Media…** if prompted, or click **Restart** in the toolbar to cold-boot the new disc. |
 | **PAL game crops or clips at bottom** | Console is set to `ntsc` (`640 × 480`) while a European PAL title expects `640 × 512`. | Shut down, open **Get Info… → Display**, switch **Video output** to **`PAL (640 × 512)`**, and start again. |
 | **Pointer won't move or game spin is erratic** | AppleJack uses relative trackball deltas (`pointerRelative`); window must capture cursor. | Click inside the Pippin screen to capture the cursor (`Control-Option` releases on macOS; `Escape` / `Ctrl+Alt` on Windows/Linux). When using a gamepad thumbstick, adjust **Speed** or **Sticks** mode in **Controls…**. |
 | **Keyboard keys aren't typing text** | Keys like `W`, `A`, `S`, `D`, `Q`, `E`, `Z`, `X`, `C`, and arrows default to AppleJack buttons. | Click **Controls…** in the running toolbar and uncheck **Map keyboard keys** (or clear individual bindings with `×`) whenever you need full alphanumeric typing inside Pippin OS. |

@@ -28,7 +28,7 @@ Because real New World Power Macs dropped the floppy drive, Mac OS 9 handles IDE
 | **ClassicMac Tools (`tools0`)** | Dedicated second SCSI CD-ROM (`scsi-id=4`) | Read-only Virtio block disk (`virtio-blk-pci`, node `classicmac-tools`) via `ndrvloader` (IDE `tools0` tray kept empty) | Not available | Not available |
 | **Floppy Drive (`fd0`)** | Removable writable Virtio floppy (`nubus-virtio-mmio` + `virtio-blk-device,removable=on`) | Not available (New World Power Macs have no floppy controller) | Not available | Not available |
 | **Startup Options** | **Hard disk**, **CD**, or **Floppy** (written to Quadra PRAM `DefStartRec` bytes `0x78..0x7B`) | **Hard disk** or **CD** | **Hard disk** or **CD** | Always boots from ROM / CD (`bootFromCD` toggled automatically when inserting/ejecting) |
-| **Changes While Running** | **Live hot-swap** via HMP `classicmac-media` | **Staged for next startup** (restart or shut down and start to apply) | **Staged for next startup** | **Staged for next startup** (restart or shut down and start to apply) |
+| **Changes While Running** | **Live hot-swap** via QMP (`query-block` / `eject` / `blockdev-change-medium`) | **CD (`cd0`) live hot-swap** via QMP; **ClassicMac Tools (`tools0`) staged for next startup** | **CD (`cd0`) live hot-swap** via QMP | **CD (`cd0`) live hot-swap** via QMP (`DEVICE_TRAY_MOVED` + `blockdev-change-medium`) |
 
 ### Boot from CD / Floppy & Installer Auto-Switch
 
@@ -36,13 +36,15 @@ Because real New World Power Macs dropped the floppy drive, Mac OS 9 handles IDE
 - Ejecting the currently selected startup disc automatically switches **Start up from:** back to **Hard disk** so the machine is never left pointing at an empty tray.
 - After installing Mac OS onto a blank hard disk from a CD, ClassicMac inspects the hard disk on clean shutdown (`MacDiskImage.hasBlessedSystemFolder`) and automatically switches `bootFromCD` back to `false` once a blessed `System Folder` is present—leaving the CD inserted while booting from your new hard disk next time.
 
-### Runtime Hot-Swap on Quadra 800
+### Live Eject & Hot-Swap Without Rebooting
 
-When a **Quadra 800** is running (and not paused), the **Media** window communicates live with QEMU over the HMP monitor socket (`classicmac-media status`, `insert`, `eject`):
+When any QEMU-backed machine (**Quadra 800**, **Power Mac G4**, **Mac OS X**, **Power Mac G5**, or **Apple Pippin**) is running and not paused, the **Media** window communicates directly with QEMU over QMP (`query-block`, `blockdev-open-tray`, `eject`, `blockdev-change-medium`) and watches `DEVICE_TRAY_MOVED` tray notifications:
 
-- **CD & Tools Hot-Swap:** ClassicMac validates the image file, sends `classicmac-media insert cd0|tools0 "<path>"` (or `eject`), and confirms the host drive state. Because Mac OS 7/8's SCSI CD driver does not always auto-mount a disc inserted after startup, the window advises restarting if the disc does not appear on the desktop.
-- **Safe Writable Floppy Eject:** You cannot replace a mounted floppy directly—**Choose… / Replace…** stays disabled until you click **Eject**. Clicking **Eject** sends `classicmac-media eject fd0` and polls `classicmac-media status` every `250 ms` for up to **12 seconds** while waiting for the `classicvirtio` guest driver to flush buffered writes and release the volume. ClassicMac **never** force-ejects a busy floppy; if Mac OS is still writing to it, eject the floppy icon from the guest Finder desktop (drag to Trash or `Command-Y`) first.
-- **Paused Guard:** Live media changes are blocked while a Quadra 800 is paused so the guest can complete pending disk flushes safely.
+- **Clean Eject & Mount Flow (Mac OS 8/9 & Mac OS X):** Inserting an ISO into an empty or open optical tray (`cd0`) mounts it immediately inside Mac OS 9 and Mac OS X Finder without rebooting. When Mac OS has a disc mounted, the guest locks the ATAPI/SCSI tray (`locked: true`); ejecting the disc from the guest desktop (drag to Trash, **`⌘Y`** in Mac OS 9, or **`⌘E`** / **`⏏`** in Mac OS X) unlocks and opens the virtual tray so you can click **Eject** or **Replace…** cleanly.
+- **Polite Lock Check & Force Eject / Replace:** If you click **Eject** or **Replace…** while Mac OS still holds the tray locked, ClassicMac first sends a polite `blockdev-open-tray(force: false)` request. If the guest keeps the disc mounted, ClassicMac warns you and offers **Force Eject** or **Force Replace** rather than yanking a mounted volume silently.
+- **Power Mac G4 ClassicMac Tools & G3 Virtio Profile:** On Power Mac G4, `ClassicMac Tools` is attached as a read-only Virtio volume (`classicmac-tools`), so toggling **ClassicMac Tools** saves for the next startup (showing both the currently attached disc and **Next startup:**). On legacy Mac OS 8.5/8.6 Virtio-only boots started with no IDE `cd0`, CD changes also save for the next startup.
+- **Safe Writable Floppy Eject (Quadra 800):** You cannot replace a mounted floppy directly—**Choose… / Replace…** stays disabled until you click **Eject**. Clicking **Eject** sends `blockdev-open-tray(force: false)` and polls `query-block` every `250 ms` for up to **12 seconds** while waiting for the `classicvirtio` guest driver to flush buffered writes and release the volume. ClassicMac **never** force-ejects a busy floppy; if Mac OS is still writing to it, eject the floppy icon from the guest Finder desktop (drag to Trash or `Command-Y`) first.
+- **Paused Guard:** Live media changes are blocked while a machine is paused so the guest can complete pending disk flushes safely.
 
 ---
 
@@ -108,7 +110,7 @@ flowchart LR
     HOST["Host Folder (e.g. Shared Mac Files)"] -->|"Archive (.sit / .hqx / .bin / .img / .iso)"| V9P["QEMU Virtio 9p (-fsdev local + classicvirtio)"]
     V9P -->|"Appears on Classic Mac Desktop"| GUEST["Shared Volume (<= 27-char Volume Name)"]
     GUEST -->|"Expand with StuffIt Expander / Disk Copy / Virtual CD-DVD Utility"| HFS["Guest HFS/HFS+ Hard Disk (Resource Forks and Type/Creator Intact)"]
-    MEDIA["Media Window (QMP/HMP Hot-Swap on Quadra 800)"] -->|"cd0 / tools0 / fd0 (12s Safe Floppy Handshake)"| GUEST
+    MEDIA["Media Window (QMP Live Swap on All QEMU Families)"] -->|"cd0 / tools0 / fd0 (12s Safe Floppy Handshake)"| GUEST
 ```
 
 ---

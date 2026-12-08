@@ -479,6 +479,8 @@ void Engine::read() {
       emit greeting();
     if (o["event"].toString() == "SHUTDOWN")
       reason = o["data"].toObject()["reason"].toString();
+    if (o["event"].toString() == "DEVICE_TRAY_MOVED")
+      emit mediaChanged();
     if (o.contains("id"))
       emit response(o["id"].toInt(), o);
   }
@@ -805,6 +807,153 @@ QJsonValue Engine::command(QString name, QJsonObject args) {
 }
 QJsonValue Engine::hmp(const QString &s) {
   return command("human-monitor-command", {{"command-line", s}});
+}
+QMap<QString, MediaDriveStatus> Engine::queryMedia() {
+  QMap<QString, MediaDriveStatus> drives;
+  const QJsonArray entries = command("query-block").toArray();
+  bool hasVirtioTools = false;
+  for (const auto &item : entries) {
+    const QJsonObject obj = item.toObject();
+    const QJsonObject inserted = obj["inserted"].toObject();
+    if (obj["device"].toString() == "classicmac-tools" ||
+        inserted["node-name"].toString() == "classicmac-tools") {
+      hasVirtioTools = true;
+      break;
+    }
+  }
+  const QString family = machine.family();
+  for (const auto &item : entries) {
+    const QJsonObject obj = item.toObject();
+    QString dev = obj["device"].toString();
+    const QJsonObject inserted = obj["inserted"].toObject();
+    const bool virtioTools =
+        (dev == "classicmac-tools" ||
+         inserted["node-name"].toString() == "classicmac-tools");
+    if (hasVirtioTools && dev == "tools0")
+      continue;
+    if (virtioTools)
+      dev = "tools0";
+    if (dev != "cd0" && dev != "tools0" && dev != "fd0")
+      continue;
+    MediaDriveStatus status;
+    status.device = dev;
+    status.inserted = obj.contains("inserted") && !obj["inserted"].isNull();
+    status.path = status.inserted ? inserted["file"].toString() : QString();
+    status.removable =
+        !virtioTools && !(family == "powerMacG4" && dev == "tools0") &&
+        obj["removable"].toBool(false);
+    status.locked = obj["locked"].toBool(false);
+    status.trayOpen = obj["tray_open"].toBool(false);
+    drives.insert(dev, status);
+  }
+  return drives;
+}
+static bool prepareOpticalMediaChange(Engine &engine, const QString &device,
+                                      MediaDriveStatus &drive, bool force,
+                                      bool *needsForceOut) {
+  if (force || !drive.inserted || !drive.locked || drive.trayOpen)
+    return true;
+  try {
+    engine.command("blockdev-open-tray", {{"device", device}, {"force", false}});
+  } catch (...) {
+  }
+  for (int i = 0; i < 4; ++i) {
+    QEventLoop loop;
+    QTimer::singleShot(250, &loop, &QEventLoop::quit);
+    loop.exec();
+    if (!engine.running || engine.paused)
+      Model::fail("The Mac stopped or paused while updating media.");
+    auto polled = engine.queryMedia();
+    drive = polled.value(device);
+    if (!drive.inserted || !drive.locked || drive.trayOpen)
+      return true;
+  }
+  if (needsForceOut) {
+    *needsForceOut = true;
+    return false;
+  }
+  return true;
+}
+
+void Engine::ejectMedia(const QString &device, bool force,
+                        bool *needsForceOut) {
+  if (needsForceOut)
+    *needsForceOut = false;
+  if (!running || process.state() != QProcess::Running)
+    fail("The Mac is not running.");
+  if (paused)
+    fail("Resume the Mac before changing its media so it can safely finish disk activity.");
+  if (device != "cd0" && device != "tools0" && device != "fd0")
+    fail("Choose a ClassicMac removable drive.");
+
+  const auto current = queryMedia();
+  if (!current.contains(device) || !current[device].removable)
+    fail("This drive applies media changes at its next startup.");
+  MediaDriveStatus drive = current[device];
+  if (!drive.inserted)
+    return;
+
+  if (device == "fd0") {
+    command("blockdev-open-tray", {{"device", device}, {"force", false}});
+    const qint64 deadline = QDateTime::currentMSecsSinceEpoch() + 12000;
+    for (;;) {
+      auto latest = queryMedia();
+      if (!latest[device].inserted)
+        return;
+      if (QDateTime::currentMSecsSinceEpoch() >= deadline)
+        fail("The Mac is still using the floppy. Eject it from the Mac desktop, then try again. Nothing was forced out.");
+      QEventLoop loop;
+      QTimer::singleShot(250, &loop, &QEventLoop::quit);
+      loop.exec();
+      if (!running || paused || process.state() != QProcess::Running)
+        fail("The Mac stopped or paused before the floppy eject finished.");
+    }
+  }
+
+  if (!prepareOpticalMediaChange(*this, device, drive, force, needsForceOut))
+    return;
+  if (!force && drive.inserted && drive.locked && !drive.trayOpen)
+    fail("Mac OS is currently using this disc. Eject it from the Mac desktop first, or choose Force Eject.");
+
+  if (drive.inserted) {
+    command("eject", {{"device", device},
+                      {"force", force || !drive.locked || drive.trayOpen}});
+  }
+}
+void Engine::insertMedia(const QString &device, const QString &path, bool force,
+                         bool *needsForceOut) {
+  if (needsForceOut)
+    *needsForceOut = false;
+  if (!running || process.state() != QProcess::Running)
+    fail("The Mac is not running.");
+  if (paused)
+    fail("Resume the Mac before changing its media so it can safely finish disk activity.");
+  if (device != "cd0" && device != "tools0" && device != "fd0")
+    fail("Choose a ClassicMac removable drive.");
+
+  const auto current = queryMedia();
+  if (!current.contains(device) || !current[device].removable)
+    fail("This drive applies media changes at its next startup.");
+  MediaDriveStatus drive = current[device];
+
+  if (device == "fd0" && drive.inserted)
+    fail("Eject the floppy disk first, then insert the replacement after the Mac finishes using it.");
+
+  if (device != "fd0") {
+    if (!prepareOpticalMediaChange(*this, device, drive, force, needsForceOut))
+      return;
+    if (!force && drive.inserted && drive.locked && !drive.trayOpen)
+      fail("Mac OS is currently using the current disc. Eject it from the Mac desktop first, or choose Force Replace.");
+  }
+
+  command("blockdev-change-medium",
+          {{"device", device},
+           {"filename", path},
+           {"format", "raw"},
+           {"force", device != "fd0" && (force || !drive.locked || drive.trayOpen)},
+           {"read-only-mode",
+            device == "fd0" ? QStringLiteral("read-write")
+                            : QStringLiteral("read-only")}});
 }
 void Engine::pause() {
   command("stop");
