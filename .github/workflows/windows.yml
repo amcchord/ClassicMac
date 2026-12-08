@@ -346,6 +346,12 @@ jobs:
       - name: Check Radeon cursor pixels and clipping
         shell: msys2 {0}
         run: python3 ati/tests/test_radeon_cursor.py --qemu output/desktop/runtime/bin/qemu-system-ppc.exe --support output/desktop/runtime/qemu/pc-bios --output output/desktop/radeon-cursor
+      - name: Check Radeon 3D texture eviction (>1,024 textures)
+        shell: msys2 {0}
+        run: python3 ati/tests/test_radeon_textures.py --gl-optional --qemu output/desktop/runtime/bin/qemu-system-ppc.exe --support output/desktop/runtime/qemu/pc-bios
+      - name: Check Mac OS X Radeon 3D texture eviction (>1,024 textures)
+        shell: msys2 {0}
+        run: python3 osx/tests/qtest_radeon_texture_eviction.py --gl-optional --qemu output/desktop/runtime/bin/qemu-system-ppc-osx.exe --bios output/desktop/runtime/qemu-osx
       - uses: actions/upload-artifact@v4
         if: always()
         with:
