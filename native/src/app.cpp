@@ -2487,9 +2487,20 @@ void App::showEditor(bool create) {
       networkModeCombo->setObjectName("networkModeCombo");
       networkModeCombo->addItem("Shared NAT (SLIRP)", "user");
       networkModeCombo->addItem("Bridged Network", "bridged");
-      networkModeCombo->addItem("UDP Multicast (Socket)", "socket");
+#ifndef Q_OS_WIN
+      networkModeCombo->addItem("Virtual LAN (UDP Multicast)", "socket:mcast");
+      const QString defaultSockMode = QStringLiteral("mcast");
+#else
+      const QString defaultSockMode = QStringLiteral("listen");
+#endif
+      networkModeCombo->addItem("Virtual LAN (TCP Listen)", "socket:listen");
+      networkModeCombo->addItem("Virtual LAN (TCP Connect)", "socket:connect");
       const QString savedNetMode = c["networkMode"].toString("user");
-      int nmIdx = networkModeCombo->findData(savedNetMode.isEmpty() ? "user" : savedNetMode);
+      const QString savedSockMode = c["networkSocketMode"].toString(defaultSockMode);
+      const QString modeKey = savedNetMode == QLatin1String("socket")
+                                  ? QStringLiteral("socket:") + (savedSockMode.isEmpty() ? defaultSockMode : savedSockMode)
+                                  : (savedNetMode.isEmpty() ? QStringLiteral("user") : savedNetMode);
+      int nmIdx = networkModeCombo->findData(modeKey);
       networkModeCombo->setCurrentIndex(nmIdx >= 0 ? nmIdx : 0);
       netModeRow->addWidget(networkModeCombo, 1);
       v->addLayout(netModeRow);
@@ -2525,11 +2536,12 @@ void App::showEditor(bool create) {
       netTargetRow->setSpacing(6);
       netTargetRow->addWidget(label("Bridge / Socket Target:", &d));
       const QString initialTarget =
-          savedNetMode == "socket" ? c["networkSocketEndpoint"].toString("230.0.0.1:1234")
-                                   : c["networkInterface"].toString();
+          savedNetMode == "socket"
+              ? c["networkSocketEndpoint"].toString(savedSockMode == QLatin1String("mcast") ? "230.0.0.1:1234" : "127.0.0.1:4444")
+              : c["networkInterface"].toString();
       networkTargetEdit = new PEdit(initialTarget, &d);
       networkTargetEdit->setObjectName("networkTargetEdit");
-      networkTargetEdit->setPlaceholderText("Bridge name (br0) or host:port");
+      networkTargetEdit->setPlaceholderText("Bridge/TAP name or host:port (127.0.0.1:4444)");
       netTargetRow->addWidget(networkTargetEdit, 1);
       v->addLayout(netTargetRow);
     }
@@ -2703,11 +2715,19 @@ void App::showEditor(bool create) {
                             next["printerName"] = chosenPrinter;
                         }
                         if (networkModeCombo && !copland && !isPippin) {
-                          const QString nm = networkModeCombo->currentData().toString();
-                          if (nm.isEmpty() || nm == "user")
-                            next.remove("networkMode");
-                          else
+                          const QString nmRaw = networkModeCombo->currentData().toString();
+                          QString nm = nmRaw;
+                          if (nmRaw.startsWith("socket:")) {
+                            nm = QStringLiteral("socket");
                             next["networkMode"] = nm;
+                            next["networkSocketMode"] = nmRaw.section(':', 1, 1);
+                          } else {
+                            next.remove("networkSocketMode");
+                            if (nm.isEmpty() || nm == "user")
+                              next.remove("networkMode");
+                            else
+                              next["networkMode"] = nm;
+                          }
                           const QString nic = nicModelCombo ? nicModelCombo->currentData().toString() : QString();
                           if (nic.isEmpty() || nic == "auto")
                             next.remove("networkNICModel");

@@ -18,7 +18,7 @@ Networking is enabled by default (`"networking": true`, controlled by **Enable E
 | **`bridged` (Bridged Network)** | macOS `vmnet` (`ClassicMacNetHelper` via `dgram`), Linux `-nic bridge`, Windows `-nic tap` | Guest receives its own LAN IP via your router’s DHCP server, visible directly to other devices on the network. |
 | **`shared` (VMnet Shared NAT)** | macOS `vmnet` `VMNET_SHARED_MODE` (`ClassicMacNetHelper`) | Host-managed NAT subnet with optional custom IPv4 CIDR (`networkSubnetCIDR`, e.g. `192.168.64.1/24`). |
 | **`host` (Host-Only Network)** | macOS `vmnet` `VMNET_HOST_MODE` (`ClassicMacNetHelper`) | Private isolated network reachable only between this Mac and guest VMs (with optional `networkSubnetCIDR`). |
-| **`socket` (Virtual LAN)** | QEMU `-nic socket` (`mcast`, `listen`, `connect`) | Connects multiple ClassicMac VMs together over UDP multicast (default `230.0.0.1:1234`) or TCP streams. |
+| **`socket` (Virtual LAN)** | QEMU `-nic socket` (`mcast`, `listen`, `connect`) | Connects multiple ClassicMac VMs together over UDP multicast (default `230.0.0.1:1234` on macOS/Linux) or TCP `listen`/`connect` streams (default `127.0.0.1:4444` on Windows, where Winsock2 forbids direct multicast group `bind()`). |
 
 ### Bridged, VMnet Shared & Host-Only on macOS (`ClassicMacNetHelper`)
 

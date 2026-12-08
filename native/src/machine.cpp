@@ -332,9 +332,9 @@ QJsonObject validate(QJsonObject c) {
       if (!c["networkSocketMode"].isString())
         fail("Invalid networkSocketMode option.");
       const QString sm = c["networkSocketMode"].toString().trimmed();
-      if (sm.isEmpty() || sm == "mcast")
+      if (sm.isEmpty())
         c.remove("networkSocketMode");
-      else if (QStringList{"listen", "connect"}.contains(sm))
+      else if (QStringList{"mcast", "listen", "connect"}.contains(sm))
         c["networkSocketMode"] = sm;
       else
         fail("Unsupported networkSocketMode option.");
@@ -874,7 +874,12 @@ QStringList qemuArguments(const Machine &m, int port,
       return nic;
     }
     if (netMode == QLatin1String("socket")) {
-      const QString sockMode = s("networkSocketMode").isEmpty() ? QStringLiteral("mcast") : s("networkSocketMode");
+#ifdef Q_OS_WIN
+      const QString defaultSockMode = QStringLiteral("listen");
+#else
+      const QString defaultSockMode = QStringLiteral("mcast");
+#endif
+      const QString sockMode = s("networkSocketMode").isEmpty() ? defaultSockMode : s("networkSocketMode");
       const QString endpoint = s("networkSocketEndpoint").isEmpty()
                                    ? (sockMode == QLatin1String("mcast") ? QStringLiteral("230.0.0.1:1234")
                                                                          : QStringLiteral("127.0.0.1:4444"))

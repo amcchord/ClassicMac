@@ -1041,13 +1041,20 @@ int selfTest(const QString &fixtures, const QString &output) {
 
       auto sockCfg = pCfg;
       sockCfg["networkMode"] = "socket";
+#ifdef Q_OS_WIN
+      sockCfg["networkSocketMode"] = "listen";
+      sockCfg["networkSocketEndpoint"] = "127.0.0.1:4444";
+      const QString expectedSock = QStringLiteral("socket,model=sungem,listen=127.0.0.1:4444");
+#else
       sockCfg["networkSocketEndpoint"] = "230.0.0.1:1234";
+      const QString expectedSock = QStringLiteral("socket,model=sungem,mcast=230.0.0.1:1234");
+#endif
       sockCfg["printingEnabled"] = true;
       const Model::Machine sockMac{"/fixture/Sock.classic", Model::validate(sockCfg)};
       const auto sockArgs = Model::qemuArguments(sockMac, 6000, QStringLiteral("none"), ports);
       const int sIdx = sockArgs.indexOf(QStringLiteral("-nic"));
-      require(sIdx >= 0 && sockArgs[sIdx + 1] == "socket,model=sungem,mcast=230.0.0.1:1234",
-              "Socket mode must emit mcast endpoint without SLIRP guestfwd");
+      require(sIdx >= 0 && sockArgs[sIdx + 1] == expectedSock,
+              "Socket mode must emit platform endpoint without SLIRP guestfwd");
 
       auto badMacCfg = pCfg;
       badMacCfg["networkMACAddress"] = "01:00:5e:00:00:01";
