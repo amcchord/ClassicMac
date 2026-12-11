@@ -624,6 +624,16 @@ git -C "$QEMU_DIR" apply "$ATI_DIR/classicmac-texture-eviction.patch" || die "Fa
 # (Bugdom's leaves) are not drawn on black (ati-vga,x-tex-alpha=off: old sampling).
 git -C "$QEMU_DIR" apply "$ATI_DIR/retroboot-ati-tex-alpha.patch" || die "Failed to apply ATI Radeon texture alpha patch"
 
+# RetroBoot #28: fewer 3D readbacks. Each patch has an ati-vga switch that
+# defaults on; =off restores the previous behaviour (see ati/README.md).
+for patch in retroboot-ati-wait-until-idle \
+             retroboot-ati-2d-sync-range \
+             retroboot-ati-track-retire \
+             retroboot-ati-gl-present \
+             retroboot-ati-lazy-readback; do
+  git -C "$QEMU_DIR" apply "$ATI_DIR/$patch.patch" || die "Failed to apply $patch.patch"
+done
+
 git -C "$QEMU_DIR" apply "$DISPLAY_DIR/host-resize-reassert.patch" || die "Failed to apply display resize retry patch"
 log "Installing the ClassicMac display backend (-display classicmac)"
 git -C "$QEMU_DIR" apply "$DISPLAY_DIR/classicmac-display.patch" || die "Failed to apply ClassicMac display backend patch"

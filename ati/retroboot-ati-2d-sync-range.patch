@@ -1,0 +1,183 @@
+diff --git a/hw/display/ati.c b/hw/display/ati.c
+index faf5e1b..2a7ce19 100644
+--- a/hw/display/ati.c
++++ b/hw/display/ati.c
+@@ -1608,6 +1608,7 @@ static const Property ati_vga_properties[] = {
+     DEFINE_PROP_UINT32("vgamem_mb", ATIVGAState, vga.vram_size_mb, 16),
+     DEFINE_PROP_STRING("model", ATIVGAState, model),
+     DEFINE_PROP_BOOL("x-wait-until-idle", ATIVGAState, wait_until_idle, true),
++    DEFINE_PROP_BOOL("x-2d-sync-range", ATIVGAState, sync2d_range, true),
+     DEFINE_PROP_UINT16("x-device-id", ATIVGAState, dev_id,
+                        PCI_DEVICE_ID_ATI_RAGE128_PF),
+     DEFINE_PROP_BOOL("guest_hwcursor", ATIVGAState, cursor_guest_mode, false),
+diff --git a/hw/display/ati_2d.c b/hw/display/ati_2d.c
+index 87723f6..66b3576 100644
+--- a/hw/display/ati_2d.c
++++ b/hw/display/ati_2d.c
+@@ -628,6 +628,65 @@ static bool ati_2d_gl_fill(ATIVGAState *s, const ATI2DCtx *c)
+     return true;
+ }
+ 
++/*
++ * VRAM bytes a blit reaches: whole rows of the clipped rectangle, from the
++ * destination (write) or a VRAM source (read), plus a pixel of slack (the
++ * bounds check in ati_2d_run lets a row end one pixel past the pitch).
++ * False when the parameters are odd enough that only a full sync is safe.
++ */
++static bool blt_rows(const ATI2DCtx *c, bool src, uint64_t r[2])
++{
++    QemuRect vis;
++    int stride = src ? c->src_stride : c->dst_stride;
++    int64_t y;
++
++    r[0] = r[1] = 0;
++    if (!qemu_rect_intersect(&c->dst, &c->scissor, &vis)) {
++        return true;                    /* nothing drawn */
++    }
++    y = src ? (int64_t)c->sy + (vis.y - c->dst.y) : vis.y;
++    if (stride <= 0 || y < 0) {
++        return false;
++    }
++    r[0] = (src ? c->src_offset : c->dst_offset) + (uint64_t)y * stride;
++    r[1] = (uint64_t)vis.height * stride + 4;
++    return true;
++}
++
++/*
++ * Before a blit: the 3D targets it reads or writes, and those of a HOST_DATA
++ * blit still open (ati_host_data_finish completes it next), come back from
++ * the renderer (ati_3d_sync_vram).  x-2d-sync-range=off reads back every
++ * target, as the 2D engine did before.
++ */
++static void ati_2d_sync(ATIVGAState *s, uint32_t src_source)
++{
++    ATI2DCtx ctx;
++    uint64_t r[3][2];
++    bool ok;
++
++    if (!s->sync2d_range) {
++        ati_3d_sync(s, ATI_SYNC_2D);
++        return;
++    }
++    setup_2d_blt_ctx(s, &ctx);
++    ok = blt_rows(&ctx, false, r[0]);
++    r[1][0] = r[1][1] = 0;
++    if (src_source == DP_SRC_RECT) {
++        ok = ok && blt_rows(&ctx, true, r[1]);
++    }
++    r[2][0] = r[2][1] = 0;
++    if (s->host_data.active) {
++        memcpy(&ctx, s->host_data.ctx, sizeof(ctx));
++        ok = ok && blt_rows(&ctx, false, r[2]);
++    }
++    if (ok) {
++        ati_3d_sync_vram(s, (const uint64_t (*)[2])r, 3);
++    } else {
++        ati_3d_sync(s, ATI_SYNC_2D);
++    }
++}
++
+ void ati_2d_blt(ATIVGAState *s)
+ {
+     ATI2DCtx ctx;
+@@ -645,7 +704,7 @@ void ati_2d_blt(ATIVGAState *s)
+                 return;
+             }
+         }
+-        ati_3d_sync(s, ATI_SYNC_2D);     /* 2D reads/writes see 3D results */
++        ati_2d_sync(s, src_source);      /* 2D reads/writes see 3D results */
+     }
+     /* Finish any active HOST_DATA blits before starting a new blit */
+     ati_host_data_finish(s);
+diff --git a/hw/display/ati_3d.c b/hw/display/ati_3d.c
+index 4b65f57..e4489ac 100644
+--- a/hw/display/ati_3d.c
++++ b/hw/display/ati_3d.c
+@@ -375,6 +375,65 @@ void ati_3d_sync(ATIVGAState *s, int why)
+     }
+ }
+ 
++/* does the target meet VRAM [off, off + len)? (one outside VRAM always does) */
++static bool track_meets(ATIVGAState *s, ATITrack *k, uint64_t off, uint64_t len)
++{
++    uint64_t koff, contig;
++    uint64_t klen = (uint64_t)k->img.pitch * k->img.h;
++
++    if (ati_mc_translate(s, k->img.mc, &koff, &contig) != ATI_MC_VRAM) {
++        return true;
++    }
++    return off < koff + klen && koff < off + len;
++}
++
++/*
++ * RetroBoot: ati_3d_sync for a 2D blit that reads or writes only the VRAM
++ * ranges r[0..n): on the card the 2D engine sees 3D results where it touches
++ * them, and a target it does not touch stays with the renderer.  Mac OS's ATI
++ * drivers upload every texture with a 2D host-data blit (UT: a few hundred
++ * small lightmaps a second), and reading back every render target for each
++ * of them kept the vCPU waiting a third to a half of the time.  When a target
++ * does meet the blit, the order is ati_3d_sync's: frames in flight land and a
++ * flip waiting for one settles before it is read back.
++ */
++void ati_3d_sync_vram(ATIVGAState *s, const uint64_t (*r)[2], int n)
++{
++    ATI3DState *t = s->r3d;
++    bool meets[MAX_TRACK] = { false };
++    bool any = false;
++
++    if (!t || !t->r) {
++        return;
++    }
++    for (int i = 0; i < MAX_TRACK; i++) {
++        ATITrack *k = &t->track[i];
++        for (int j = 0; k->gl_owned && j < n; j++) {
++            if (r[j][1] && track_meets(s, k, r[j][0], r[j][1])) {
++                meets[i] = any = true;
++                break;
++            }
++        }
++    }
++    if (any) {
++        for (int pass = 0; pass < 2; pass++) {
++            for (int i = 0; i < MAX_TRACK; i++) {
++                ATITrack *k = &t->track[i];
++                if (!k->gl_owned || (pass == 0 ? !k->pending : !meets[i])) {
++                    continue;
++                }
++                t->rb_why[ATI_SYNC_2D]++;
++                track_readback(s, k);
++            }
++            ati_3d_land(s);
++            ati_flip_settle(s);
++        }
++    } else {
++        ati_3d_land(s);
++        ati_flip_settle(s);
++    }
++}
++
+ /* start an asynchronous readback of the GL-owned targets in [mc, mc+len)
+  * that changed since their last read */
+ static void scanout_read_async(ATIVGAState *s, uint64_t mc, uint64_t len)
+diff --git a/hw/display/ati_int.h b/hw/display/ati_int.h
+index 8782ed3..232692b 100644
+--- a/hw/display/ati_int.h
++++ b/hw/display/ati_int.h
+@@ -146,6 +146,9 @@ struct ATIVGAState {
+     /* RetroBoot: WAIT_UNTIL reads back 2D/3D idle-clean once the engine is
+      * idle (x-wait-until-idle; off = the stored value only) */
+     bool wait_until_idle;
++    /* RetroBoot: a 2D blit reads back only the 3D targets it touches
++     * (x-2d-sync-range; off = every target, as before) */
++    bool sync2d_range;
+     /*
+      * RetroBoot: backing store for every MMIO register that has no explicit
+      * handler, so drivers read back what they wrote (R100 has many such
+@@ -215,6 +218,7 @@ void ati_3d_packet(ATIVGAState *s, uint8_t op, const uint32_t *d, unsigned n);
+ void ati_3d_reg_write(ATIVGAState *s, hwaddr addr, uint32_t data);
+ enum { ATI_SYNC_2D, ATI_SYNC_STATUS, ATI_SYNC_VBLANK, ATI_SYNC_N };
+ void ati_3d_sync(ATIVGAState *s, int why);
++void ati_3d_sync_vram(ATIVGAState *s, const uint64_t (*r)[2], int n);
+ void ati_3d_sync_range(ATIVGAState *s, uint64_t mc, uint64_t len);
+ bool ati_3d_flip(ATIVGAState *s, uint64_t mc, uint64_t len);
+ bool ati_3d_range_ready(ATIVGAState *s, uint64_t mc, uint64_t len);
