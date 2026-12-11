@@ -1,0 +1,129 @@
+diff --git a/hw/display/ati.c b/hw/display/ati.c
+index d728119..26c6cca 100644
+--- a/hw/display/ati.c
++++ b/hw/display/ati.c
+@@ -1593,6 +1593,7 @@ static const Property ati_vga_properties[] = {
+     DEFINE_PROP_UINT64("x-linear-aper-size", ATIVGAState, linear_aper_sz, 0),
+     DEFINE_PROP_UINT32("x-debug", ATIVGAState, debug, 0),
+     DEFINE_PROP_UINT32("x-vblank-hz", ATIVGAState, vblank_hz, 60),
++    DEFINE_PROP_BOOL("x-tex-alpha", ATIVGAState, tex_alpha, true),
+     DEFINE_EDID_PROPERTIES(ATIVGAState, i2cddc.edid_info),
+ };
+ 
+diff --git a/hw/display/ati_3d.c b/hw/display/ati_3d.c
+index 4b65f57..2da8aa1 100644
+--- a/hw/display/ati_3d.c
++++ b/hw/display/ati_3d.c
+@@ -1015,6 +1015,22 @@ static void decode_texture(ATIVGAState *s, int u, ATITexUnit *tu)
+     tu->wrap_t = wrap_mode(filt >> 27);
+     argb_to_float(R(s, PP_BORDER_COLOR_0 + u * 4), tu->border);
+     tu->chroma_key = fmt & (1u << 29);
++    if (s->tex_alpha) {
++        /*
++         * ALPHA_IN_MAP (bit 6) says the map has alpha; clear, the texel's
++         * alpha reads 1 (X.org's R100 table sends x1r5g5b5 and x8r8g8b8 as
++         * ARGB1555 and ARGB8888 without it). ALPHA_MASK_ENABLE (bit 28)
++         * keeps texels whose alpha is 0 from being drawn: ATI's RAVE
++         * driver sets it for cut-out textures drawn opaque with Z writes
++         * (Bugdom's clover). The mask tests the map's own alpha, so a
++         * cut-out can still blend as opaque. With filtering, a texel counts
++         * as 0 below half the format's alpha step.
++         */
++        tu->opaque = !(fmt & (1u << 6));
++        tu->alpha_mask = fmt & (1u << 28);
++        tu->mask_below = f == ATI_FMT_ARGB1555 ? 0.5f :
++                         f == ATI_FMT_ARGB4444 ? 0.5f / 15 : 0.5f / 255;
++    }
+ 
+     /*
+      * Device-owned LRU slot table: the vCPU thread is the single authority
+diff --git a/hw/display/ati_3d.h b/hw/display/ati_3d.h
+index 093c21e..7397c99 100644
+--- a/hw/display/ati_3d.h
++++ b/hw/display/ati_3d.h
+@@ -55,6 +55,9 @@ typedef struct ATITexUnit {
+     uint32_t gen;              /* content generation */
+     uint16_t slot;             /* device-assigned GL slot [0, ATI_TEX_SLOTS) */
+     bool chroma_key;
++    bool opaque;               /* no alpha in the map: texel alpha reads 1 */
++    bool alpha_mask;           /* texels whose alpha is 0 are not drawn */
++    float mask_below;          /* the mask's threshold on filtered alpha */
+ } ATITexUnit;
+ 
+ typedef struct ATIStage {
+diff --git a/hw/display/ati_glr.c b/hw/display/ati_glr.c
+index c3b398f..0a1005c 100644
+--- a/hw/display/ati_glr.c
++++ b/hw/display/ati_glr.c
+@@ -88,7 +88,8 @@ struct ATIRenderer {
+     ATIGL gl;
+     GLuint prog, vao, vbo;
+     GLint u_fbsize, u_stage_c, u_stage_a, u_tfactor, u_stage_en, u_tex_en,
+-          u_tex[3], u_alpha, u_alpharef, u_fog, u_fogcol, u_flags, u_solid;
++          u_tex[3], u_alpha, u_alpharef, u_fog, u_fogcol, u_flags, u_solid,
++          u_texa, u_amask;
+     GLRTarget targets[MAX_TARGETS];
+     GLRTexture texs[ATI_TEX_SLOTS];
+     uint64_t tick;
+@@ -472,6 +473,8 @@ static const char *fs_src =
+     "uniform vec4 tfactor[3];\n"
+     "uniform int stage_en;\n"
+     "uniform int tex_en;\n"
++    "uniform ivec4 texa;\n"         /* per unit: alpha mask, opaque (no alpha in map) */
++    "uniform vec4 amask;\n"         /* per unit: mask threshold */
+     "uniform ivec4 alpha;\n"        /* func (0..7), enabled */
+     "uniform vec4 alpha_ref;\n"
+     "uniform ivec4 fog;\n"          /* enabled, source */
+@@ -538,6 +541,11 @@ static const char *fs_src =
+     "  T[1] = (tex_en & 2) != 0 ? sampleu(1, v_t1) : vec4(0.0);\n"
+     "  T[2] = (tex_en & 4) != 0 ? sampleu(2, v_t2) : vec4(0.0);\n"
+     "  T[3] = vec4(0.0);\n"
++    "  for (int u = 0; u < 3; u++) {\n"
++    "    if ((tex_en & (1 << u)) == 0) continue;\n"
++    "    if ((texa.x & (1 << u)) != 0 && T[u].a < amask[u]) discard;\n"
++    "    if ((texa.y & (1 << u)) != 0) T[u].a = 1.0;\n"
++    "  }\n"
+     "  cur = dif;\n"
+     "  for (int s = 0; s < 3; s++) {\n"
+     "    if ((stage_en & (1 << s)) == 0) continue;\n"
+@@ -628,6 +636,8 @@ static bool glr_program(ATIRenderer *r)
+     r->u_fogcol = gl->GetUniformLocation(r->prog, "fogcol");
+     r->u_flags = gl->GetUniformLocation(r->prog, "flags");
+     r->u_solid = gl->GetUniformLocation(r->prog, "solid");
++    r->u_texa = gl->GetUniformLocation(r->prog, "texa");
++    r->u_amask = gl->GetUniformLocation(r->prog, "amask");
+     gl->Uniform1i(gl->GetUniformLocation(r->prog, "tex0"), 0);
+     gl->Uniform1i(gl->GetUniformLocation(r->prog, "tex1"), 1);
+     gl->Uniform1i(gl->GetUniformLocation(r->prog, "tex2"), 2);
+@@ -1014,6 +1024,19 @@ static void glr_draw(ATIRenderer *r, GLRCmd *c)
+         gl->Uniform4iv(r->u_flags, 1, fl);
+         gl->Uniform4fv(r->u_solid, 1, st->solid);
+     }
++    {
++        GLint ta[4] = { 0, 0, 0, 0 };
++        GLfloat am[4] = { 0, 0, 0, 0 };
++        for (int u = 0; u < 3; u++) {
++            if (st->tex_enable & (1 << u)) {
++                ta[0] |= st->tex[u].alpha_mask << u;
++                ta[1] |= st->tex[u].opaque << u;
++                am[u] = st->tex[u].mask_below;
++            }
++        }
++        gl->Uniform4iv(r->u_texa, 1, ta);
++        gl->Uniform4fv(r->u_amask, 1, am);
++    }
+     gl->BindBuffer(GL_ARRAY_BUFFER, r->vbo);
+     gl->BufferData(GL_ARRAY_BUFFER, c->nv * sizeof(ATIVertex), c->v,
+                    GL_STREAM_DRAW);
+diff --git a/hw/display/ati_int.h b/hw/display/ati_int.h
+index 39209d0..4d0950a 100644
+--- a/hw/display/ati_int.h
++++ b/hw/display/ati_int.h
+@@ -157,6 +157,7 @@ struct ATIVGAState {
+     uint8_t mode;
+     uint8_t use_pixman;
+     bool cursor_guest_mode;
++    bool tex_alpha;             /* RetroBoot: x-tex-alpha */
+     bool flip_pending;          /* RetroBoot: display start waits for a readback */
+     uint16_t cursor_size;
+     uint8_t cursor_mode;

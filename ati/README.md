@@ -17,6 +17,7 @@ card are unaffected.
 | `retroboot-ati-r100.patch` | the R100 model: register file, PLLs/CRTC modes, EDID from `xres`/`yres`, command processor (PIO queues, ring, indirect buffers, PCI GART, scratch write-back), 2D engine, 3D engine on a host GL thread, `x-accel-stats` | verbatim from RetroBoot, see Provenance |
 | `classicmac-ati-macos.patch` | ClassicMac: macOS host GL back end (CGL, OpenGL 4.1 Core profile, `OpenGL.framework` loaded with `dlopen()` when the card is realized), GLSL 4.10 shader header, `CLASSICMAC_ATI_3D=off`, the `x-gl-renderer` status property | this repository |
 | `classicmac-texture-eviction.patch` | ClassicMac: device-owned 1,024-slot LRU texture table shared by slot index with `ati_glr.c` so evicted textures always re-upload instead of binding texture 0 (black), exact descriptor matching, sibling-page dirty invalidation, and reset/exit GL cleanup | this repository |
+| `retroboot-ati-tex-alpha.patch` | RetroBoot: texture alpha as the R100 uses it. `ALPHA_MASK_ENABLE` (`PP_TXFORMAT` bit 28) keeps texels whose alpha is 0 from being drawn; with `ALPHA_IN_MAP` (bit 6) clear, texel alpha reads 1. Switch `x-tex-alpha` (default on) | RetroBoot PR, rebased, see Provenance |
 | `openbios-ati-radeon.patch` | OpenBIOS: names the card `ATY,Rage6p`, enables bus mastering, programs the `-g` boot mode through the ATI CRTC and drops the QEMU VGA driver property, only for that device | verbatim from RetroBoot, applied by `scripts/build-openbios.sh` |
 | `tests/test_qemu_ati.py` | build gate: realizes the card on `mac99` and checks GL status and the off switch, plus the standard VGA argument set | this repository |
 | `tests/test_radeon_textures.py` | build gate: qtest 3D regression check verifying evicted textures re-upload after >1,024 and >4,096 textures, `vid_restart`-style reuse, async multi-texture FIFO ordering, same-page rewrites, and `system_reset` | this repository |
@@ -32,6 +33,10 @@ card are unaffected.
   See [the import record](../docs/retroboot-2.0.1-import.md) for coverage and
   the complete patch manifest.
   RetroBoot's base is ClassicMac `3e24594` + QEMU v11.0.2 `e545d8bb9d63`.
+- `retroboot-ati-tex-alpha.patch`: [amcchord/RetroBoot#27](https://github.com/amcchord/RetroBoot/pull/27)
+  at `df8d7d3` (under review), whose patch has SHA-256 `65874d4304fa08bd727a40f86462508bb721c10f406f466c67496fc6e132e059`.
+  Rebased onto ClassicMac's ATI patches with only context changes (the same
+  added and removed lines); this file's SHA-256 is `b4eba6db0031b020fcca8dfea49aa3c6831cbbd49a1090e8dfa394400848639b`.
 - `openbios-ati-radeon.patch`: RetroBoot `emulator/openbios/retroboot-ati-radeon.patch`
   (last changed by `d43e582f11732c3bc38d5358093d6255f75636cf`), SHA-256
   `c6282bb965fdb742d9a5c25bfdacd2aa7c3a1b460971b99b5d64866996bd0a88`. It
@@ -135,3 +140,16 @@ worker binds in O(1) and can never disagree with the device even under deep
 async command queues. `ati_vga_reset()` and `ati_vga_exit()` clear the device
 table and release GL texture objects (`CMD_TEX_RESET`). `tests/test_radeon_textures.py`
 exercises these paths end-to-end through qtest.
+
+## Texture alpha
+
+`retroboot-ati-tex-alpha.patch` decodes two `PP_TXFORMAT` bits the card
+ignored. ATI's RAVE driver draws cut-out textures such as Bugdom's clover and
+flowers opaque, with Z writes, and sets `ALPHA_MASK_ENABLE` (bit 28) so that
+texels whose alpha is 0 are not drawn; they used to come out as black squares.
+With `ALPHA_IN_MAP` (bit 6) clear, as for x1r5g5b5 and x8r8g8b8, the texel's
+alpha now reads 1 instead of the format's unused bits. Both are applied in the
+fragment shader; with filtering, a texel counts as alpha 0 below half the
+format's alpha step. What bit 28 does is inferred from the driver's draws and
+Bugdom's picture; bit 6 follows X.org's R100 texture format table.
+`ati-vga,x-tex-alpha=off` restores the old sampling.
