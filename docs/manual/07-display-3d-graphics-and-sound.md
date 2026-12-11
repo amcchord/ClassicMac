@@ -98,7 +98,7 @@ Instead of requiring a custom guest 3D driver, ClassicMac emulates a PCI **ATI R
 1. **OpenBIOS initialization (`openbios-ati-radeon.patch`):** Because `romfile=` is intentionally left empty (no x86 VGA BIOS is used), ClassicMac's bundled OpenBIOS names the PCI device tree node `ATY,Rage6p`, enables PCI bus mastering, programs the `640 × 480` startup CRTC mode, and removes the generic QEMU VGA driver property.
 2. **Mac OS 9 native ATI drivers:** Inside Mac OS 9, Apple's own retail extensions—**ATI Driver Update**, **ATI Radeon 3D Accelerator**, **ATI Resource Manager**, and **OpenGLRendererATI**—drive the virtual card directly.
 3. **Host GPU OpenGL passthrough:** QEMU's R100 command processor parses ring/PIO/indirect 3D command buffers and queues draws onto a dedicated `ati-gl` thread:
-   - **macOS:** Loads `/System/Library/Frameworks/OpenGL.framework/OpenGL` via `dlopen()` and creates an accelerated **OpenGL 4.1 Core** CGL context (`#version 410 core` shaders rendering into FBOs, read back to VRAM at sync/flip points).
+   - **macOS:** Loads `/System/Library/Frameworks/OpenGL.framework/OpenGL` via `dlopen()` and creates an accelerated **OpenGL 4.1 Core** CGL context (`#version 410 core` shaders rendering into FBOs). A frame is read back to VRAM at each page flip or presenting copy; other render targets stay on the GPU until the guest's CPU touches their VRAM or a 2D operation reads them (see [`ati/README.md`](../../ati/README.md#fewer-3d-readbacks)).
    - **Linux & Windows:** Uses **EGL** (`libEGL.so.1` / `libGLESv2.so.2`) or **WGL** respectively.
 4. **Live status reporting:** ClassicMac queries QOM `/machine/peripheral/ati0` (`x-gl-renderer` and `x-accel-stats`) and displays the active host GPU in **About This Mac** and the guest window status bar (for example, `ATI Radeon, 3D on Apple M5 Max · 1024 × 768`).
 
@@ -108,7 +108,7 @@ flowchart TD
     DRV --> R100["QEMU Emulated ATI Radeon R100 (PCI 1002:5144, Command Processor)"]
     R100 -->|"2D Ops and Hardware Cursor"| FB["VRAM Scanout Buffer (32 MB)"]
     R100 -->|"3D Draws on ati-gl Thread"| GL["Host GPU Backend (macOS CGL 4.1 Core / Linux EGL / Windows WGL)"]
-    GL -->|"FBO Readback at Flip / Sync"| FB
+    GL -->|"FBO Readback at Flip or on CPU Access"| FB
     FB --> OUT["Display Output (classicmac SHM / Qt VNC / Browser noVNC)"]
 ```
 

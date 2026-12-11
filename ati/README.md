@@ -16,6 +16,11 @@ card are unaffected.
 | --- | --- | --- |
 | `retroboot-ati-r100.patch` | the R100 model: register file, PLLs/CRTC modes, EDID from `xres`/`yres`, command processor (PIO queues, ring, indirect buffers, PCI GART, scratch write-back), 2D engine, 3D engine on a host GL thread, `x-accel-stats` | verbatim from RetroBoot, see Provenance |
 | `classicmac-ati-macos.patch` | ClassicMac: macOS host GL back end (CGL, OpenGL 4.1 Core profile, `OpenGL.framework` loaded with `dlopen()` when the card is realized), GLSL 4.10 shader header, `CLASSICMAC_ATI_3D=off`, the `x-gl-renderer` status property | this repository |
+| `retroboot-ati-wait-until-idle.patch` | RetroBoot: `x-wait-until-idle`: while the engine is idle, `WAIT_UNTIL` reads back the 2D/3D idle-clean bits (16, 17) once the 3D output is in VRAM, whatever was last written | RetroBoot PR, rebased, see Provenance |
+| `retroboot-ati-2d-sync-range.patch` | RetroBoot: `x-2d-sync-range`: a 2D blit (texture uploads included) reads back only the render targets it touches | RetroBoot PR, rebased, see Provenance |
+| `retroboot-ati-track-retire.patch` | RetroBoot: `x-track-retire`: a new render target retires the tracked ones it covers | RetroBoot PR, rebased, see Provenance |
+| `retroboot-ati-gl-present.patch` | RetroBoot: `x-gl-present`: a frame shown by a blit (no page flip) is copied in GL and read back asynchronously | RetroBoot PR, rebased, see Provenance |
+| `retroboot-ati-lazy-readback.patch` | RetroBoot: `x-lazy-readback`: after an idle status read, a render target still on the GPU is read back when the CPU first touches its VRAM (MMIO overlay on `vga.vram`) | RetroBoot PR, rebased, see Provenance |
 | `classicmac-texture-eviction.patch` | ClassicMac: device-owned 1,024-slot LRU texture table shared by slot index with `ati_glr.c` so evicted textures always re-upload instead of binding texture 0 (black), exact descriptor matching, sibling-page dirty invalidation, and reset/exit GL cleanup | this repository |
 | `openbios-ati-radeon.patch` | OpenBIOS: names the card `ATY,Rage6p`, enables bus mastering, programs the `-g` boot mode through the ATI CRTC and drops the QEMU VGA driver property, only for that device | verbatim from RetroBoot, applied by `scripts/build-openbios.sh` |
 | `tests/test_qemu_ati.py` | build gate: realizes the card on `mac99` and checks GL status and the off switch, plus the standard VGA argument set | this repository |
@@ -38,6 +43,22 @@ card are unaffected.
   applies to OpenBIOS `e1e703ac` + `powermac/openbios-classic-macos-8.patch`
   alone; RetroBoot's AirPort, sound-objects, PMU and find-wordlist OpenBIOS
   patches are not needed.
+- `retroboot-ati-{wait-until-idle,2d-sync-range,track-retire,gl-present,lazy-readback}.patch`:
+  [amcchord/RetroBoot#28](https://github.com/amcchord/RetroBoot/pull/28) (under review), rebased onto
+  ClassicMac's ATI patches. Three hunks needed more than context: `x-agp`
+  (RetroBoot's OS X AGP patch) is not in ClassicMac, so `x-wait-until-idle`
+  is declared without it; `gl-present`'s `CMD_COPY` sits beside ClassicMac's
+  `CMD_TEX_RESET`; `lazy-readback` keeps ClassicMac's `gl_info` and texture
+  counters and grows the stats buffer to 1,280 bytes. SHA-256 here and in the PR:
+
+  | Patch | ClassicMac | RetroBoot PR | Commit |
+  | --- | --- | --- | --- |
+  | `wait-until-idle` | `04375b5875cc26e439c51fdf3d80daab1789dc3710eba2bfa39f56ac07ac2352` | `d8862e500e513ad7aa68410271737356e7f19a3a8e5f579129f6382a7d80c292` | `94fb03c` |
+  | `2d-sync-range` | `70c768f341df511051959d9894df446e0e181563f8911fb6f6c810c267c3574c` | `c2302559828f7d5b7f0620fc819e0c93eccc82642a703827c090284565a7314e` | `1f056b3` |
+  | `track-retire` | `b177a713c37cc70c1aad58d88ba9ecd37d369cbe00c19011e0bfcb8fb8f58adc` | `5b806902ad8caa501ca3ec99c830f70c1c4e8a0805d1103829ddf4ffa23f96cd` | `7c40ad5` |
+  | `gl-present` | `b42de4a00801f36e73b2a36b9a4c85bb2865b2d509d48649efef29fcd9d4bde0` | `8fb2574be5d3844a46c8db3f32159b62a9d0b2bcdce2b35847b489c5ba6dd134` | `97ef342` |
+  | `lazy-readback` | `43aa956ef2dee2273f8c9fc9962b8ff23988ae1385be4c86b75748c67869dd05` | `cd8ccd92b6eecdd645c6539846db328626e2475f29da2682bba3d8db80b9ca2b` | `46aa655` |
+
 - License: GPL-2.0-or-later, as the QEMU and OpenBIOS files they modify
   (QEMU's `ati*.c` by BALATON Zoltan; additions "Copyright (c) 2026 RetroBoot
   contributors" and "ClassicMac contributors"). The R100 register names and
@@ -106,6 +127,34 @@ On the same guest without restarting Quake or sound, changing only the mask
 from zero to `0x30000` restores 30 uploads/s and clearing it restores the
 slowdown. Fresh-launch, replay and game-input checks use
 `input/tests/superdeluxe-quake3.py`; no game executable or preferences change.
+
+`retroboot-ati-wait-until-idle.patch` (`x-wait-until-idle`, default on) makes
+the read independent of what was last written: while the engine is idle, and
+once the 3D output is in VRAM, `WAIT_UNTIL` reads back with both idle-clean
+bits set. The driver's sync loop (`ARMQSSynchronize`) then stops at its first
+poll even after the guest has programmed the mask without those bits. With the
+switch off, reads return the programmed value and the reset value above still
+applies. The bit meaning comes from the driver's code; no R100 document
+describes the read.
+
+## Fewer 3D readbacks
+
+The 3D engine renders into host GL framebuffers and copies a target back to
+VRAM when the guest might look at it. Five RetroBoot patches skip the copies
+nothing looks at; each has an `ati-vga` switch that defaults on.
+
+| Switch | What was slow | What it does now |
+| --- | --- | --- |
+| `x-wait-until-idle` | Syncs waited out the driver's retry limit when the mask lacked the idle bits | See above |
+| `x-2d-sync-range` | Each 2D blit, texture uploads included, read back every render target | Reads back only the targets the blit touches |
+| `x-track-retire` | A game's old buffer stayed tracked under its new back buffer and blocked the fast clear (Bugdom's menu) | A new target retires the ones it covers |
+| `x-gl-present` | Games that show a frame by copying it read back the whole frame each time | Does the copy in GL and reads it back asynchronously |
+| `x-lazy-readback` | Each idle status read brought back every render target | Waits until the CPU actually touches that memory |
+
+`x-lazy-readback` overlays MMIO regions on `vga.vram` for the targets still
+on the GPU; the first CPU access reads the target back and removes the trap.
+The frame the display shows is still read back at each page flip and GL
+present, in the device, so every display back end gets the same frames.
 
 ## Texel byte order
 
