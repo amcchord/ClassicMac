@@ -1,0 +1,105 @@
+diff --git a/target/ppc/fpu_fast.c.inc b/target/ppc/fpu_fast.c.inc
+index 2cc65b9..f65df2d 100644
+--- a/target/ppc/fpu_fast.c.inc
++++ b/target/ppc/fpu_fast.c.inc
+@@ -210,6 +210,30 @@ static inline bool ff_to_single(double s, bool exact53, uint64_t *res,
+     return true;
+ }
+ 
++/*
++ * ff_to_single(s, EXACT, ...) where s = RN53(x) and EXACT says whether s == x,
++ * evaluating EXACT only when ff_to_single needs it.  Unless s's bits below
++ * single precision are zero (s may be a single) or a midpoint, RN24(s) is
++ * RN24(x) whatever EXACT is, and the result is inexact: x is not a single,
++ * since a single would be a double and then s == x.  So the error-free
++ * transformations stay off the common path and the outcome is unchanged.
++ */
++#define FF_TO_SINGLE_LAZY(s, EXACT, res, inexact)                             \
++    ({                                                                        \
++        double s_ = (s);                                                      \
++        uint64_t lo_ = ff_u(s_) & FF_S_LOW;                                   \
++        ff_to_single(s_, (lo_ == 0 || lo_ == FF_S_HALF) ? (EXACT) : false,    \
++                     res, inexact);                                           \
++    })
++
++/* 2Sum: is s = RN53(x + y) the exact sum (|x|, |y| < 2^1022)? */
++static inline bool ff_sum_exact(double x, double y, double s)
++{
++    double bb = s - x;
++
++    return (x - (s - bb)) + (y - bb) == 0;
++}
++
+ /* a + b (b already negated for subtraction) */
+ static inline bool ff_add(uint64_t a, uint64_t b, bool single, uint64_t *res,
+                           bool *inexact)
+@@ -223,12 +247,12 @@ static inline bool ff_add(uint64_t a, uint64_t b, bool single, uint64_t *res,
+     da = ff_d(a);
+     db = ff_d(b);
+     s = da + db;
++    if (single) {
++        return FF_TO_SINGLE_LAZY(s, ff_sum_exact(da, db, s), res, inexact);
++    }
+     /* 2Sum: s + err == a + b exactly */
+     bb = s - da;
+     err = (da - (s - bb)) + (db - bb);
+-    if (single) {
+-        return ff_to_single(s, err == 0, res, inexact);
+-    }
+     rs = ff_u(s);
+     if (!ff_res_ok(rs) && !ff_zero(rs)) {
+         return false;
+@@ -272,10 +296,12 @@ static inline bool ff_mul(uint64_t a, uint64_t b, bool single, uint64_t *res,
+         *inexact = yd != p;
+         return true;
+     }
+-    exact = ff_mul_exact(ff_sig(a), ff_sig(b));
+     if (single) {
+-        return ff_normal(rp) && ff_to_single(p, exact, res, inexact);
++        return ff_normal(rp) &&
++               FF_TO_SINGLE_LAZY(p, ff_mul_exact(ff_sig(a), ff_sig(b)),
++                                 res, inexact);
+     }
++    exact = ff_mul_exact(ff_sig(a), ff_sig(b));
+     if (!ff_res_ok(rp)) {
+         return false;
+     }
+@@ -306,10 +332,11 @@ static inline bool ff_div(uint64_t a, uint64_t b, bool single, uint64_t *res,
+         return false;
+     }
+     /* a / b == q exactly iff q * b is exact and equals a */
+-    exact = ff_mul_exact(ff_sig(rq), ff_sig(b)) && q * ff_d(b) == ff_d(a);
+     if (single) {
+-        return ff_to_single(q, exact, res, inexact);
++        return FF_TO_SINGLE_LAZY(q, ff_mul_exact(ff_sig(rq), ff_sig(b)) &&
++                                    q * ff_d(b) == ff_d(a), res, inexact);
+     }
++    exact = ff_mul_exact(ff_sig(rq), ff_sig(b)) && q * ff_d(b) == ff_d(a);
+     *res = rq;
+     *inexact = !exact;
+     return true;
+@@ -529,17 +556,19 @@ static inline QEMU_ALWAYS_INLINE int ff_fma_easy(uint64_t a, uint64_t c,
+         double p = ff_d(a) * ff_d(c);
+         double db = ff_d(b);
+         double t = p + db;
+-        double bb = t - p;
+-        double err = (p - (t - bb)) + (db - bb);
+         uint64_t rt = ff_u(t);
++        bool exact;
+ 
+         if (single) {
+-            if (!ff_to_single(t, err == 0, res, inexact)) {
++            if (!FF_TO_SINGLE_LAZY(t, ff_sum_exact(p, db, t), res, inexact)) {
+                 return FF_FMA_FAIL;
+             }
+-        } else if (ff_res_ok(rt) || (ff_zero(rt) && err == 0)) {
++            return FF_FMA_DONE;
++        }
++        exact = ff_sum_exact(p, db, t);
++        if (ff_res_ok(rt) || (ff_zero(rt) && exact)) {
+             *res = rt;
+-            *inexact = err != 0;
++            *inexact = !exact;
+         } else {
+             return FF_FMA_FAIL;
+         }
