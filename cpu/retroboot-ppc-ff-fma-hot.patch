@@ -1,0 +1,191 @@
+diff --git a/target/ppc/fpu_fast.c.inc b/target/ppc/fpu_fast.c.inc
+index ea28938..2cc65b9 100644
+--- a/target/ppc/fpu_fast.c.inc
++++ b/target/ppc/fpu_fast.c.inc
+@@ -315,6 +315,9 @@ static inline bool ff_div(uint64_t a, uint64_t b, bool single, uint64_t *res,
+     return true;
+ }
+ 
++/* ff_fma_easy, ff_fma_hot */
++enum { FF_FMA_DONE, FF_FMA_FAIL, FF_FMA_MORE };
++
+ #if FF_ENABLED
+ typedef unsigned __int128 ff_u128;
+ 
+@@ -479,35 +482,44 @@ static inline bool ff_fma_single_bounded(uint64_t a, uint64_t c, uint64_t b,
+     return true;
+ }
+ 
+-/* fmadd family: madd_flags as for float64_muladd */
+-static bool ff_fma(uint64_t a, uint64_t c, uint64_t b, int madd_flags,
+-                   bool single, uint64_t *res, bool *inexact)
++/*
++ * The fmadd family (madd_flags as for float64_muladd), in two parts.
++ *
++ * ff_fma_hot, inlined into the helpers (no call, stack frame or result in
++ * memory): the cases that need no wide arithmetic, a zero product and a
++ * product exact in double (two singles, or significands that pass the
++ * integer test).  FF_FMA_FAIL: no fast path applies, the original sequence
++ * runs; FF_FMA_MORE: neither case, and the helper tail-calls its _cold
++ * function, which tries ff_fma_rest: the single-precision bound, then exact
++ * 128-bit arithmetic.  Together they take the decisions of the former
++ * single function.
++ */
++static inline QEMU_ALWAYS_INLINE int ff_fma_easy(uint64_t a, uint64_t c,
++                                                 uint64_t b, bool single,
++                                                 uint64_t *res, bool *inexact)
+ {
+-    uint64_t r;
+-
+-    if (madd_flags & float_muladd_negate_c) {
+-        b ^= FF_SIGN;
+-    }
+     if (!ff_normal_or_zero(a) || !ff_normal_or_zero(c) ||
+         !ff_normal_or_zero(b)) {
+-        return false;
++        return FF_FMA_FAIL;
+     }
+     if (ff_zero(a) || ff_zero(c)) {
+         /* zero product: the sum is b, or a signed zero */
+         bool sp = (a ^ c) >> 63;
+         if (ff_zero(b)) {
+-            r = (sp && (b >> 63)) ? FF_SIGN : 0;
++            *res = (sp && (b >> 63)) ? FF_SIGN : 0;
+             *inexact = false;
+         } else if (single) {
+-            if (!ff_to_single(ff_d(b), true, &r, inexact)) {
+-                return false;
++            if (!ff_to_single(ff_d(b), true, res, inexact)) {
++                return FF_FMA_FAIL;
+             }
+         } else {
+-            r = b;
++            *res = b;
+             *inexact = false;
+         }
+-    } else if ((!((a | c) & FF_S_LOW) || ff_mul_exact(ff_sig(a), ff_sig(c))) &&
+-               ff_addend(b) && ff_exp(ff_u(ff_d(a) * ff_d(c))) - 2u < 0x7fcu) {
++        return FF_FMA_DONE;
++    }
++    if ((!((a | c) & FF_S_LOW) || ff_mul_exact(ff_sig(a), ff_sig(c))) &&
++        ff_addend(b) && ff_exp(ff_u(ff_d(a) * ff_d(c))) - 2u < 0x7fcu) {
+         /*
+          * exact product: one 2Sum gives the exact sum.  The integer test
+          * only covers the significand: the product must also be normal, so
+@@ -522,18 +534,49 @@ static bool ff_fma(uint64_t a, uint64_t c, uint64_t b, int madd_flags,
+         uint64_t rt = ff_u(t);
+ 
+         if (single) {
+-            if (!ff_to_single(t, err == 0, &r, inexact)) {
+-                return false;
++            if (!ff_to_single(t, err == 0, res, inexact)) {
++                return FF_FMA_FAIL;
+             }
+         } else if (ff_res_ok(rt) || (ff_zero(rt) && err == 0)) {
+-            r = rt;
++            *res = rt;
+             *inexact = err != 0;
+         } else {
+-            return false;
++            return FF_FMA_FAIL;
+         }
+-    } else if (single && ff_fma_single_bounded(a, c, b, &r, inexact)) {
+-        /* r and inexact set */
+-    } else if (!ff_fma_core(a, c, b, single, &r, inexact)) {
++        return FF_FMA_DONE;
++    }
++    return FF_FMA_MORE;
++}
++
++static inline QEMU_ALWAYS_INLINE int ff_fma_hot(uint64_t a, uint64_t c,
++                                                uint64_t b, int madd_flags,
++                                                bool single, uint64_t *res,
++                                                bool *inexact)
++{
++    int k;
++
++    if (madd_flags & float_muladd_negate_c) {
++        b ^= FF_SIGN;
++    }
++    k = ff_fma_easy(a, c, b, single, res, inexact);
++    if (k == FF_FMA_DONE && (madd_flags & float_muladd_negate_result)) {
++        *res ^= FF_SIGN;
++    }
++    return k;
++}
++
++/* after ff_fma_hot gave FF_FMA_MORE for the same operands */
++static inline bool ff_fma_rest(uint64_t a, uint64_t c, uint64_t b,
++                               int madd_flags, bool single, uint64_t *res,
++                               bool *inexact)
++{
++    uint64_t r;
++
++    if (madd_flags & float_muladd_negate_c) {
++        b ^= FF_SIGN;
++    }
++    if (!(single && ff_fma_single_bounded(a, c, b, &r, inexact)) &&
++        !ff_fma_core(a, c, b, single, &r, inexact)) {
+         return false;
+     }
+     if (madd_flags & float_muladd_negate_result) {
+@@ -612,9 +655,11 @@ FF_BINOP(FDIV, float64_div, div_flags_handler, ff_div, false, false)
+ FF_BINOP(FDIVS, float64r32_div, div_flags_handler, ff_div, false, true)
+ 
+ #if FF_ENABLED
+-#define FF_FMA_FAST(a, c, b, fl, s, r, ix) ff_fma(a, c, b, fl, s, r, ix)
++#define FF_FMA_HOT(a, c, b, fl, s, r, ix) ff_fma_hot(a, c, b, fl, s, r, ix)
++#define FF_FMA_REST(a, c, b, fl, s, r, ix) ff_fma_rest(a, c, b, fl, s, r, ix)
+ #else
+-#define FF_FMA_FAST(a, c, b, fl, s, r, ix) false
++#define FF_FMA_HOT(a, c, b, fl, s, r, ix) FF_FMA_FAIL
++#define FF_FMA_REST(a, c, b, fl, s, r, ix) false
+ #endif
+ 
+ #define FF_FMA1(NAME, FLAGS, SINGLE, SOFT)                                    \
+@@ -629,21 +674,40 @@ ff_##NAME##_slow(CPUPPCState *env, uint64_t a, uint64_t c, uint64_t b,        \
+     r = SOFT(env, a, c, b, FLAGS, ra);                                        \
+     return ff_slow_finish(env, frt, r, ra);                                   \
+ }                                                                             \
+-static inline QEMU_ALWAYS_INLINE uint64_t                                     \
+-ff_##NAME(CPUPPCState *env, uint64_t a, uint64_t c, uint64_t b,               \
+-          uint32_t frt, uintptr_t ra, bool nr)                                \
++/* ff_ok held and ff_fma_hot gave MORE: ff_fma_rest, out of line */        \
++static QEMU_NOINLINE_FF uint64_t                                             \
++ff_##NAME##_cold(CPUPPCState *env, uint64_t a, uint64_t c, uint64_t b,        \
++                 uint32_t frt, uintptr_t ra)                                  \
+ {                                                                             \
+     uint64_t r;                                                               \
+     bool inexact;                                                             \
+                                                                               \
+-    if (likely(ff_ok(env, nr)) &&                                             \
+-        likely(FF_FMA_FAST(a, c, b, FLAGS, SINGLE, &r, &inexact))) {          \
++    if (FF_FMA_REST(a, c, b, FLAGS, SINGLE, &r, &inexact)) {                  \
+         ff_done(env, r, inexact);                                             \
+         FF_STAT(#NAME, true);                                                 \
+         return r;                                                             \
+     }                                                                         \
+     return ff_##NAME##_slow(env, a, c, b, frt, ra);                           \
+ }                                                                             \
++static inline QEMU_ALWAYS_INLINE uint64_t                                     \
++ff_##NAME(CPUPPCState *env, uint64_t a, uint64_t c, uint64_t b,               \
++          uint32_t frt, uintptr_t ra, bool nr)                                \
++{                                                                             \
++    uint64_t r;                                                               \
++    bool inexact;                                                             \
++                                                                              \
++    if (likely(ff_ok(env, nr))) {                                             \
++        switch (FF_FMA_HOT(a, c, b, FLAGS, SINGLE, &r, &inexact)) {           \
++        case FF_FMA_DONE:                                                     \
++            ff_done(env, r, inexact);                                         \
++            FF_STAT(#NAME, true);                                             \
++            return r;                                                         \
++        case FF_FMA_MORE:                                                     \
++            return ff_##NAME##_cold(env, a, c, b, frt, ra);                   \
++        }                                                                     \
++    }                                                                         \
++    return ff_##NAME##_slow(env, a, c, b, frt, ra);                           \
++}                                                                             \
+ uint64_t helper_fast_##NAME(CPUPPCState *env, uint64_t a, uint64_t c,         \
+                             uint64_t b, uint32_t frt)                         \
+ {                                                                             \

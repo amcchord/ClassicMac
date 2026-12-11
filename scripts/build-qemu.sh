@@ -501,12 +501,16 @@ git -C "$QEMU_DIR" apply "$ROOT_DIR/monitor/media-control.patch" || die "Failed 
 # 32-bit hash-MMU translation contexts, host-FPU fast paths for scalar and
 # AltiVec floating point (bit-identical to softfloat), and cached branch
 # destinations. Each is a CPU property that defaults on and can be turned
-# off (-cpu 7400,mmu-contexts=off,fast-fpu=off,fast-branch=off). They need
+# off (-cpu 7400,mmu-contexts=off,fast-fpu=off,fast-branch=off). The last
+# three make the fast FPU paths cheaper (inline fmadd cases, AltiVec
+# multiply-adds with the host's FMA3, the exactness test only where rounding
+# to single needs it) and stay under fast-fpu. They need
 # -ffp-contract=off (configure flags below) so the host compiler never fuses
 # a*b+c into an FMA that rounds differently.
 log "Installing faster PowerPC CPU emulation (MMU contexts, FPU, branch cache)"
 for patch in retroboot-ppc-mmu-contexts retroboot-ppc-fpu-fast \
-             retroboot-ppc-fpu-vmx retroboot-ppc-fpu-r17 retroboot-ppc-branch-cache; do
+             retroboot-ppc-fpu-vmx retroboot-ppc-fpu-r17 retroboot-ppc-branch-cache \
+             retroboot-ppc-ff-fma-hot retroboot-ppc-vmx-fma3 retroboot-ppc-ff-lazy-exact; do
   git -C "$QEMU_DIR" apply "$CPU_DIR/$patch.patch" || die "Failed to apply $patch.patch"
 done
 
