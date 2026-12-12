@@ -14,14 +14,39 @@ final class GuestWindows: ObservableObject {
 
     @Published private(set) var scaleModes: [UUID: GuestDisplayScale] = [:]
     @Published private(set) var fullScreenIDs: Set<UUID> = []
+    @Published private(set) var transientStatuses: [UUID: String] = [:]
+    private var transientStatusWorkItems: [UUID: DispatchWorkItem] = [:]
 
     func isFullScreen(_ id: UUID) -> Bool { fullScreenIDs.contains(id) }
+
+    func showTransientStatus(_ message: String, for id: UUID, duration: TimeInterval = 3.0) {
+        transientStatusWorkItems[id]?.cancel()
+        transientStatuses[id] = message
+        entries[id]?.fullScreenHost?.showTemporaryNotice(message, duration: duration)
+        let work = DispatchWorkItem { [weak self] in
+            self?.transientStatuses.removeValue(forKey: id)
+            self?.transientStatusWorkItems.removeValue(forKey: id)
+        }
+        transientStatusWorkItems[id] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+    }
+
+    func activeGuestVMID() -> UUID? {
+        guard let keyWindow = NSApp.keyWindow else { return nil }
+        for (id, entry) in entries {
+            if entry.window === keyWindow || entry.fullScreen === keyWindow {
+                return id
+            }
+        }
+        return nil
+    }
 
     private final class Entry {
         let session: GuestDisplaySession
         var config: VMConfig
         var window: PlatinumWindow?
         var fullScreen: FullScreenWindow?
+        var fullScreenHost: FullScreenHostView?
         var fullScreenContainer: GuestScreenContainerView?
         var fullScreenScreenObserver: NSObjectProtocol?
         var started = Date()
@@ -148,6 +173,8 @@ final class GuestWindows: ObservableObject {
     func machineStopped(_ id: UUID) {
         fullScreenIDs.remove(id)
         sessionScaleOverrides.removeValue(forKey: id)
+        transientStatusWorkItems.removeValue(forKey: id)?.cancel()
+        transientStatuses.removeValue(forKey: id)
         guard let entry = entries.removeValue(forKey: id) else { return }
         for observer in entry.observers { NotificationCenter.default.removeObserver(observer) }
         if let observer = entry.fullScreenScreenObserver {
@@ -392,10 +419,24 @@ final class GuestWindows: ObservableObject {
         screen.pippinControls = config?.machineFamily == .pippin ? config?.effectivePippinControls : nil
         screen.isPaused = QEMUManager.shared.isPaused(id)
         screen.onToggleFullScreen = { [weak self] in self?.toggleFullScreen(id) }
+        screen.onTakeScreenshot = {
+            _ = QEMUManager.shared.takeScreenshot(for: id)
+        }
+        screen.onToggleMute = { [weak self] in
+            QEMUManager.shared.toggleMute(id)
+            let muted = QEMUManager.shared.isMuted(id)
+            self?.showTransientStatus(muted ? "Sound muted" : "Sound unmuted", for: id, duration: 2.0)
+        }
+        screen.onDropFiles = { [weak self] urls in
+            self?.handleDroppedFiles(urls, for: id)
+        }
 
         let host = FullScreenHostView(container: container, session: entry.session)
         screen.onCaptureChanged = { [weak host] captured in
             host?.updateBanner(captured: captured)
+        }
+        screen.onFlagsChanged = { [weak window] flags in
+            window?.updateOptionMenuReveal(flags: flags)
         }
         window.contentView = host
         window.onFullScreenResize = { [weak self] screenSize in
@@ -413,6 +454,7 @@ final class GuestWindows: ObservableObject {
             }
             self.fullScreenIDs.remove(id)
             entry.fullScreen = nil
+            entry.fullScreenHost = nil
             entry.fullScreenContainer = nil
             window.close()
             self.updateRefreshRate(id)
@@ -424,6 +466,7 @@ final class GuestWindows: ObservableObject {
                 MainActor.assumeIsolated { self?.updateRefreshRate(id) }
             }
         entry.fullScreen = window
+        entry.fullScreenHost = host
         entry.fullScreenContainer = container
         fullScreenIDs.insert(id)
         updateRefreshRate(id)
@@ -431,12 +474,144 @@ final class GuestWindows: ObservableObject {
         window.makeFirstResponder(screen)
         window.toggleFullScreen(nil)
     }
+
+    // MARK: Drag and drop
+
+    static let opticalImageExtensions: Set<String> = ["iso", "cdr", "toast", "dmg", "img"]
+    static let usbDiskExtensions: Set<String> = ["img", "raw", "qcow2", "dmg"]
+
+    func handleDroppedFiles(_ urls: [URL], for id: UUID) {
+        guard !urls.isEmpty, let config = effectiveConfig(for: id) else { return }
+        let manager = QEMUManager.shared
+        let running = manager.isRunning(id)
+        let paused = manager.isPaused(id)
+        let parentWindow = entries[id]?.window
+
+        if urls.count == 1,
+           let url = urls.first,
+           Self.opticalImageExtensions.contains(url.pathExtension.lowercased()),
+           !url.hasDirectoryPath,
+           config.machineFamily != .powerMac7500 {
+            let ext = url.pathExtension.lowercased()
+            let canShare = config.hasSharedFolder && config.sharedFolderPath.map {
+                FileManager.default.fileExists(atPath: $0)
+            } == true
+            let canUSB = running && config.supportsUSBTransferDisk && Self.usbDiskExtensions.contains(ext)
+
+            if canShare || canUSB {
+                var buttons: [PlatinumAlertButton] = [
+                    PlatinumAlertButton("Insert into Optical Drive", role: .default) { [weak self] in
+                        self?.insertDroppedOptical(url, config: config, running: running, paused: paused)
+                    }
+                ]
+                if canUSB {
+                    buttons.append(PlatinumAlertButton("Attach as USB Transfer Disk") { [weak self] in
+                        self?.attachDroppedUSBDisk(url, config: config, running: running, paused: paused)
+                    })
+                }
+                if canShare {
+                    buttons.append(PlatinumAlertButton("Copy to Shared Folder") { [weak self] in
+                        self?.copyDroppedFiles([url], toSharedFolderOf: config)
+                    })
+                }
+                buttons.append(PlatinumAlertButton("Cancel", role: .cancel))
+                WindowManager.shared.alert(
+                    .note,
+                    "Use \u{201C}\(url.lastPathComponent)\u{201D} with \u{201C}\(config.name)\u{201D}?",
+                    informative: "Choose whether to insert this image into the virtual optical drive or transfer it to the Mac.",
+                    buttons: buttons,
+                    parent: parentWindow,
+                    width: 480
+                )
+            } else {
+                insertDroppedOptical(url, config: config, running: running, paused: paused)
+            }
+            return
+        }
+
+        if config.hasSharedFolder,
+           let sharedPath = config.sharedFolderPath,
+           FileManager.default.fileExists(atPath: sharedPath) {
+            copyDroppedFiles(urls, toSharedFolderOf: config)
+        } else {
+            let guidance: String
+            if config.supportsUSBTransferDisk && !config.machineFamily.supportsSharedFolder {
+                guidance = "Mac OS X on Power Mac G4 does not use Shared Folders. Open Media… to attach a live USB Transfer Disk, or drop a disc image (.iso, .cdr, .toast, .img) to insert it."
+            } else {
+                guidance = "Choose a Shared Folder in Get Info → Sharing & Storage (while shut down) so files dropped on this window copy straight to the Mac's desktop."
+            }
+            WindowManager.shared.alert(
+                .note,
+                "No Shared Folder Configured for \u{201C}\(config.name)\u{201D}",
+                informative: guidance,
+                buttons: [PlatinumAlertButton("OK", role: .default)],
+                parent: parentWindow
+            )
+        }
+    }
+
+    private func insertDroppedOptical(_ url: URL, config: VMConfig, running: Bool, paused: Bool) {
+        let vmID = config.id
+        Task { [weak self] in
+            let ok = await MediaController.shared.change(.disc, path: url.path, config: config, running: running, paused: paused)
+            if ok {
+                self?.showTransientStatus("Inserted \(url.lastPathComponent)", for: vmID)
+            } else if let err = MediaController.shared.errors[vmID] {
+                WindowManager.shared.presentError(AppError("Couldn't Insert Disc", err)) {}
+            }
+        }
+    }
+
+    private func attachDroppedUSBDisk(_ url: URL, config: VMConfig, running: Bool, paused: Bool) {
+        let vmID = config.id
+        Task { [weak self] in
+            let ok = await MediaController.shared.attachUSBTransferDisk(path: url.path, config: config, running: running, paused: paused)
+            if ok {
+                self?.showTransientStatus("Attached USB disk \(url.lastPathComponent)", for: vmID)
+            } else if let err = MediaController.shared.errors[vmID] {
+                WindowManager.shared.presentError(AppError("Couldn't Attach USB Disk", err)) {}
+            }
+        }
+    }
+
+    private func copyDroppedFiles(_ urls: [URL], toSharedFolderOf config: VMConfig) {
+        guard let sharedPath = config.sharedFolderPath else { return }
+        let destDir = URL(fileURLWithPath: sharedPath, isDirectory: true)
+        let vmID = config.id
+        showTransientStatus("Copying \(urls.count) item\(urls.count == 1 ? "" : "s") to Shared Folder…", for: vmID, duration: 5.0)
+        Task { [weak self] in
+            let result: Result<Int, Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    let fm = FileManager.default
+                    var copied = 0
+                    for src in urls {
+                        let target = VMStore.uniqueFileURL(in: destDir, suggestedName: src.lastPathComponent)
+                        try fm.copyItem(at: src, to: target)
+                        copied += 1
+                    }
+                    return .success(copied)
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            switch result {
+            case .success(let count):
+                self?.showTransientStatus("Copied \(count) item\(count == 1 ? "" : "s") to “\(config.sharedVolumeName)”", for: vmID)
+            case .failure(let error):
+                WindowManager.shared.presentError(
+                    AppError("Couldn't Copy Files to Shared Folder", error.localizedDescription)
+                ) {}
+            }
+        }
+    }
 }
 
 private final class FullScreenWindow: NSWindow, NSWindowDelegate {
     var onDidExitFullScreen: (() -> Void)?
     var onFullScreenResize: ((CGSize) -> Void)?
     private var didExit = false
+    private var savedPresentationOptions: NSApplication.PresentationOptions?
+    private var optionMenuRevealActive = false
 
     override init(contentRect: NSRect, styleMask style: NSWindow.StyleMask,
                   backing backingStoreType: NSWindow.BackingStoreType, defer flag: Bool) {
@@ -445,7 +620,28 @@ private final class FullScreenWindow: NSWindow, NSWindowDelegate {
         delegate = self
     }
 
+    func window(
+        _ window: NSWindow,
+        willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions
+    ) -> NSApplication.PresentationOptions {
+        [.fullScreen, .hideMenuBar, .hideDock]
+    }
+
+    func updateOptionMenuReveal(flags: NSEvent.ModifierFlags) {
+        guard styleMask.contains(.fullScreen) else { return }
+        let optionHeld = flags.contains(.option) && !flags.contains(.command) && !flags.contains(.control)
+        if optionHeld && !optionMenuRevealActive {
+            optionMenuRevealActive = true
+            NSApp.presentationOptions = [.fullScreen, .autoHideMenuBar, .autoHideDock]
+        } else if !optionHeld && optionMenuRevealActive {
+            optionMenuRevealActive = false
+            NSApp.presentationOptions = [.fullScreen, .hideMenuBar, .hideDock]
+        }
+    }
+
     func windowDidEnterFullScreen(_ notification: Notification) {
+        savedPresentationOptions = NSApp.presentationOptions
+        NSApp.presentationOptions = [.fullScreen, .hideMenuBar, .hideDock]
         if let screenSize = (screen ?? NSScreen.main)?.frame.size {
             onFullScreenResize?(screenSize)
         }
@@ -457,11 +653,23 @@ private final class FullScreenWindow: NSWindow, NSWindowDelegate {
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
+        restorePresentationOptions()
         finishExit()
     }
 
     func windowWillClose(_ notification: Notification) {
+        restorePresentationOptions()
         finishExit()
+    }
+
+    private func restorePresentationOptions() {
+        optionMenuRevealActive = false
+        if let saved = savedPresentationOptions {
+            NSApp.presentationOptions = saved
+            savedPresentationOptions = nil
+        } else {
+            NSApp.presentationOptions = []
+        }
     }
 
     private func finishExit() {
@@ -538,6 +746,18 @@ private final class FullScreenHostView: NSView {
         return hit === banner ? container.screenView : hit
     }
 
+    func showTemporaryNotice(_ message: String, duration: TimeInterval = 3.0) {
+        hideWork?.cancel()
+        banner.stringValue = "  \(message)  "
+        banner.isHidden = false
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.updateBanner(captured: self.container.screenView.isMouseCaptured)
+        }
+        hideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+    }
+
     func updateBanner(captured: Bool, showExitHint: Bool = false) {
         hideWork?.cancel()
         if captured {
@@ -549,13 +769,13 @@ private final class FullScreenHostView: NSView {
             banner.stringValue = "  Click the screen to capture the mouse. Press Control-Command-F to exit full screen.  "
             banner.isHidden = false
         } else if showExitHint {
-            banner.stringValue = "  Press Control-Command-F to exit full screen.  "
+            banner.stringValue = "  Control-Command-F exits full screen · Hold Option to reveal the macOS menu bar  "
             banner.isHidden = false
             let work = DispatchWorkItem { [weak self] in
                 self?.banner.isHidden = true
             }
             hideWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4.5, execute: work)
         } else {
             banner.isHidden = true
         }
@@ -606,6 +826,13 @@ struct GuestWindowContent: View {
                             isPaused: paused,
                             isSuspended: windows.isFullScreen(vmID),
                             onToggleFullScreen: { GuestWindows.shared.toggleFullScreen(vmID) },
+                            onTakeScreenshot: { _ = QEMUManager.shared.takeScreenshot(for: vmID) },
+                            onToggleMute: {
+                                QEMUManager.shared.toggleMute(vmID)
+                                let muted = QEMUManager.shared.isMuted(vmID)
+                                GuestWindows.shared.showTransientStatus(muted ? "Sound muted" : "Sound unmuted", for: vmID, duration: 2.0)
+                            },
+                            onDropFiles: { urls in GuestWindows.shared.handleDroppedFiles(urls, for: vmID) },
                             onCaptureChanged: { captured = $0 })
                 if !state.revealed {
                     StartupCurtain(started: curtainStart, screenSize: state.surfaceSize)
@@ -640,11 +867,25 @@ struct GuestWindowContent: View {
     }
 
     private func toolbarButtons(compact: Bool) -> some View {
-        HStack(spacing: 6) {
-            PlatinumBevelButton(compact ? nil : "Shut Down…", icon: "power") { manager.requestStop(vmID) }
-                .help("Shut Down…")
+        let muted = manager.isMuted(vmID)
+        return HStack(spacing: 6) {
+            PlatinumBevelButton(compact ? nil : "Shut Down…", icon: "power") {
+                if NSEvent.modifierFlags.contains(.option) {
+                    manager.forceStop(vmID)
+                } else {
+                    manager.requestStop(vmID)
+                }
+            }
+                .help("Shut Down… (Hold Option to Force Shut Down)")
                 .accessibilityLabel("Shut Down…")
-            PlatinumBevelButton("Restart") { manager.reboot(vmID) }
+            PlatinumBevelButton("Restart") {
+                if NSEvent.modifierFlags.contains(.option) {
+                    manager.forceReboot(vmID)
+                } else {
+                    manager.reboot(vmID)
+                }
+            }
+                .help("Restart (Hold Option to Force Restart)")
             PlatinumBevelButton(paused ? "Resume" : "Pause") {
                 if paused { manager.resume(vmID) } else { manager.pause(vmID) }
             }
@@ -663,6 +904,15 @@ struct GuestWindowContent: View {
                     .disabled(paused || !state.revealed)
                     .help("Paste Text…")
                     .accessibilityLabel("Paste Text…")
+                if config?.sound == true {
+                    PlatinumBevelButton(compact ? nil : (muted ? "Unmute" : "Mute"), icon: muted ? "speaker_mute" : "sound") {
+                        manager.toggleMute(vmID)
+                        let nowMuted = manager.isMuted(vmID)
+                        windows.showTransientStatus(nowMuted ? "Sound muted" : "Sound unmuted", for: vmID, duration: 2.0)
+                    }
+                    .help("Mute / Unmute Sound (⌥⌘M)")
+                    .accessibilityLabel(muted ? "Unmute" : "Mute")
+                }
             }
             Spacer(minLength: 6)
             if !compact {
@@ -684,10 +934,14 @@ struct GuestWindowContent: View {
     }
 
     private var status: String {
+        if let transient = windows.transientStatuses[vmID] { return transient }
         if captured { return "The mouse is captured. Press Control-Option to release it." }
         if state.revealed && state.pointerRelative { return "Click the screen to capture the mouse for this game." }
         if !state.revealed { return "Starting up…" }
         var parts: [String] = []
+        if manager.isMuted(vmID) {
+            parts.append("Muted")
+        }
         if let config, QEMUManager.effectiveGraphicsCard(for: config) == .atiRadeon {
             if let renderer = manager.atiRenderers[vmID], !renderer.isEmpty {
                 parts.append("ATI Radeon, 3D on \(renderer)")

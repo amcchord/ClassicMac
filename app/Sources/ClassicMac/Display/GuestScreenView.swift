@@ -88,10 +88,17 @@ final class GuestScreenNSView: NSView {
         }
     }
     var onToggleFullScreen: (() -> Void)?
+    var onTakeScreenshot: (() -> Void)?
+    var onToggleMute: (() -> Void)?
+    var onDropFiles: (([URL]) -> Void)?
+    var onFlagsChanged: ((NSEvent.ModifierFlags) -> Void)?
     var onCaptureChanged: ((Bool) -> Void)?
 
     private let imageLayer = CALayer()
     private let cursorLayer = CALayer()
+    private var sharpBilinearRenderer: SharpBilinearMetalRenderer?
+    private var lastFrameContents: Any?
+    private var usesSharpBilinear = false
     private nonisolated(unsafe) var displayLinkRef: CADisplayLink?
     private var lastPresentedGeneration: UInt64 = 0
     private var lastCursorScale: CGFloat = 0
@@ -114,6 +121,9 @@ final class GuestScreenNSView: NSView {
     private var hasCursorPosition = false
     private var guestCursor: NSCursor?
     private var cursorVisible = true
+    private var windowIsActive = true
+    private var pointerInsideView = true
+    private var isDropHighlighted = false
 
     // Exposed internally for tests and container layout.
     var currentSurfaceSize: CGSize { surfaceSize }
@@ -158,6 +168,7 @@ final class GuestScreenNSView: NSView {
         cursorLayer.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull(), "hidden": NSNull()]
         cursorLayer.isHidden = true
         layer?.addSublayer(cursorLayer)
+        registerForDraggedTypes([.fileURL])
         bindState()
     }
 
@@ -218,6 +229,7 @@ final class GuestScreenNSView: NSView {
         state.$bootCount.sink { [weak self] _ in
             guard let self else { return }
             self.lastPresentedGeneration = 0
+            self.lastFrameContents = nil
             self.imageLayer.contents = nil
             self.cursorLayer.contents = nil
             self.cursorLayer.isHidden = true
@@ -239,6 +251,9 @@ final class GuestScreenNSView: NSView {
         displayLinkRef = nil
         NotificationCenter.default.removeObserver(self)
         guard let window else {
+            windowIsActive = false
+            pointerInsideView = false
+            updateCursorLayer()
             releaseCapture()
             releaseHeldInputs()
             MainActor.assumeIsolated {
@@ -246,6 +261,9 @@ final class GuestScreenNSView: NSView {
             }
             return
         }
+        windowIsActive = window.isKeyWindow
+        pointerInsideView = isPointerCurrentlyInside()
+        updateCursorLayer()
         let link = displayLink(target: self, selector: #selector(tick))
         link.add(to: .main, forMode: .common)
         displayLinkRef = link
@@ -274,20 +292,32 @@ final class GuestScreenNSView: NSView {
 
     @objc func drawLatestFrame() {
         guard let contents = session.presentFrame(lastGeneration: &lastPresentedGeneration, force: true) else { return }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        imageLayer.contents = contents
-        CATransaction.commit()
+        presentFrameContents(contents)
     }
 
     @objc private func tick() {
         guard isDisplayActive else { return }
         if let contents = session.presentFrame(lastGeneration: &lastPresentedGeneration) {
+            presentFrameContents(contents)
+        }
+    }
+
+    private func presentFrameContents(_ contents: Any) {
+        lastFrameContents = contents
+        if usesSharpBilinear, let renderer = sharpBilinearRenderer, renderer.render(contents: contents) {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            imageLayer.contents = contents
+            renderer.layer.isHidden = false
+            imageLayer.isHidden = true
             CATransaction.commit()
+            return
         }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        sharpBilinearRenderer?.layer.isHidden = true
+        imageLayer.isHidden = false
+        imageLayer.contents = contents
+        CATransaction.commit()
     }
 
     private func attachPippinControllerIfKey() {
@@ -299,15 +329,27 @@ final class GuestScreenNSView: NSView {
     }
 
     @objc private func windowBecameKey() {
+        windowIsActive = true
+        pointerInsideView = isPointerCurrentlyInside()
+        updateCursorLayer()
         attachPippinControllerIfKey()
     }
 
     @objc private func windowResigned() {
+        windowIsActive = false
+        pointerInsideView = false
+        updateCursorLayer()
         releaseCapture()
         releaseHeldInputs()
         MainActor.assumeIsolated {
             PippinControllerManager.shared.detach(session: session)
         }
+    }
+
+    private func isPointerCurrentlyInside() -> Bool {
+        guard let window else { return true }
+        let loc = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        return bounds.contains(loc)
     }
 
     // MARK: Layout
@@ -344,6 +386,19 @@ final class GuestScreenNSView: NSView {
         }
         let viewport = enclosingScrollView?.contentView.bounds.size ?? bounds.size
         scale = resolvedScale(forViewport: viewport)
+        let backingScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1
+        let wantSharpBilinear = SharpBilinearMath.shouldUseSharpBilinear(
+            scaleMode: scaleMode,
+            scale: scale,
+            backingScale: backingScale
+        )
+        if wantSharpBilinear && sharpBilinearRenderer == nil {
+            if let renderer = SharpBilinearMetalRenderer() {
+                sharpBilinearRenderer = renderer
+                layer?.insertSublayer(renderer.layer, above: imageLayer)
+            }
+        }
+        usesSharpBilinear = wantSharpBilinear && sharpBilinearRenderer != nil
         imageLayer.magnificationFilter = (scaleMode == .fit && scale != floor(scale)) ? .linear : .nearest
         let size = scaledSurfaceSize(forScale: scale)
         imageRect = CGRect(x: ((bounds.width - size.width) / 2).rounded(.down),
@@ -352,7 +407,17 @@ final class GuestScreenNSView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         imageLayer.frame = imageRect
+        if let renderer = sharpBilinearRenderer {
+            renderer.updateGeometry(frame: imageRect, backingScale: backingScale)
+            if !usesSharpBilinear {
+                renderer.layer.isHidden = true
+                imageLayer.isHidden = false
+            }
+        }
         CATransaction.commit()
+        if usesSharpBilinear, let contents = lastFrameContents {
+            presentFrameContents(contents)
+        }
         updateCursorLayer()
         window?.invalidateCursorRects(for: self)
         if !hasCursorPosition, scale != lastCursorScale {
@@ -391,7 +456,8 @@ final class GuestScreenNSView: NSView {
     private func updateCursorLayer() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if hasCursorPosition, cursorVisible, let image = cursorImage, !imageRect.isEmpty, scale > 0 {
+        let cursorAllowedByFocus = (window == nil) || (windowIsActive && (pointerInsideView || captured))
+        if cursorAllowedByFocus, hasCursorPosition, cursorVisible, let image = cursorImage, !imageRect.isEmpty, scale > 0 {
             cursorLayer.contents = image
             cursorLayer.magnificationFilter = (scaleMode == .fit && scale != floor(scale)) ? .linear : .nearest
             cursorLayer.frame = CGRect(
@@ -435,8 +501,18 @@ final class GuestScreenNSView: NSView {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         for area in trackingAreas { removeTrackingArea(area) }
-        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect],
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
                                        owner: self, userInfo: nil))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        pointerInsideView = true
+        updateCursorLayer()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        pointerInsideView = false
+        updateCursorLayer()
     }
 
     private func move(_ event: NSEvent) {
@@ -573,11 +649,20 @@ final class GuestScreenNSView: NSView {
     ]
 
     override func keyDown(with event: NSEvent) {
-        if !event.isARepeat,
-           event.modifierFlags.contains([.control, .command]),
-           event.keyCode == 0x03 { // kVK_ANSI_F
-            onToggleFullScreen?()
-            return
+        if !event.isARepeat {
+            let mods = event.modifierFlags.intersection([.control, .command, .option, .shift])
+            if mods == [.control, .command] && event.keyCode == 0x03 { // kVK_ANSI_F
+                onToggleFullScreen?()
+                return
+            }
+            if mods == [.control, .command] && event.keyCode == 0x01 { // kVK_ANSI_S
+                onTakeScreenshot?()
+                return
+            }
+            if mods == [.option, .command] && event.keyCode == 0x2E { // kVK_ANSI_M
+                onToggleMute?()
+                return
+            }
         }
         guard !isPaused, !event.isARepeat else { return }
         if let vmID = pippinVMID,
@@ -616,6 +701,7 @@ final class GuestScreenNSView: NSView {
     }
 
     override func flagsChanged(with event: NSEvent) {
+        onFlagsChanged?(event.modifierFlags)
         guard !isPaused else { return }
         let code = event.keyCode
         if code == 57 {
@@ -671,6 +757,46 @@ final class GuestScreenNSView: NSView {
         return true
     }
 
+    // MARK: Drag and drop
+
+    private func droppedFileURLs(from sender: NSDraggingInfo) -> [URL] {
+        let items = sender.draggingPasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL] ?? []
+        return items.filter { $0.isFileURL }
+    }
+
+    private func setDropHighlighted(_ highlighted: Bool) {
+        guard isDropHighlighted != highlighted else { return }
+        isDropHighlighted = highlighted
+        layer?.borderWidth = highlighted ? 3 : 0
+        layer?.borderColor = highlighted ? NSColor.selectedControlColor.cgColor : nil
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard onDropFiles != nil, !droppedFileURLs(from: sender).isEmpty else { return [] }
+        setDropHighlighted(true)
+        return .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard onDropFiles != nil, !droppedFileURLs(from: sender).isEmpty else { return [] }
+        return .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        setDropHighlighted(false)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        setDropHighlighted(false)
+        let urls = droppedFileURLs(from: sender)
+        guard !urls.isEmpty, let onDropFiles else { return false }
+        onDropFiles(urls)
+        return true
+    }
+
     // Test hooks
     func setTestGeometry(surfaceSize: CGSize, imageRect: CGRect, scale: CGFloat) {
         self.surfaceSize = surfaceSize
@@ -681,6 +807,12 @@ final class GuestScreenNSView: NSView {
     func setTestButtonState(button0: Bool = false, rightAsControl: Bool = false) {
         self.button0Down = button0
         self.rightButtonAsControl = rightAsControl
+    }
+
+    func setTestFocusState(windowActive: Bool, pointerInside: Bool) {
+        self.windowIsActive = windowActive
+        self.pointerInsideView = pointerInside
+        updateCursorLayer()
     }
 }
 
@@ -760,6 +892,9 @@ struct GuestScreen: NSViewRepresentable {
     let isPaused: Bool
     var isSuspended: Bool = false
     let onToggleFullScreen: () -> Void
+    var onTakeScreenshot: (() -> Void)? = nil
+    var onToggleMute: (() -> Void)? = nil
+    var onDropFiles: (([URL]) -> Void)? = nil
     let onCaptureChanged: (Bool) -> Void
 
     func makeNSView(context: Context) -> GuestScreenContainerView {
@@ -774,6 +909,9 @@ struct GuestScreen: NSViewRepresentable {
         view.isPaused = isPaused
         view.isSuspended = isSuspended
         view.onToggleFullScreen = onToggleFullScreen
+        view.onTakeScreenshot = onTakeScreenshot
+        view.onToggleMute = onToggleMute
+        view.onDropFiles = onDropFiles
         view.onCaptureChanged = onCaptureChanged
         DispatchQueue.main.async { container.window?.makeFirstResponder(view) }
         return container
@@ -790,6 +928,9 @@ struct GuestScreen: NSViewRepresentable {
         view.isPaused = isPaused
         view.isSuspended = isSuspended
         view.onToggleFullScreen = onToggleFullScreen
+        view.onTakeScreenshot = onTakeScreenshot
+        view.onToggleMute = onToggleMute
+        view.onDropFiles = onDropFiles
         view.onCaptureChanged = onCaptureChanged
     }
 }

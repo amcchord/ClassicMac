@@ -99,6 +99,9 @@ struct MediaDrawerView: View {
                         }
                     }
                 }
+                if config.supportsUSBTransferDisk {
+                    usbTransferDiskSection
+                }
                 if config.machineFamily.supportsExtraDisks && !config.effectiveExtraDiskPaths.isEmpty {
                     PlatinumGroupBox("Additional Hard Drives") {
                         VStack(alignment: .leading, spacing: 6) {
@@ -322,6 +325,85 @@ struct MediaDrawerView: View {
 
     private var discLiveBlocked: Bool {
         isLive(.disc) && (isPaused || snapshot == nil)
+    }
+
+    @ViewBuilder
+    private var usbTransferDiskSection: some View {
+        let attachedPath = controller.usbTransferPaths[config.id]
+        let usbBlocked = !isRunning || isPaused || busy
+        PlatinumGroupBox("USB Transfer Disk") {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 10) {
+                    PlatinumIcon("usb", size: 16, dimmed: attachedPath == nil)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(attachedPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Not attached")
+                            .platinumText(attachedPath == nil ? .disabled : .emphasis)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(attachedPath ?? "")
+                        Text(isRunning
+                             ? (attachedPath == nil ? "Ready to hot-plug a writable USB disk." : "Attached live over USB.")
+                             : "Start up this Mac to hot-plug a writable USB transfer disk.")
+                            .platinumText(.detail)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 6)
+                    if attachedPath == nil {
+                        PlatinumButton("Attach…", minWidth: 72, action: chooseUSBTransferDisk)
+                            .disabled(usbBlocked)
+                        PlatinumButton("New 256 MB…", minWidth: 96, action: createBlankUSBTransferDisk)
+                            .disabled(usbBlocked)
+                    } else {
+                        PlatinumButton("Eject", minWidth: 64) {
+                            let vmID = config.id
+                            Task {
+                                _ = await controller.detachUSBTransferDisk(for: vmID, running: isRunning, paused: isPaused)
+                            }
+                        }
+                        .disabled(usbBlocked)
+                    }
+                }
+                Text("Hot-plugs a writable .img/.raw/.qcow2 disk while running without restarting. Eject the disk inside Mac OS before clicking Eject.")
+                    .platinumText(.detail)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func chooseUSBTransferDisk() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = ["img", "raw", "qcow2", "dmg"].compactMap { UTType(filenameExtension: $0) }
+        panel.message = "Choose a writable disk image to hot-plug over USB (.img, .raw, or .qcow2)."
+        panel.prompt = "Attach"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let current = config
+        Task {
+            _ = await controller.attachUSBTransferDisk(path: url.path, config: current, running: isRunning, paused: isPaused)
+        }
+    }
+
+    private func createBlankUSBTransferDisk() {
+        let panel = NSSavePanel()
+        panel.title = "Create Blank USB Transfer Disk"
+        panel.message = "Creates a sparse 256 MB raw disk image and attaches it live via USB. Initialize it in Mac OS once attached."
+        panel.nameFieldStringValue = "Transfer Disk.img"
+        panel.allowedContentTypes = [UTType(filenameExtension: "img") ?? .data]
+        panel.directoryURL = AppPaths.mediaDir
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let current = config
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                QEMUManager.createRawImage(at: url, sizeArgument: "256M")
+            }.value
+            switch result {
+            case .success:
+                _ = await controller.attachUSBTransferDisk(path: url.path, config: current, running: isRunning, paused: isPaused)
+            case .failure(let msg):
+                WindowManager.shared.presentError(AppError("Couldn't Create Transfer Disk", msg)) {}
+            }
+        }
     }
 
     @ViewBuilder

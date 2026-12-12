@@ -131,6 +131,7 @@ enum MachineFamily: String, Codable, CaseIterable, Identifiable {
     var supportsFloppyDisk: Bool { self == .quadra800 }
     var supportsHardDisk: Bool { self != .pippin }
     var supportsExtraDisks: Bool { self != .pippin && self != .powerMac7500 }
+    var supportsUSBTransferDisk: Bool { self == .powerMacG4 || self == .powerMacOSX || self == .powerMacG5 }
     var usesPRAMImage: Bool { self == .quadra800 }
 }
 
@@ -347,6 +348,7 @@ struct VMConfig: Codable, Identifiable, Hashable {
     var networkPortForwards: [NetworkPortForward]?
     var networkSocketMode: NetworkSocketMode?
     var networkSocketEndpoint: String?
+    var retroWebProxy: Bool
     var sound: Bool
     var printingEnabled: Bool
     var printerName: String?
@@ -414,7 +416,7 @@ struct VMConfig: Codable, Identifiable, Hashable {
         case useBrowserDisplay
         case cdImagePath, bootFromCD, floppyImagePath, bootFromFloppy
         case networking, networkMode, networkInterface, networkSubnetCIDR, networkMACAddress
-        case networkNICModel, networkPortForwards, networkSocketMode, networkSocketEndpoint
+        case networkNICModel, networkPortForwards, networkSocketMode, networkSocketEndpoint, retroWebProxy
         case sound, printingEnabled, printerName, useG4CPU, useVirtioDisk, sharedFolderPath, extraDiskPaths, graphicsCard
         case classicInputHelpers, legacyMouseTracking, mouseDPI, tabletInput, toolsCDInserted
         case toolsDeliveryVersion
@@ -447,6 +449,7 @@ struct VMConfig: Codable, Identifiable, Hashable {
          networkPortForwards: [NetworkPortForward]? = nil,
          networkSocketMode: NetworkSocketMode? = nil,
          networkSocketEndpoint: String? = nil,
+         retroWebProxy: Bool = false,
          sound: Bool = true,
          printingEnabled: Bool = false,
          printerName: String? = nil,
@@ -495,6 +498,7 @@ struct VMConfig: Codable, Identifiable, Hashable {
         self.networkPortForwards = networkPortForwards
         self.networkSocketMode = networkSocketMode
         self.networkSocketEndpoint = networkSocketEndpoint
+        self.retroWebProxy = retroWebProxy
         self.sound = sound
         self.printingEnabled = printingEnabled
         self.printerName = printerName
@@ -602,6 +606,7 @@ struct VMConfig: Codable, Identifiable, Hashable {
         networkPortForwards = try c.decodeIfPresent([NetworkPortForward].self, forKey: .networkPortForwards)
         networkSocketMode = try c.decodeIfPresent(NetworkSocketMode.self, forKey: .networkSocketMode)
         networkSocketEndpoint = try c.decodeIfPresent(String.self, forKey: .networkSocketEndpoint)
+        retroWebProxy = try c.decodeIfPresent(Bool.self, forKey: .retroWebProxy) ?? false
         sound = try c.decodeIfPresent(Bool.self, forKey: .sound) ?? true
         printingEnabled = try c.decodeIfPresent(Bool.self, forKey: .printingEnabled) ?? false
         printerName = try c.decodeIfPresent(String.self, forKey: .printerName)
@@ -852,6 +857,7 @@ struct VMConfig: Codable, Identifiable, Hashable {
             networkPortForwards = nil
             networkSocketMode = nil
             networkSocketEndpoint = nil
+            retroWebProxy = false
         } else if machineFamily == .quadra800,
                   let nic = networkNICModel, nic != .auto && nic != .dp83932 {
             networkNICModel = .auto
@@ -884,6 +890,12 @@ struct VMConfig: Codable, Identifiable, Hashable {
     }
     var usesSLIRPNetworking: Bool {
         networking && effectiveNetworkMode == .user
+    }
+    var usesRetroWebProxy: Bool {
+        retroWebProxy && machineFamily.supportsNetworking && usesSLIRPNetworking
+    }
+    var supportsUSBTransferDisk: Bool {
+        machineFamily.supportsUSBTransferDisk && !(machineFamily == .powerMacG4 && useVirtioDisk)
     }
     var effectiveNICModel: String {
         if machineFamily == .quadra800 {

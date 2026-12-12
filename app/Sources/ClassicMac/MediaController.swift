@@ -392,7 +392,11 @@ final class MediaRecents: ObservableObject {
 @MainActor
 final class MediaController: NSObject, ObservableObject, NSWindowDelegate {
     static let shared = MediaController()
+    nonisolated static let usbTransferNodeName = "cm-xfer-disk"
+    nonisolated static let usbTransferDeviceID = "cm-xfer-usb"
+
     @Published private(set) var snapshots: [UUID: MediaSnapshot] = [:]
+    @Published private(set) var usbTransferPaths: [UUID: String] = [:]
     @Published private(set) var busyIDs: Set<UUID> = []
     @Published private(set) var messages: [UUID: String] = [:]
     @Published private(set) var errors: [UUID: String] = [:]
@@ -415,6 +419,133 @@ final class MediaController: NSObject, ObservableObject, NSWindowDelegate {
     func clearPendingForce(for id: UUID) {
         pendingForceChanges.removeValue(forKey: id)
         errors[id] = nil
+    }
+
+    func clearUSBTransferState(for id: UUID) {
+        usbTransferPaths.removeValue(forKey: id)
+    }
+
+    nonisolated static func usbBlockdevAddArguments(path: String) -> [String: Any] {
+        [
+            "node-name": usbTransferNodeName,
+            "driver": VMConfig.diskFormat(for: path),
+            "file": [
+                "driver": "file",
+                "filename": path,
+            ],
+            "read-only": false,
+        ]
+    }
+
+    nonisolated static func usbDeviceAddArguments(for config: VMConfig) -> [String: Any]? {
+        guard let target = QEMUManager.usbTransferBusTarget(for: config) else { return nil }
+        var args: [String: Any] = [
+            "driver": "usb-storage",
+            "id": usbTransferDeviceID,
+            "drive": usbTransferNodeName,
+            "bus": target.bus,
+            "removable": true,
+        ]
+        if let port = target.port {
+            args["port"] = port
+        }
+        return args
+    }
+
+    func attachUSBTransferDisk(
+        path: String,
+        config: VMConfig,
+        running: Bool,
+        paused: Bool
+    ) async -> Bool {
+        let id = config.id
+        guard !busyIDs.contains(id) else { return false }
+        busyIDs.insert(id)
+        errors[id] = nil
+        messages[id] = nil
+        defer { busyIDs.remove(id) }
+
+        do {
+            guard config.supportsUSBTransferDisk else {
+                throw MediaError("Live USB transfer disks are available for Power Mac G4, Power Mac G4 (OS X), and Power Mac G5.")
+            }
+            guard running else {
+                throw MediaError("Start up this Mac first to hot-plug a USB transfer disk.")
+            }
+            guard !paused else {
+                throw MediaError("Resume the Mac before attaching a USB transfer disk.")
+            }
+            guard usbTransferPaths[id] == nil else {
+                throw MediaError("Eject the current USB transfer disk before attaching another.")
+            }
+            _ = try MediaCommand.quotedPath(path)
+            let url = URL(fileURLWithPath: path)
+            let stdPath = url.standardizedFileURL.path
+            if stdPath == config.diskImageURL.standardizedFileURL.path ||
+                config.effectiveExtraDiskPaths.contains(where: { URL(fileURLWithPath: $0).standardizedFileURL.path == stdPath }) {
+                throw MediaError("This disk image is already attached to the Mac as a hard drive.")
+            }
+            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isReadableKey, .isWritableKey, .fileSizeKey])
+            guard values?.isRegularFile == true, values?.isReadable == true, (values?.fileSize ?? 0) > 0 else {
+                throw MediaError("“\(url.lastPathComponent)” is unavailable or empty. Choose a valid disk image.")
+            }
+            guard values?.isWritable == true else {
+                throw MediaError("“\(url.lastPathComponent)” is read-only. Choose a writable disk image (.img, .raw, or .qcow2).")
+            }
+            guard let deviceArgs = Self.usbDeviceAddArguments(for: config) else {
+                throw MediaError("No free USB bus is available for this machine.")
+            }
+            guard let monitor = QEMUManager.shared.qmpMonitor(for: id) else {
+                throw MediaError("The Mac's control connection is not ready yet. Wait a moment and try again.")
+            }
+
+            let blockdevArgs = Self.usbBlockdevAddArguments(path: path)
+            try await executeQMP("blockdev-add", arguments: blockdevArgs, monitor: monitor)
+            do {
+                try await executeQMP("device_add", arguments: deviceArgs, monitor: monitor)
+            } catch {
+                try? await executeQMP("blockdev-del", arguments: ["node-name": Self.usbTransferNodeName], monitor: monitor)
+                throw error
+            }
+            usbTransferPaths[id] = path
+            messages[id] = "Attached USB transfer disk “\(url.lastPathComponent)”."
+            return true
+        } catch {
+            messages[id] = nil
+            errors[id] = error.localizedDescription
+            return false
+        }
+    }
+
+    func detachUSBTransferDisk(for id: UUID, running: Bool, paused: Bool) async -> Bool {
+        guard !busyIDs.contains(id) else { return false }
+        busyIDs.insert(id)
+        errors[id] = nil
+        messages[id] = nil
+        defer { busyIDs.remove(id) }
+
+        do {
+            guard running else {
+                usbTransferPaths.removeValue(forKey: id)
+                return true
+            }
+            guard !paused else {
+                throw MediaError("Resume the Mac before ejecting the USB transfer disk.")
+            }
+            guard let monitor = QEMUManager.shared.qmpMonitor(for: id) else {
+                throw MediaError("The Mac's control connection is not ready.")
+            }
+            try await executeQMP("device_del", arguments: ["id": Self.usbTransferDeviceID], monitor: monitor)
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            try? await executeQMP("blockdev-del", arguments: ["node-name": Self.usbTransferNodeName], monitor: monitor)
+            usbTransferPaths.removeValue(forKey: id)
+            messages[id] = "USB transfer disk ejected. (Eject the volume inside Mac OS first for clean unmounts.)"
+            return true
+        } catch {
+            messages[id] = nil
+            errors[id] = error.localizedDescription
+            return false
+        }
     }
 
     func startListening() {

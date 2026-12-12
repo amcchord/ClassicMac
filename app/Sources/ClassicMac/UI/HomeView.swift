@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 import PlatinumKit
 
 extension MachineFamily {
@@ -45,6 +46,9 @@ struct HomeView: View {
     @ObservedObject private var manager = QEMUManager.shared
     @State private var settingUp = VMStore.shared.vms.isEmpty
     @State private var dismissSetupOnShowMain = false
+    @State private var isDropTargeted = false
+
+    private static let droppedInstallerExtensions: Set<String> = ["iso", "cdr", "toast", "dmg"]
 
     var body: some View {
         Group {
@@ -71,6 +75,16 @@ struct HomeView: View {
         .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Platinum.face.color)
+        .overlay {
+            if isDropTargeted {
+                Rectangle()
+                    .stroke(Color(nsColor: .selectedControlColor), lineWidth: 3)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleDroppedProviders(providers)
+        }
         .onAppear(perform: selectFirstIfNeeded)
         .onChange(of: store.vms.map(\.id)) { oldIDs, newIDs in
             selectFirstIfNeeded()
@@ -138,6 +152,11 @@ struct HomeView: View {
                         Button("Show in Finder") {
                             NSWorkspace.shared.activateFileViewerSelecting([vm.folder])
                         }
+                        Button("Duplicate Mac") {
+                            store.selectedID = vm.id
+                            store.duplicateVM(vm)
+                        }
+                        .disabled(isRunning)
                         Divider()
                         Button("Delete Mac…") {
                             store.selectedID = vm.id
@@ -176,6 +195,33 @@ struct HomeView: View {
         } else if AppPaths.qemuIsAvailable(for: vm.machineFamily) {
             manager.start(vm)
         }
+    }
+
+    private func handleDroppedProviders(_ providers: [NSItemProvider]) -> Bool {
+        let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !fileProviders.isEmpty else { return false }
+        for provider in fileProviders {
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                let url: URL?
+                if let data = item as? Data {
+                    url = URL(dataRepresentation: data, relativeTo: nil)
+                } else if let direct = item as? URL {
+                    url = direct
+                } else {
+                    url = nil
+                }
+                guard let url, url.isFileURL else { return }
+                let ext = url.pathExtension.lowercased()
+                Task { @MainActor in
+                    if ext == VMConfig.packageExtension {
+                        VMStore.shared.openBundle(at: url, autostart: false)
+                    } else if Self.droppedInstallerExtensions.contains(ext) {
+                        WindowManager.shared.presentNewMac(initialISOURL: url)
+                    }
+                }
+            }
+        }
+        return true
     }
 }
 
@@ -401,7 +447,8 @@ struct MachinePanel: View {
         switch vm.effectiveNetworkMode {
         case .user:
             let forwards = vm.networkPortForwards?.count ?? 0
-            base = forwards > 0 ? "Shared NAT (\(forwards) port forward\(forwards == 1 ? "" : "s"))" : "Shared NAT (SLIRP)"
+            let fwdText = forwards > 0 ? "Shared NAT (\(forwards) port forward\(forwards == 1 ? "" : "s"))" : "Shared NAT (SLIRP)"
+            base = vm.retroWebProxy ? "\(fwdText) · Web Proxy" : fwdText
         case .bridged:
             let iface = vm.networkInterface ?? "en0"
             base = "Bridged (\(iface))"
@@ -498,8 +545,22 @@ struct MachinePanel: View {
                 PlatinumButton(paused ? "Resume" : "Pause") {
                     if paused { manager.resume(vm.id) } else { manager.pause(vm.id) }
                 }
-                PlatinumButton("Restart") { manager.reboot(vm.id) }
-                PlatinumButton("Shut Down…") { manager.requestStop(vm.id) }
+                PlatinumButton("Restart") {
+                    if NSEvent.modifierFlags.contains(.option) {
+                        manager.forceReboot(vm.id)
+                    } else {
+                        manager.reboot(vm.id)
+                    }
+                }
+                .help("Restart (Hold Option to Force Restart)")
+                PlatinumButton("Shut Down…") {
+                    if NSEvent.modifierFlags.contains(.option) {
+                        manager.forceStop(vm.id)
+                    } else {
+                        manager.requestStop(vm.id)
+                    }
+                }
+                .help("Shut Down… (Hold Option to Force Shut Down)")
                 Spacer(minLength: 0)
                 PlatinumButton(vm.useBrowserDisplay ? "Open in Browser" : "Show Mac", role: .default, minWidth: 90) {
                     if paused { manager.resume(vm.id) }

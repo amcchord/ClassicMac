@@ -36,6 +36,10 @@ struct SettingsDialog: View {
     @State private var printingStatusIsError = false
     @State private var isPrintingTestPage = false
     @State private var romRefreshToken = 0
+    @State private var expandDiskTargetGB = 0
+    @State private var isExpandingDisk = false
+    @State private var diskStatusMessage: String?
+    @State private var diskStatusIsError = false
     @ObservedObject private var manager = QEMUManager.shared
 
     init(original: VMConfig, handle: DialogHandle, initialPane: Pane? = nil) {
@@ -60,6 +64,12 @@ struct SettingsDialog: View {
         _subnetCIDRText = State(initialValue: original.networkSubnetCIDR ?? "")
         _socketEndpointText = State(initialValue: original.networkSocketEndpoint ?? original.effectiveSocketEndpoint)
         _portForwards = State(initialValue: original.networkPortForwards ?? [])
+        let nextSizes = Self.expandDiskPresets(largerThan: original.diskSizeGB)
+        _expandDiskTargetGB = State(initialValue: nextSizes.first ?? original.diskSizeGB)
+    }
+
+    static func expandDiskPresets(largerThan currentGB: Int) -> [Int] {
+        [2, 4, 8, 16, 32, 64, 120, 250, 500].filter { $0 > currentGB }
     }
 
     private var running: Bool { manager.isRunning(original.id) }
@@ -792,8 +802,9 @@ struct SettingsDialog: View {
             Text(pippin ? "Networking is unavailable for Apple Pippin." : "Networking is unavailable for Copland.")
                 .platinumText(.body)
         } else {
-            VStack(alignment: .leading, spacing: 8) {
-                PlatinumCheckbox("Enable Ethernet networking", isOn: $config.networking)
+            PlatinumScrollView(line: 16) {
+                VStack(alignment: .leading, spacing: 8) {
+                    PlatinumCheckbox("Enable Ethernet networking", isOn: $config.networking)
 
                 if config.networking {
                     PlatinumGroupBox("Connection Mode") {
@@ -821,6 +832,18 @@ struct SettingsDialog: View {
                             case .user:
                                 portForwardControls
                             }
+                        }
+                    }
+
+                    PlatinumGroupBox("Retro Web Proxy") {
+                        VStack(alignment: .leading, spacing: 5) {
+                            PlatinumCheckbox("Retro Web Proxy (HTTPS \u{2192} HTTP)", isOn: $config.retroWebProxy)
+                                .disabled(!config.usesSLIRPNetworking)
+                            Text(config.usesSLIRPNetworking
+                                 ? "Zero-config HTTP browsing + proxy 10.0.2.5:8080. Upgrades modern HTTPS sites and converts WebP/AVIF for classic browsers."
+                                 : "Available only in Shared NAT (SLIRP) mode (currently \(config.effectiveNetworkMode.shortLabel)).")
+                                .platinumText(.detail)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
 
@@ -861,6 +884,8 @@ struct SettingsDialog: View {
                         }
                     }
                 }
+                }
+                .padding(.trailing, 4)
             }
         }
     }
@@ -1111,14 +1136,19 @@ struct SettingsDialog: View {
 
     @ViewBuilder
     private var sharingPane: some View {
-        if !config.machineFamily.supportsSharedFolder && !config.machineFamily.supportsExtraDisks {
+        if !config.machineFamily.supportsSharedFolder && !config.machineFamily.supportsExtraDisks && !config.machineFamily.supportsHardDisk {
             let message = pippin
                 ? "Shared folders and additional hard drives are unavailable for Apple Pippin."
                 : "Shared folders and additional hard drives are unavailable for Copland."
             Text(message).platinumText(.body)
         } else {
-            VStack(alignment: .leading, spacing: 10) {
-                PlatinumGroupBox("Shared Folder") {
+            PlatinumScrollView(line: 16) {
+                VStack(alignment: .leading, spacing: 10) {
+                    if config.machineFamily.supportsHardDisk && !copland {
+                        startupDiskGrowSection
+                    }
+
+                    PlatinumGroupBox("Shared Folder") {
                     if !config.machineFamily.supportsSharedFolder {
                         Text("Shared folders are unavailable for Mac OS X on Power Mac G4. Use HTTP, FTP, SMB, or disc images instead.")
                             .platinumText(.detail)
@@ -1202,6 +1232,93 @@ struct SettingsDialog: View {
                         }
                     }
                 }
+                }
+                .padding(.trailing, 4)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var startupDiskGrowSection: some View {
+        let options = Self.expandDiskPresets(largerThan: config.diskSizeGB)
+        PlatinumGroupBox("Startup Hard Disk") {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    PlatinumIcon("disk", size: 16)
+                    Text("Current size: \(config.diskSizeGB) GB").platinumText(.emphasis)
+                    Spacer()
+                    if !options.isEmpty {
+                        PlatinumPopUp(
+                            selection: $expandDiskTargetGB,
+                            options: options.map { ($0, "\($0) GB") },
+                            width: 84
+                        )
+                        .disabled(running || isExpandingDisk)
+                        PlatinumButton(isExpandingDisk ? "Expanding…" : "Expand Disk…", minWidth: 102) {
+                            confirmExpandDisk()
+                        }
+                        .disabled(running || isExpandingDisk || expandDiskTargetGB <= config.diskSizeGB)
+                    } else {
+                        Text("Maximum preset reached").platinumText(.detail)
+                    }
+                }
+                if let diskStatusMessage {
+                    Text(diskStatusMessage)
+                        .platinumText(.detail)
+                        .foregroundStyle(diskStatusIsError ? Platinum.errorText.color : Platinum.dimText.color)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("Growing the virtual disk never erases data. After starting up, use Disk Utility (Mac OS X) or Drive Setup to expand or partition the new space.")
+                        .platinumText(.detail)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private func confirmExpandDisk() {
+        let targetGB = expandDiskTargetGB
+        guard !running, targetGB > config.diskSizeGB else { return }
+        WindowManager.shared.alert(
+            .caution,
+            "Expand \u{201C}\(config.name)\u{201D} startup disk to \(targetGB) GB?",
+            informative: "This grows \(config.diskImageName) from \(config.diskSizeGB) GB to \(targetGB) GB. Shrinking is not supported. Inside the guest, open Disk Utility (Mac OS X) or a disk partitioning tool to use the additional space.",
+            buttons: [
+                PlatinumAlertButton("Expand Disk", role: .default) {
+                    performExpandDisk(to: targetGB)
+                },
+                PlatinumAlertButton("Cancel", role: .cancel),
+            ],
+            parent: handle.window
+        )
+    }
+
+    private func performExpandDisk(to targetGB: Int) {
+        isExpandingDisk = true
+        diskStatusIsError = false
+        diskStatusMessage = "Expanding disk to \(targetGB) GB…"
+        let diskURL = config.diskImageURL
+        let vmID = original.id
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                QEMUManager.resizeDiskImage(at: diskURL, newSizeGB: targetGB)
+            }.value
+            isExpandingDisk = false
+            switch result {
+            case .success:
+                config.diskSizeGB = targetGB
+                let nextOptions = Self.expandDiskPresets(largerThan: targetGB)
+                expandDiskTargetGB = nextOptions.first ?? targetGB
+                if var stored = VMStore.shared.vms.first(where: { $0.id == vmID }) {
+                    stored.diskSizeGB = targetGB
+                    _ = VMStore.shared.save(stored)
+                }
+                diskStatusIsError = false
+                diskStatusMessage = "Expanded startup disk to \(targetGB) GB. Start up the Mac and expand or add a partition to use the new space."
+            case .failure(let message):
+                diskStatusIsError = true
+                diskStatusMessage = message.trimmingCharacters(in: .whitespacesAndNewlines)
+                NSSound.beep()
             }
         }
     }

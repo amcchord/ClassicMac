@@ -98,6 +98,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu(title: "ClassicMac")
+        let machines = store.vms
+        if machines.isEmpty {
+            let empty = NSMenuItem(title: "No Saved Macs", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
+        } else {
+            for vm in machines {
+                let running = manager.isRunning(vm.id)
+                let paused = manager.isPaused(vm.id)
+                let title: String
+                if running && paused {
+                    title = "\(vm.name) (Paused)"
+                } else if running {
+                    title = "\(vm.name) (Running)"
+                } else {
+                    title = vm.name
+                }
+                let item = NSMenuItem(title: title, action: #selector(launchOrFocusFromDock(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = vm.id
+                item.state = running ? .on : .off
+                menu.addItem(item)
+            }
+        }
+        menu.addItem(.separator())
+        let showMain = NSMenuItem(title: "Show ClassicMac", action: #selector(showMainWindow(_:)), keyEquivalent: "")
+        showMain.target = self
+        menu.addItem(showMain)
+        let newItem = NSMenuItem(title: "New Mac…", action: #selector(newMac(_:)), keyEquivalent: "")
+        newItem.target = self
+        menu.addItem(newItem)
+        return menu
+    }
+
+    @objc func launchOrFocusFromDock(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID,
+              let vm = store.vms.first(where: { $0.id == id }) else { return }
+        store.selectedID = vm.id
+        if manager.isRunning(vm.id) {
+            if manager.isPaused(vm.id) { manager.resume(vm.id) }
+            manager.activate(vm.id)
+        } else if AppPaths.qemuIsAvailable(for: vm.machineFamily) {
+            manager.start(vm)
+        }
+    }
+
     /// Running Macs live in ClassicMac's windows, so they shut down with it.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if CLILaunchController.shared.isActive {
@@ -133,6 +181,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return store.vms.first { $0.id == id }
     }
 
+    private var activeOrSelected: VMConfig? {
+        if let activeID = GuestWindows.shared.activeGuestVMID(),
+           let vm = store.vms.first(where: { $0.id == activeID }) {
+            return vm
+        }
+        return selected
+    }
+
     @objc func showAbout(_ sender: Any?) { WindowManager.shared.showAbout() }
     @objc func checkForUpdates(_ sender: Any?) { WindowManager.shared.showUpdateChecker(interactive: true) }
     @objc func showIconPacks(_ sender: Any?) { WindowManager.shared.presentIconPacks() }
@@ -161,17 +217,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     @objc func pauseOrResume(_ sender: Any?) {
-        guard let vm = selected, manager.isRunning(vm.id) else { return }
+        guard let vm = activeOrSelected, manager.isRunning(vm.id) else { return }
         if manager.isPaused(vm.id) { manager.resume(vm.id) } else { manager.pause(vm.id) }
     }
 
-    @objc func restart(_ sender: Any?) { if let vm = selected { manager.reboot(vm.id) } }
-    @objc func shutDown(_ sender: Any?) { if let vm = selected { manager.requestStop(vm.id) } }
-    @objc func showMedia(_ sender: Any?) { if let vm = selected { MediaController.shared.present(for: vm.id) } }
-    @objc func pasteText(_ sender: Any?) { if let vm = selected { PasteTextController.shared.present(for: vm.id) } }
-    @objc func forceQuitApp(_ sender: Any?) { if let vm = selected { manager.forceQuitFrontmostApp(vm.id) } }
+    @objc func restart(_ sender: Any?) { if let vm = activeOrSelected { manager.reboot(vm.id) } }
+    @objc func forceRestart(_ sender: Any?) { if let vm = activeOrSelected { manager.forceReboot(vm.id) } }
+    @objc func shutDown(_ sender: Any?) { if let vm = activeOrSelected { manager.requestStop(vm.id) } }
+    @objc func forceShutDown(_ sender: Any?) { if let vm = activeOrSelected { manager.forceStop(vm.id) } }
+    @objc func takeScreenshot(_ sender: Any?) { if let vm = activeOrSelected { _ = manager.takeScreenshot(for: vm.id) } }
+    @objc func toggleMute(_ sender: Any?) {
+        guard let vm = activeOrSelected, manager.isRunning(vm.id) else { return }
+        manager.toggleMute(vm.id)
+        let muted = manager.isMuted(vm.id)
+        GuestWindows.shared.showTransientStatus(muted ? "Sound muted" : "Sound unmuted", for: vm.id, duration: 2.0)
+    }
+    @objc func showMedia(_ sender: Any?) { if let vm = activeOrSelected { MediaController.shared.present(for: vm.id) } }
+    @objc func usbTransferDiskAction(_ sender: Any?) {
+        guard let vm = activeOrSelected, manager.isRunning(vm.id), vm.supportsUSBTransferDisk else { return }
+        let paused = manager.isPaused(vm.id)
+        if MediaController.shared.usbTransferPaths[vm.id] != nil {
+            Task { _ = await MediaController.shared.detachUSBTransferDisk(for: vm.id, running: true, paused: paused) }
+        } else {
+            MediaController.shared.present(for: vm.id)
+        }
+    }
+    @objc func pasteText(_ sender: Any?) { if let vm = activeOrSelected { PasteTextController.shared.present(for: vm.id) } }
+    @objc func forceQuitApp(_ sender: Any?) { if let vm = activeOrSelected { manager.forceQuitFrontmostApp(vm.id) } }
     @objc func showSettings(_ sender: Any?) { if let vm = selected { WindowManager.shared.presentSettings(for: vm.id) } }
     @objc func showCheckpoints(_ sender: Any?) { if let vm = selected { WindowManager.shared.presentCheckpoints(for: vm.id) } }
+    @objc func duplicateMac(_ sender: Any?) { if let vm = selected { store.duplicateVM(vm) } }
 
     @objc func revealInFinder(_ sender: Any?) {
         if let vm = selected { NSWorkspace.shared.activateFileViewerSelecting([vm.folder]) }
@@ -187,31 +262,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         NSWorkspace.shared.open(URL(string: "https://github.com/amcchord/ClassicMac#readme")!)
     }
 
+    @objc func exportDiagnostics(_ sender: Any?) {
+        DiagnosticsExporter.presentSavePanel(machines: store.vms)
+    }
+
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        let vm = selected
+        let vm = activeOrSelected
+        let selectedVM = selected
         let running = vm.map { manager.isRunning($0.id) } ?? false
         let paused = vm.map { manager.isPaused($0.id) } ?? false
+        let muted = vm.map { manager.isMuted($0.id) } ?? false
         let copland = vm?.machineFamily == .powerMac7500
         let blocked = WindowManager.shared.mainIsBlocked
         switch item.action {
         case #selector(startOrShow(_:)):
-            item.title = running ? (paused ? "Resume and Show Mac" : "Show Mac") : "Start Up"
-            return vm != nil && !blocked && (running || AppPaths.qemuIsAvailable(for: vm!.machineFamily))
+            let selRunning = selectedVM.map { manager.isRunning($0.id) } ?? false
+            let selPaused = selectedVM.map { manager.isPaused($0.id) } ?? false
+            item.title = selRunning ? (selPaused ? "Resume and Show Mac" : "Show Mac") : "Start Up"
+            return selectedVM != nil && !blocked && (selRunning || AppPaths.qemuIsAvailable(for: selectedVM!.machineFamily))
         case #selector(pauseOrResume(_:)):
             item.title = paused ? "Resume" : "Pause"
             return running
-        case #selector(restart(_:)):
+        case #selector(restart(_:)), #selector(forceRestart(_:)):
             return running
-        case #selector(shutDown(_:)):
+        case #selector(shutDown(_:)), #selector(forceShutDown(_:)):
             return running
+        case #selector(takeScreenshot(_:)):
+            return running
+        case #selector(toggleMute(_:)):
+            item.title = muted ? "Unmute Sound" : "Mute Sound"
+            return running && !copland && (vm?.sound == true)
         case #selector(showMedia(_:)):
             return vm != nil && !copland
+        case #selector(usbTransferDiskAction(_:)):
+            if let vm, MediaController.shared.usbTransferPaths[vm.id] != nil {
+                item.title = "Eject USB Transfer Disk"
+            } else {
+                item.title = "USB Transfer Disk…"
+            }
+            return running && !paused && (vm?.supportsUSBTransferDisk == true)
         case #selector(pasteText(_:)), #selector(forceQuitApp(_:)):
             return running && !paused && !copland
+        case #selector(duplicateMac(_:)):
+            let selRunning = selectedVM.map { manager.isRunning($0.id) } ?? false
+            return selectedVM != nil && !selRunning && !blocked
         case #selector(showSettings(_:)), #selector(showCheckpoints(_:)), #selector(revealInFinder(_:)):
-            return vm != nil && !blocked
+            return selectedVM != nil && !blocked
         case #selector(removeMac(_:)):
-            return vm != nil && !blocked
+            return selectedVM != nil && !blocked
         case #selector(newMac(_:)), #selector(openMac(_:)), #selector(showIconPacks(_:)):
             return !blocked
         case #selector(collapseWindow(_:)):
@@ -278,14 +376,25 @@ enum MainMenu {
         mac.addItem(item("Start Up", #selector(AppDelegate.startOrShow(_:)), "r"))
         mac.addItem(item("Pause", #selector(AppDelegate.pauseOrResume(_:))))
         mac.addItem(item("Restart", #selector(AppDelegate.restart(_:)), "r", [.command, .shift]))
-        mac.addItem(item("Shut Down…", #selector(AppDelegate.shutDown(_:))))
+        let forceRestartItem = item("Force Restart", #selector(AppDelegate.forceRestart(_:)), "r", [.command, .shift, .option])
+        forceRestartItem.isAlternate = true
+        mac.addItem(forceRestartItem)
+        mac.addItem(item("Shut Down…", #selector(AppDelegate.shutDown(_:)), "", []))
+        let forceShutDownItem = item("Force Shut Down", #selector(AppDelegate.forceShutDown(_:)), "", [.option])
+        forceShutDownItem.isAlternate = true
+        mac.addItem(forceShutDownItem)
+        mac.addItem(.separator())
+        mac.addItem(item("Take Screenshot", #selector(AppDelegate.takeScreenshot(_:)), "s", [.control, .command]))
+        mac.addItem(item("Mute Sound", #selector(AppDelegate.toggleMute(_:)), "m", [.option, .command]))
         mac.addItem(.separator())
         mac.addItem(item("Get Info…", #selector(AppDelegate.showSettings(_:)), "i"))
         mac.addItem(item("Checkpoints…", #selector(AppDelegate.showCheckpoints(_:))))
         mac.addItem(item("Media…", #selector(AppDelegate.showMedia(_:)), "e", [.command, .shift]))
+        mac.addItem(item("USB Transfer Disk…", #selector(AppDelegate.usbTransferDiskAction(_:))))
         mac.addItem(item("Paste Text into Mac…", #selector(AppDelegate.pasteText(_:)), "v", [.command, .shift]))
         mac.addItem(item("Force Quit Frontmost App…", #selector(AppDelegate.forceQuitApp(_:))))
         mac.addItem(.separator())
+        mac.addItem(item("Duplicate Mac", #selector(AppDelegate.duplicateMac(_:)), "d"))
         mac.addItem(item("Show in Finder", #selector(AppDelegate.revealInFinder(_:))))
         mac.addItem(item("Delete Mac…", #selector(AppDelegate.removeMac(_:)), "\u{8}"))
 
@@ -302,6 +411,8 @@ enum MainMenu {
 
         let help = submenu(bar, "Help")
         help.addItem(item("ClassicMac Help", #selector(AppDelegate.openHelp(_:)), "?"))
+        help.addItem(.separator())
+        help.addItem(item("Export Diagnostics…", #selector(AppDelegate.exportDiagnostics(_:))))
         NSApp.helpMenu = help
         return bar
     }

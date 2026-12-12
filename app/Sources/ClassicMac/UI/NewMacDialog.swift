@@ -22,12 +22,14 @@ struct NewMacDialog: View {
     @State private var pippinVideoOut: PippinVideoOut = .ntsc
     @State private var pippinROMURL: URL?
     @State private var isoURL: URL?
+    @State private var isoDetectionSummary: String?
+    @State private var isoRejectedIntelOnly = false
     @State private var copyISO = true
     @State private var saveFolder = AppPaths.defaultLibraryDir
     @State private var working = false
     @State private var errorMessage: String?
 
-    init(handle: DialogHandle) {
+    init(handle: DialogHandle, initialISOURL: URL? = nil) {
         self.handle = handle
         let initialFamily: MachineFamily = switch ProcessInfo.processInfo.environment["CLASSICMAC_UI_NEWMAC_FAMILY"] {
         case "pippin": .pippin
@@ -40,6 +42,7 @@ struct NewMacDialog: View {
         _name = State(initialValue: initialFamily.defaultName)
         _ramMB = State(initialValue: initialFamily.defaultRAMMB)
         _diskSizeGB = State(initialValue: initialFamily.defaultDiskSizeGB)
+        _isoURL = State(initialValue: initialISOURL)
     }
 
     private var validName: Bool {
@@ -166,6 +169,11 @@ struct NewMacDialog: View {
                     PlatinumIcon("stop", size: 16)
                     Text(errorMessage).platinumText(.small).fixedSize(horizontal: false, vertical: true)
                 }
+            } else if let isoDetectionSummary {
+                HStack(alignment: .top, spacing: 6) {
+                    PlatinumIcon("note", size: 16)
+                    Text(isoDetectionSummary).platinumText(.detail).fixedSize(horizontal: false, vertical: true)
+                }
             } else if family == .pippin {
                 Text(isoURL == nil
                      ? "Without a disc, Pippin boots to its animated Insert CD screen. Insert a disc later from Media."
@@ -185,7 +193,7 @@ struct NewMacDialog: View {
                 }
                 .disabled(working)
                 PlatinumButton("Create", role: .default, action: create)
-                    .disabled(working || !validName)
+                    .disabled(working || !validName || isoRejectedIntelOnly)
             }
         }
         .padding(12)
@@ -194,6 +202,9 @@ struct NewMacDialog: View {
         .onAppear { [closeGuard] in
             closeGuard.canClose = !working
             handle.window?.shouldClose = { [weak closeGuard] in closeGuard?.canClose ?? true }
+            if let initial = isoURL {
+                applyDetectedInstaller(at: initial)
+            }
         }
         .onDisappear {
             handle.window?.shouldClose = nil
@@ -243,14 +254,49 @@ struct NewMacDialog: View {
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         var types: [UTType] = [.diskImage]
-        let exts = family == .pippin ? ["iso", "bin", "cue", "toast", "cdr"] : ["iso", "toast", "cdr"]
+        let exts = family == .pippin ? ["iso", "bin", "cue", "toast", "cdr", "dmg"] : ["iso", "toast", "cdr", "dmg"]
         for ext in exts { if let t = UTType(filenameExtension: ext) { types.append(t) } }
         panel.allowedContentTypes = types
         panel.message = family == .pippin
             ? "Choose a Pippin disc image (.iso, .bin, .cue, .toast or .cdr)"
-            : "Choose a Mac OS CD image (.iso, .toast or .cdr)"
+            : "Choose a Mac OS CD image (.iso, .toast, .cdr or .dmg)"
         panel.prompt = "Choose"
-        if panel.runModal() == .OK { isoURL = panel.url }
+        if panel.runModal() == .OK, let chosen = panel.url {
+            isoURL = chosen
+            applyDetectedInstaller(at: chosen)
+        }
+    }
+
+    private func applyDetectedInstaller(at url: URL) {
+        let inspection = MacDiskImage.inspectInstallerImage(at: url)
+        if inspection.isIntelOnlyMacOSX {
+            isoRejectedIntelOnly = true
+            isoDetectionSummary = nil
+            errorMessage = inspection.rejectionReason ?? "Intel-only Mac OS X discs cannot boot on emulated PowerPC Macs."
+            NSSound.beep()
+            return
+        }
+        isoRejectedIntelOnly = false
+        errorMessage = nil
+        isoDetectionSummary = inspection.summary
+        if let suggestedFamily = inspection.suggestedFamily {
+            let hadDefaultName = MachineFamily.allCases.map(\.defaultName).contains(name)
+            family = suggestedFamily
+            ramMB = suggestedFamily.defaultRAMMB
+            diskSizeGB = suggestedFamily.defaultDiskSizeGB
+            cpuCount = PowerMacG5Machine.defaultCPUs
+            if let suggestedName = inspection.suggestedName,
+               !suggestedName.isEmpty,
+               (hadDefaultName || name == suggestedFamily.defaultName) {
+                name = suggestedName
+            } else if hadDefaultName {
+                name = suggestedFamily.defaultName
+            }
+        } else if let suggestedName = inspection.suggestedName,
+                  !suggestedName.isEmpty,
+                  MachineFamily.allCases.map(\.defaultName).contains(name) {
+            name = suggestedName
+        }
     }
 
     private func chooseFolder() {

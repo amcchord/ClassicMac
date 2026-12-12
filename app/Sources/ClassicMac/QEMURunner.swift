@@ -86,6 +86,7 @@ final class QEMUManager: ObservableObject {
         didSet { updateRunningActivity() }
     }
     @Published private(set) var pausedIDs: Set<UUID> = []
+    @Published private(set) var mutedIDs: Set<UUID> = []
     @Published private(set) var browserURLs: [UUID: URL] = [:]
     // The latest screen capture of each machine, refreshed while it runs and
     // kept after shutdown so the library shows what was last on screen.
@@ -102,6 +103,8 @@ final class QEMUManager: ObservableObject {
     private var processes: [UUID: Process] = [:]
     private var browserServers: [UUID: BrowserDisplayServer] = [:]
     private var printServers: [UUID: PrintServer] = [:]
+    private var webProxies: [UUID: RetroWebProxy] = [:]
+    private var sessionLogWriters: [UUID: SessionLogWriter] = [:]
     private var netSessions: [UUID: NetHelperSession] = [:]
     private var qmpMonitors: [UUID: QMPEventMonitor] = [:]
     private var previewTimers: [UUID: Timer] = [:]
@@ -141,6 +144,10 @@ final class QEMUManager: ObservableObject {
 
     func isPaused(_ id: UUID) -> Bool {
         pausedIDs.contains(id)
+    }
+
+    func isMuted(_ id: UUID) -> Bool {
+        mutedIDs.contains(id)
     }
 
     private func isOSX(_ id: UUID) -> Bool {
@@ -343,12 +350,41 @@ final class QEMUManager: ObservableObject {
             printServer = nil
         }
 
+        let webProxy: RetroWebProxy?
+        if config.usesRetroWebProxy {
+            let proxy = RetroWebProxy()
+            do {
+                try proxy.start()
+                webProxy = proxy
+            } catch {
+                printServer?.stop()
+                if let displayServer {
+                    if browserServers[config.id] === displayServer {
+                        stopBrowserDisplay(for: config.id)
+                    } else {
+                        displayServer.stop()
+                    }
+                }
+                netSession?.stop()
+                GuestWindows.shared.machineStopped(config.id)
+                activeConfigs.removeValue(forKey: config.id)
+                lastError = AppError(
+                    "Couldn't Start \u{201C}\(config.name)\u{201D}",
+                    "The Retro Web Proxy could not be started. \(error.localizedDescription)"
+                )
+                return
+            }
+        } else {
+            webProxy = nil
+        }
+
         let process = Process()
         process.executableURL = AppPaths.qemuBinary(for: config.machineFamily)
         process.arguments = QEMUManager.buildArguments(
             for: config,
             printerPorts: printServer?.ports,
-            dgramSockets: netSession?.sockets
+            dgramSockets: netSession?.sockets,
+            webProxyPort: webProxy?.boundPort
         )
         process.currentDirectoryURL = config.folder
         intentionalForceStopIDs.remove(config.id)
@@ -361,6 +397,13 @@ final class QEMUManager: ObservableObject {
         // doing nothing in the guest.
         var environment = ProcessInfo.processInfo.environment
         environment["CLASSICMAC_VM_ID"] = config.id.uuidString
+        if let webProxy, webProxy.boundPort != 0 {
+            environment["CLASSICMAC_RETRO_WEB_PROXY"] = "1"
+            environment["CLASSICMAC_RETRO_WEB_PROXY_PORT"] = String(webProxy.boundPort)
+        } else {
+            environment.removeValue(forKey: "CLASSICMAC_RETRO_WEB_PROXY")
+            environment.removeValue(forKey: "CLASSICMAC_RETRO_WEB_PROXY_PORT")
+        }
         if config.machineFamily == .quadra800, let toolsCD = AppPaths.toolsCD {
             environment["CLASSICMAC_TOOLS_CD"] = toolsCD.path
         } else {
@@ -381,6 +424,8 @@ final class QEMUManager: ObservableObject {
         }
         process.environment = environment
 
+        let sessionHeader = "=== ClassicMac session \(ISO8601DateFormatter().string(from: Date())) | family=\(config.machineFamily.rawValue) | ram=\(config.ramMB)MB ==="
+        let sessionLog = SessionLogWriter(directory: config.folder, header: sessionHeader)
         let stderrPipe = Pipe()
         process.standardError = stderrPipe
         let capturedError = DataBox()
@@ -388,6 +433,7 @@ final class QEMUManager: ObservableObject {
             let chunk = handle.availableData
             if !chunk.isEmpty {
                 capturedError.append(chunk)
+                sessionLog?.append(chunk)
             }
         }
 
@@ -406,6 +452,7 @@ final class QEMUManager: ObservableObject {
                 let monitor = self.qmpMonitors.removeValue(forKey: config.id)
                 self.runningIDs.remove(config.id)
                 self.pausedIDs.remove(config.id)
+                self.mutedIDs.remove(config.id)
                 self.atiRenderers[config.id] = nil
                 if self.pendingStopID == config.id {
                     self.pendingStopID = nil
@@ -426,7 +473,10 @@ final class QEMUManager: ObservableObject {
                 self.stopPreviewUpdates(for: config.id)
                 self.lastPreviewGenerations.removeValue(forKey: config.id)
                 self.printServers.removeValue(forKey: config.id)?.stop()
+                self.webProxies.removeValue(forKey: config.id)?.stop()
+                self.sessionLogWriters.removeValue(forKey: config.id)?.close()
                 self.netSessions.removeValue(forKey: config.id)?.stop()
+                MediaController.shared.clearUSBTransferState(for: config.id)
                 let wasIntentionalForceStop = self.intentionalForceStopIDs.remove(config.id) != nil
                 if displayServer != nil {
                     try? FileManager.default.removeItem(
@@ -546,6 +596,10 @@ final class QEMUManager: ObservableObject {
         } catch {
             printServer?.stop()
             printServers.removeValue(forKey: config.id)
+            webProxy?.stop()
+            webProxies.removeValue(forKey: config.id)
+            sessionLog?.close()
+            sessionLogWriters.removeValue(forKey: config.id)
             netSession?.stop()
             netSessions.removeValue(forKey: config.id)
             GuestWindows.shared.machineStopped(config.id)
@@ -568,6 +622,12 @@ final class QEMUManager: ObservableObject {
         processes[config.id] = process
         if let printServer {
             printServers[config.id] = printServer
+        }
+        if let webProxy {
+            webProxies[config.id] = webProxy
+        }
+        if let sessionLog {
+            sessionLogWriters[config.id] = sessionLog
         }
         if let netSession {
             netSessions[config.id] = netSession
@@ -835,10 +895,19 @@ final class QEMUManager: ObservableObject {
         osxRestartRequestedIDs.remove(id)
         osxShutdownTasks.removeValue(forKey: id)?.cancel()
         forcedStopWorkItems.removeValue(forKey: id)?.cancel()
+        if let monitor = qmpMonitors[id] {
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = try? monitor.execute("quit", timeout: 1.5)
+            }
+        }
         guard let process = processes[id] else { return }
         let pid = process.processIdentifier
         if process.isRunning {
-            process.terminate()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak process] in
+                if process?.isRunning == true {
+                    process?.terminate()
+                }
+            }
         }
         guard pid > 0 else { return }
         let killWork = DispatchWorkItem { [weak self, weak process] in
@@ -1113,6 +1182,131 @@ final class QEMUManager: ObservableObject {
         sendMonitor("system_reset", to: id, actionLabel: "Restart", onFailure: nil)
     }
 
+    /// Immediately resets a running or hung guest via QMP/HMP `system_reset`,
+    /// bypassing guest-side Apple menu / graceful shutdown automation.
+    func forceReboot(_ id: UUID) {
+        guard runningIDs.contains(id) else { return }
+        pausedIDs.remove(id)
+        osxShutdownTasks.removeValue(forKey: id)?.cancel()
+        if isOSX(id) {
+            osxRestartRequestedIDs.insert(id)
+        }
+        if coplandControls[id] != nil {
+            sendCopland("restart", to: id)
+            return
+        }
+        if let monitor = qmpMonitors[id] {
+            Task { @MainActor [weak self] in
+                let failed = await Task.detached(priority: .userInitiated) {
+                    do {
+                        _ = try monitor.execute("system_reset", timeout: 3.0)
+                        return false
+                    } catch {
+                        return true
+                    }
+                }.value
+                if failed {
+                    self?.sendMonitor("system_reset", to: id, actionLabel: "Force Restart", onFailure: nil)
+                }
+            }
+            return
+        }
+        sendMonitor("system_reset", to: id, actionLabel: "Force Restart", onFailure: nil)
+    }
+
+    /// Toggles live audio mute on a running QEMU guest without restarting.
+    func toggleMute(_ id: UUID) {
+        setMuted(!mutedIDs.contains(id), for: id)
+    }
+
+    func setMuted(_ muted: Bool, for id: UUID) {
+        guard runningIDs.contains(id) else { return }
+        if runningFamilies[id] == .powerMac7500 { return }
+        let previous = mutedIDs.contains(id)
+        if muted {
+            mutedIDs.insert(id)
+        } else {
+            mutedIDs.remove(id)
+        }
+        let socketPath = QEMUManager.monitorSocketURL(for: id).path
+        let cmd = muted ? "classicmac-mute on" : "classicmac-mute off"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            if let reply = HMPClient.command(cmd, socketPath: socketPath) {
+                let lower = reply.lowercased()
+                if lower.contains("unknown command") || lower.contains("error") {
+                    // Fallback for unpatched QEMU builds: send USB/ADB audio mute key.
+                    _ = HMPClient.send("sendkey audiomute", socketPath: socketPath)
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if previous { self.mutedIDs.insert(id) } else { self.mutedIDs.remove(id) }
+                }
+            }
+        }
+    }
+
+    /// Captures a crisp native PNG screenshot of the running guest framebuffer to Desktop.
+    @discardableResult
+    func takeScreenshot(for id: UUID, destinationDirectory: URL? = nil, onSaved: ((URL) -> Void)? = nil) -> Bool {
+        guard runningIDs.contains(id) else { return false }
+        let machineName = runningNames[id]
+            ?? VMStore.shared.vms.first(where: { $0.id == id })?.name
+            ?? "ClassicMac"
+        let desktopDir = destinationDirectory
+            ?? FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
+        let suggested = "ClassicMac Screenshot \(machineName) \(formatter.string(from: Date())).png"
+        let outputURL = VMStore.uniqueFileURL(in: desktopDir, suggestedName: suggested)
+
+        if let session = GuestWindows.shared.session(for: id),
+           let cgImage = session.snapshotImage() {
+            DispatchQueue.global(qos: .userInitiated).async {
+                let rep = NSBitmapImageRep(cgImage: cgImage)
+                guard let png = rep.representation(using: .png, properties: [:]) else { return }
+                do {
+                    try png.write(to: outputURL, options: .atomic)
+                    Task { @MainActor in
+                        GuestWindows.shared.showTransientStatus("Saved screenshot: \(outputURL.lastPathComponent)", for: id)
+                        onSaved?(outputURL)
+                    }
+                } catch {
+                    Task { @MainActor in
+                        QEMUManager.shared.lastError = AppError("Couldn't Save Screenshot", error.localizedDescription)
+                    }
+                }
+            }
+            return true
+        }
+
+        // Fallback for non-ClassicMac-display sessions via HMP screendump.
+        let socketPath = QEMUManager.monitorSocketURL(for: id).path
+        let tempDump = AppPaths.runtimeSocketDir.appendingPathComponent("\(id.uuidString).shot.ppm")
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard HMPClient.send("screendump \(tempDump.path)", socketPath: socketPath) else { return }
+            usleep(400_000)
+            defer { try? FileManager.default.removeItem(at: tempDump) }
+            guard let nsImage = PPMImage.load(tempDump),
+                  let cgImage = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+            let rep = NSBitmapImageRep(cgImage: cgImage)
+            guard let png = rep.representation(using: .png, properties: [:]) else { return }
+            do {
+                try png.write(to: outputURL, options: .atomic)
+                Task { @MainActor in
+                    onSaved?(outputURL)
+                }
+            } catch {
+                Task { @MainActor in
+                    QEMUManager.shared.lastError = AppError("Couldn't Save Screenshot", error.localizedDescription)
+                }
+            }
+        }
+        return true
+    }
+
     func forceQuitFrontmostApp(_ id: UUID) {
         guard runningIDs.contains(id), !pausedIDs.contains(id) else { return }
         sendMonitor(
@@ -1362,31 +1556,39 @@ final class QEMUManager: ObservableObject {
         networking: Bool,
         mac: String? = nil,
         portForwards: [NetworkPortForward]? = nil,
-        printerPorts: PrinterForwardPorts?
+        printerPorts: PrinterForwardPorts? = nil,
+        webProxyPort: UInt16? = nil
     ) -> String {
         let macOpt = mac.map { ",mac=\($0)" } ?? ""
         let forwardTokens = (networking ? (portForwards ?? []) : [])
             .map { ",\($0.qemuHostfwdToken())" }
             .joined()
+        let activeWebPort: UInt16? = (networking && webProxyPort != nil && webProxyPort != 0) ? webProxyPort : nil
+        let webForward = activeWebPort.map {
+            ",guestfwd=tcp:\(RetroWebProxy.guestAddress):\(RetroWebProxy.guestPort)-cmd:/usr/bin/nc 127.0.0.1 \($0)"
+        } ?? ""
         guard let p = printerPorts else {
-            return networking ? "user,model=\(model)\(macOpt)\(forwardTokens)" : "none"
+            return networking ? "user,model=\(model)\(macOpt)\(forwardTokens)\(webForward)" : "none"
         }
         let restrict = networking ? "" : ",restrict=on"
         return "user\(restrict),model=\(model)\(macOpt)\(forwardTokens)"
             + ",guestfwd=tcp:10.0.2.4:515-cmd:/usr/bin/nc 127.0.0.1 \(p.lpd)"
             + ",guestfwd=tcp:10.0.2.4:631-cmd:/usr/bin/nc 127.0.0.1 \(p.ipp)"
             + ",guestfwd=tcp:10.0.2.4:9100-cmd:/usr/bin/nc 127.0.0.1 \(p.raw)"
+            + webForward
     }
 
     static func networkArguments(
         for config: VMConfig,
         dgramSockets: NetHelperDgramSockets? = nil,
-        printerPorts: PrinterForwardPorts? = nil
+        printerPorts: PrinterForwardPorts? = nil,
+        webProxyPort: UInt16? = nil
     ) -> [String] {
         let nicModel = config.effectiveNICModel
         let mac = config.networkMACAddress
         let macOpt = mac.map { ",mac=\($0)" } ?? ""
         var args: [String] = []
+        let effectiveWebProxyPort = config.usesRetroWebProxy ? webProxyPort : nil
 
         if !config.networking {
             args += ["-nic", nicArgument(model: nicModel, networking: false, mac: mac, printerPorts: printerPorts)]
@@ -1400,7 +1602,8 @@ final class QEMUManager: ObservableObject {
                         networking: true,
                         mac: mac,
                         portForwards: config.networkPortForwards,
-                        printerPorts: printerPorts
+                        printerPorts: printerPorts,
+                        webProxyPort: effectiveWebProxyPort
                     )
                 ]
             case .socket:
@@ -1415,7 +1618,7 @@ final class QEMUManager: ObservableObject {
                     args += ["-netdev", "dgram,id=net0,local.type=unix,local.path=\(qPath),remote.type=unix,remote.path=\(hPath)"]
                     args += ["-net", "nic,model=\(nicModel),netdev=net0\(macaddrOpt)"]
                 } else {
-                    args += ["-nic", nicArgument(model: nicModel, networking: true, mac: mac, printerPorts: printerPorts)]
+                    args += ["-nic", nicArgument(model: nicModel, networking: true, mac: mac, printerPorts: printerPorts, webProxyPort: effectiveWebProxyPort)]
                 }
             }
         }
@@ -1429,7 +1632,8 @@ final class QEMUManager: ObservableObject {
     static func buildArguments(
         for config: VMConfig,
         printerPorts: PrinterForwardPorts? = nil,
-        dgramSockets: NetHelperDgramSockets? = nil
+        dgramSockets: NetHelperDgramSockets? = nil,
+        webProxyPort: UInt16? = nil
     ) -> [String] {
         let display = BrowserDisplayEndpoint(vmID: config.id)
         switch config.machineFamily {
@@ -1438,28 +1642,32 @@ final class QEMUManager: ObservableObject {
                 for: config,
                 display: display,
                 printerPorts: printerPorts,
-                dgramSockets: dgramSockets
+                dgramSockets: dgramSockets,
+                webProxyPort: webProxyPort
             )
         case .powerMacG4:
             return buildPowerMacArguments(
                 for: config,
                 display: display,
                 printerPorts: printerPorts,
-                dgramSockets: dgramSockets
+                dgramSockets: dgramSockets,
+                webProxyPort: webProxyPort
             )
         case .powerMacOSX:
             return buildOSXArguments(
                 for: config,
                 display: display,
                 printerPorts: printerPorts,
-                dgramSockets: dgramSockets
+                dgramSockets: dgramSockets,
+                webProxyPort: webProxyPort
             )
         case .powerMacG5:
             return buildG5Arguments(
                 for: config,
                 display: display,
                 printerPorts: printerPorts,
-                dgramSockets: dgramSockets
+                dgramSockets: dgramSockets,
+                webProxyPort: webProxyPort
             )
         case .powerMac7500:
             return CoplandMachine.arguments(for: config)
@@ -1484,7 +1692,8 @@ final class QEMUManager: ObservableObject {
         for config: VMConfig,
         display: BrowserDisplayEndpoint,
         printerPorts: PrinterForwardPorts? = nil,
-        dgramSockets: NetHelperDgramSockets? = nil
+        dgramSockets: NetHelperDgramSockets? = nil,
+        webProxyPort: UInt16? = nil
     ) -> [String] {
         let firmware = AppPaths.osxFirmwareDir
         let name = qemuEscape(config.name)
@@ -1523,7 +1732,7 @@ final class QEMUManager: ObservableObject {
                 ? (tabletInset ? "usb-tablet,bus=osx-usb.0,macosx-compat=on" : "usb-tablet,bus=osx-usb.0")
                 : "usb-mouse,bus=osx-usb.0",
         ]
-        if extraDisks.count >= 4 {
+        if extraDisks.count >= 3 {
             args += ["-device", "usb-hub,id=osx-hub,bus=osx-usb.0"]
         }
         for (idx, extraPath) in extraDisks.enumerated() {
@@ -1536,7 +1745,7 @@ final class QEMUManager: ObservableObject {
                 args += ["-drive", "file=\(escapedExtra),format=\(fmt),media=disk,index=3"]
             case 2:
                 args += ["-drive", "file=\(escapedExtra),format=\(fmt),if=none,id=extra2"]
-                args += ["-device", extraDisks.count >= 4
+                args += ["-device", extraDisks.count >= 3
                     ? "usb-storage,bus=osx-usb.0,port=3.1,drive=extra2"
                     : "usb-storage,bus=osx-usb.0,drive=extra2"]
             case 3:
@@ -1546,7 +1755,7 @@ final class QEMUManager: ObservableObject {
                 break
             }
         }
-        args += networkArguments(for: config, dgramSockets: dgramSockets, printerPorts: printerPorts)
+        args += networkArguments(for: config, dgramSockets: dgramSockets, printerPorts: printerPorts, webProxyPort: webProxyPort)
         args += [
             "-serial", "none", "-action", "reboot=shutdown",
             "-monitor", "unix:\(qemuEscape(monitorSocketURL(for: config.id).path)),server=on,wait=off",
@@ -1571,7 +1780,8 @@ final class QEMUManager: ObservableObject {
         for config: VMConfig,
         display: BrowserDisplayEndpoint,
         printerPorts: PrinterForwardPorts? = nil,
-        dgramSockets: NetHelperDgramSockets? = nil
+        dgramSockets: NetHelperDgramSockets? = nil,
+        webProxyPort: UInt16? = nil
     ) -> [String] {
         let firmware = AppPaths.g5FirmwareDir
         let name = qemuEscape(config.name)
@@ -1663,7 +1873,7 @@ final class QEMUManager: ObservableObject {
                 "-device", "virtio-9p-pci,bus=pcix1,addr=0x2,fsdev=hostshare,mount_tag=\(qemuEscape(config.sharedVolumeName))",
             ]
         }
-        args += networkArguments(for: config, dgramSockets: dgramSockets, printerPorts: printerPorts)
+        args += networkArguments(for: config, dgramSockets: dgramSockets, printerPorts: printerPorts, webProxyPort: webProxyPort)
         args += [
             "-serial", "none",
             "-action", "reboot=shutdown",
@@ -1829,7 +2039,8 @@ final class QEMUManager: ObservableObject {
         for config: VMConfig,
         display: BrowserDisplayEndpoint,
         printerPorts: PrinterForwardPorts? = nil,
-        dgramSockets: NetHelperDgramSockets? = nil
+        dgramSockets: NetHelperDgramSockets? = nil,
+        webProxyPort: UInt16? = nil
     ) -> [String] {
         var args: [String] = []
 
@@ -2054,7 +2265,7 @@ final class QEMUManager: ObservableObject {
         }
 
         // Networking (default: user-mode SLIRP through onboard sungem / rtl8139).
-        args += networkArguments(for: config, dgramSockets: dgramSockets, printerPorts: printerPorts)
+        args += networkArguments(for: config, dgramSockets: dgramSockets, printerPorts: printerPorts, webProxyPort: webProxyPort)
 
         // Shared folder via virtio-9p-pci and the classicvirtio ndrvloader.
         // The loader is placed in guest RAM by QEMU's generic loader device and
@@ -2103,7 +2314,8 @@ final class QEMUManager: ObservableObject {
         for config: VMConfig,
         display: BrowserDisplayEndpoint,
         printerPorts: PrinterForwardPorts? = nil,
-        dgramSockets: NetHelperDgramSockets? = nil
+        dgramSockets: NetHelperDgramSockets? = nil,
+        webProxyPort: UInt16? = nil
     ) -> [String] {
         var args: [String] = []
 
@@ -2214,7 +2426,7 @@ final class QEMUManager: ObservableObject {
         args += ["-drive", floppy]
 
         // Networking through the Quadra's built-in SONIC ethernet (dp8393x).
-        args += networkArguments(for: config, dgramSockets: dgramSockets, printerPorts: printerPorts)
+        args += networkArguments(for: config, dgramSockets: dgramSockets, printerPorts: printerPorts, webProxyPort: webProxyPort)
 
         // Shared folder via the classicvirtio NuBus virtio transport. The
         // nubus-virtio-mmio card must be created before the nubus-qfb framebuffer
@@ -2239,7 +2451,57 @@ final class QEMUManager: ObservableObject {
         return args
     }
 
+    // Returns the guaranteed-free USB bus and optional hub port for live
+    // hot-plugging a `usb-storage` transfer disk without colliding with
+    // `extraDiskPaths` or USB input devices.
+    nonisolated static func usbTransferBusTarget(for config: VMConfig) -> (bus: String, port: String?)? {
+        guard config.supportsUSBTransferDisk else { return nil }
+        switch config.machineFamily {
+        case .powerMacG4:
+            return (bus: "usb-bus.0", port: nil)
+        case .powerMacOSX:
+            let extraCount = config.effectiveExtraDiskPaths.count
+            if extraCount >= 3 {
+                return (bus: "osx-usb.0", port: "3.3")
+            }
+            return (bus: "osx-usb.0", port: nil)
+        case .powerMacG5:
+            return (bus: "usb-bus.2", port: nil)
+        default:
+            return nil
+        }
+    }
+
     // MARK: qemu-img helpers
+
+    nonisolated static func logicalDiskSizeBytes(at url: URL) -> UInt64? {
+        let fmt = VMConfig.diskFormat(for: url.path)
+        if fmt == "qcow2" {
+            if case .success(let output) = runQemuImg(["info", "--output=json", url.path]),
+               let data = output.data(using: .utf8),
+               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               let virtualSize = (obj["virtual-size"] as? NSNumber)?.uint64Value {
+                return virtualSize
+            }
+        }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return (attrs?[.size] as? NSNumber)?.uint64Value
+    }
+
+    nonisolated static func resizeDiskImage(at url: URL, newSizeGB: Int) -> CommandResult {
+        guard newSizeGB >= 1 else {
+            return .failure("Choose a valid disk size larger than the current disk.")
+        }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return .failure("The hard disk image could not be found.")
+        }
+        let targetBytes = UInt64(newSizeGB) * 1_073_741_824
+        if let currentBytes = logicalDiskSizeBytes(at: url), targetBytes <= currentBytes {
+            return .failure("Virtual disks can only be expanded to a size larger than their current capacity.")
+        }
+        let fmt = VMConfig.diskFormat(for: url.path)
+        return runQemuImg(["resize", "-f", fmt, url.path, "\(newSizeGB)G"])
+    }
 
     nonisolated static func createRawImage(at url: URL, sizeArgument: String) -> CommandResult {
         if FileManager.default.fileExists(atPath: url.path) {

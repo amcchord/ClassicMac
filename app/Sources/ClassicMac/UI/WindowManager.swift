@@ -192,10 +192,10 @@ final class WindowManager {
         }
     }
 
-    func presentNewMac() {
+    func presentNewMac(initialISOURL: URL? = nil) {
         showMain()
         presentDialog(title: "New Mac", size: NewMacDialog.size) { handle in
-            NewMacDialog(handle: handle)
+            NewMacDialog(handle: handle, initialISOURL: initialISOURL)
         }
     }
 

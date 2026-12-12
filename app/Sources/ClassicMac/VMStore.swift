@@ -324,6 +324,98 @@ final class VMStore: ObservableObject {
         }
     }
 
+    // MARK: Duplicating
+
+    /// Duplicates a stopped `.classic` machine bundle using APFS `clonefile`
+    /// (falling back to regular copy on non-APFS volumes), assigns a fresh UUID
+    /// and unique name, removes transient logs, and adds the copy to the library.
+    @discardableResult
+    func duplicateVM(_ source: VMConfig, checkRunning: Bool = true) -> VMConfig? {
+        let errorTitle = "Couldn't Duplicate \u{201C}\(source.name)\u{201D}"
+        if checkRunning && QEMUManager.shared.isRunning(source.id) {
+            lastError = AppError(
+                errorTitle,
+                "Shut down \u{201C}\(source.name)\u{201D} before duplicating it so its disk image is copied cleanly."
+            )
+            return nil
+        }
+        let sourceBundle = source.folder
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: sourceBundle.path) else {
+            lastError = AppError(errorTitle, "The original machine package could not be found on disk.")
+            return nil
+        }
+
+        let newName = uniqueDuplicateName(basedOn: source.name)
+        let parentDir = sourceBundle.deletingLastPathComponent()
+        let destination = uniqueBundleURL(in: parentDir, name: newName)
+
+        do {
+            try Self.cloneOrCopyBundle(from: sourceBundle, to: destination)
+        } catch {
+            try? fm.removeItem(at: destination)
+            lastError = AppError(errorTitle, "The machine files could not be copied. \(error.localizedDescription)")
+            return nil
+        }
+
+        Self.stripTransientFiles(in: destination)
+
+        var duplicated = loadConfig(from: destination) ?? source
+        duplicated.id = UUID()
+        duplicated.name = newName
+        duplicated.bundleURL = destination
+
+        guard save(duplicated) else {
+            try? fm.removeItem(at: destination)
+            return nil
+        }
+        NSDocumentController.shared.noteNewRecentDocumentURL(destination)
+        selectedID = duplicated.id
+        return duplicated
+    }
+
+    func uniqueDuplicateName(basedOn baseName: String) -> String {
+        let trimmed = baseName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let root = trimmed.isEmpty ? "Mac" : trimmed
+        let existing = Set(vms.map { $0.name.lowercased() })
+        let firstCandidate = "\(root) Copy"
+        if !existing.contains(firstCandidate.lowercased()) {
+            return firstCandidate
+        }
+        var counter = 2
+        while existing.contains("\(root) Copy \(counter)".lowercased()) {
+            counter += 1
+        }
+        return "\(root) Copy \(counter)"
+    }
+
+    nonisolated static func cloneOrCopyBundle(from source: URL, to destination: URL) throws {
+        let cloneResult = source.path.withCString { srcPtr in
+            destination.path.withCString { dstPtr in
+                Darwin.clonefile(srcPtr, dstPtr, 0)
+            }
+        }
+        if cloneResult == 0 {
+            return
+        }
+        try FileManager.default.copyItem(at: source, to: destination)
+    }
+
+    nonisolated static func stripTransientFiles(in bundle: URL) {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(at: bundle, includingPropertiesForKeys: nil) else {
+            return
+        }
+        for item in items {
+            let name = item.lastPathComponent.lowercased()
+            if name == "qemu.log" || name.hasPrefix("qemu.log.")
+                || name.hasSuffix(".sock") || name.hasSuffix(".lock")
+                || (name.hasPrefix("session") && name.hasSuffix(".log")) {
+                try? fm.removeItem(at: item)
+            }
+        }
+    }
+
     // MARK: Removing
 
     nonisolated static func bundleDiskUsageBytes(for bundle: URL) -> Int64 {
