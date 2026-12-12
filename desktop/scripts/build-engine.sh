@@ -12,10 +12,11 @@ build_main() {
   mkdir -p "$qemu_dir/build-windows"
   cd "$qemu_dir/build-windows"
   ../configure --target-list=m68k-softmmu,ppc-softmmu --python=python3 \
-    --enable-tcg --enable-slirp --enable-vnc --enable-gcrypt --audio-drv-list=dsound \
+    --enable-tcg --enable-slirp --enable-vnc --enable-gcrypt --enable-virtfs \
+    --audio-drv-list=dsound \
     --disable-gtk --disable-sdl --disable-cocoa --disable-curses --disable-docs \
     --disable-guest-agent --disable-werror --disable-debug-info \
-    --extra-cflags='-O2 -ffp-contract=off' --extra-ldflags='-lgdi32 -luser32'
+    --extra-cflags='-O2 -ffp-contract=off' --extra-ldflags='-lgdi32 -luser32 -lwinmm'
   ninja -j "${CLASSICMAC_BUILD_JOBS:-3}" qemu-system-m68k.exe qemu-system-ppc.exe qemu-img.exe
 }
 
@@ -32,8 +33,11 @@ stage_runtime() {
     "$ROOT_DIR/vendor/qemu/build-windows" "$ROOT_DIR/output/desktop/runtime"
   "$ROOT_DIR/output/desktop/runtime/bin/qemu-system-ppc.exe" -device ati-vga,help | grep x-gl-renderer
   "$ROOT_DIR/output/desktop/runtime/bin/qemu-system-ppc.exe" -M help | grep -q '^pippin '
+  "$ROOT_DIR/output/desktop/runtime/bin/qemu-system-ppc.exe" -device help 2>&1 | grep '"virtio-9p-pci"' >/dev/null
   "$ROOT_DIR/output/desktop/runtime/bin/qemu-system-ppc64.exe" -device ati-radeon9800,help | grep -q 'gl='
+  "$ROOT_DIR/output/desktop/runtime/bin/qemu-system-ppc64.exe" -device help 2>&1 | grep '"virtio-9p-pci"' >/dev/null
   "$ROOT_DIR/output/desktop/runtime/bin/qemu-system-m68k.exe" -device nubus-qfb,help | grep width
+  "$ROOT_DIR/output/desktop/runtime/bin/qemu-system-m68k.exe" -device help 2>&1 | grep '"virtio-9p-device"' >/dev/null
   local vnc_help
   vnc_help="$("$ROOT_DIR/output/desktop/runtime/bin/qemu-system-ppc.exe" -vnc help 2>&1 || true)"
   grep -q "vnc options" <<< "$vnc_help"

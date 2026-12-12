@@ -39,7 +39,7 @@ jobs:
             vendor/qemu/COPYING.LIB
             vendor/qemu/LICENSE
             output/desktop/source-main.tar.gz
-          key: linux-engine-main-${{ hashFiles('ati/*.c', 'ati/*.h', 'ati/*.patch', 'qfb/*', 'screamer/*', 'shared/*', 'pippin/*', 'display/*', 'powermac/*', 'cpu/*', 'timers/*', 'startup/*', 'monitor/*', 'ppcvid/qemu_vga.ndrv', 'scripts/build-qemu.sh', 'desktop/scripts/build-linux.sh') }}
+          key: linux-engine-main-${{ hashFiles('ati/*.c', 'ati/*.h', 'ati/*.patch', 'audio/*', 'virtio/*', 'qfb/*', 'screamer/*', 'shared/*', 'pippin/*', 'display/*', 'powermac/*', 'cpu/*', 'timers/*', 'startup/*', 'monitor/*', 'ppcvid/qemu_vga.ndrv', 'scripts/build-qemu.sh', 'desktop/scripts/build-linux.sh') }}
       - name: Install build dependencies
         if: inputs.use_github_runner && steps.cache.outputs.cache-hit != 'true'
         run: |
@@ -139,7 +139,7 @@ jobs:
             vendor/qemu-g5/build/qemu-system-ppc64
             vendor/qemu-g5/pc-bios/keymaps
             output/desktop/source-g5.tar.gz
-          key: linux-engine-g5-${{ hashFiles('g5/**', 'scripts/build-g5-qemu.sh') }}
+          key: linux-engine-g5-${{ hashFiles('g5/**', 'audio/classicmac-dsound-stability.patch', 'scripts/build-g5-qemu.sh') }}
       - name: Install build dependencies
         if: inputs.use_github_runner && steps.cache.outputs.cache-hit != 'true'
         run: |

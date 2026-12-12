@@ -11,6 +11,7 @@ repository=https://github.com/cat7/qemu.git
 
 host="$(uname -s)"
 patches=(
+    "$root/audio/classicmac-dsound-stability.patch"
     "$root/g5/classicmac-display-g5.patch"
     "$root/g5/classicmac-g5-vga-resize.patch"
     "$root/g5/classicmac-g5-ati-fixes.patch"
@@ -58,7 +59,8 @@ case "$host" in
         jobs=3
         suffix=.exe
         extra_configure_args=(
-            --extra-ldflags='-lgdi32 -luser32'
+            --enable-virtfs
+            --extra-ldflags='-lgdi32 -luser32 -lwinmm'
         )
         ;;
     *)

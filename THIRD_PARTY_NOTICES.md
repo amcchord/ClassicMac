@@ -242,3 +242,17 @@ GPL-2.0-or-later) together with `g5/classicmac-display-g5.patch` and OpenBIOS fr
 GPL-2.0-or-later). Build recipes, provenance, and firmware checksums are in
 `g5/README.md`, `scripts/build-g5-qemu.sh`, and `scripts/build-g5-openbios.sh`,
 and the corresponding engine source accompanies releases.
+
+### Windows VirtIO-9p and DirectSound stability patches
+
+ClassicMac's QEMU 11.0.2 engine applies `virtio/cat7-9pfs-win32.patch`
+(GPL-2.0-or-later), extracted from `cat7/qemu` (`G5-openbios` branch, commit
+`8aae3e171ea1873104bd81bc438fe0c623c15780`), providing the Windows 9p local
+filesystem backend (`hw/9pfs/9p-local-win32.c`, `9p-util-win32.c`,
+`9p-win32-compat.h`), macOS FinderInfo/ResourceFork and MacRoman/SFM
+compatibility layer (`9p-macos-compat.c`, `9p-macos-compat.h`, `9p-macroman.h`,
+with extension-to-type/creator table derived from Basilisk II under GPL-2.0-or-later),
+and Windows `virtfs` build wiring. DirectSound playback stability fixes
+(`audio/classicmac-dsound-stability.patch` and
+`audio/classicmac-dsound-stability-qemu10.patch`) modify QEMU's `audio/dsoundaudio.c`
+within the same upstream GPL-2.0 QEMU integration.

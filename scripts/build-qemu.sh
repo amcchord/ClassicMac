@@ -165,6 +165,20 @@ PATCHED_FILES=(
   hw/scsi/Kconfig
   hw/scsi/meson.build
   target/ppc/tcg-excp_helper.c
+  audio/dsoundaudio.c
+  fsdev/file-op-9p.h
+  fsdev/meson.build
+  fsdev/qemu-fsdev-opts.c
+  fsdev/qemu-fsdev.c
+  hw/9pfs/9p-local.c
+  hw/9pfs/9p-synth.c
+  hw/9pfs/9p-util.h
+  hw/9pfs/9p-xattr-user.c
+  hw/9pfs/9p-xattr.c
+  hw/9pfs/9p-xattr.h
+  hw/9pfs/9p.c
+  hw/9pfs/9p.h
+  hw/9pfs/meson.build
 )
 # Untracked files created by patches (git apply refuses to create them again)
 # or copied by earlier releases; removed before the patches are applied.
@@ -204,6 +218,12 @@ UNTRACKED_PATCH_FILES=(
   hw/ppc/mac_pippin.c
   include/hw/ppc/mac_pippin.h
   hw/input/adb-applejack.c
+  hw/9pfs/9p-local-win32.c
+  hw/9pfs/9p-macos-compat.c
+  hw/9pfs/9p-macos-compat.h
+  hw/9pfs/9p-macroman.h
+  hw/9pfs/9p-util-win32.c
+  hw/9pfs/9p-win32-compat.h
 )
 SCREAMER_DIR="$ROOT_DIR/screamer"
 PPCVID_DIR="$ROOT_DIR/ppcvid"
@@ -372,6 +392,9 @@ git -C "$QEMU_DIR" apply "$ROOT_DIR/cocoaui/media-drawer.patch" || die "Failed t
 # Allow a VirtIO block device to start empty, exchange raw media while running,
 # and report capacity changes to the guest driver.
 git -C "$QEMU_DIR" apply "$VIRTIO_DIR/virtio-blk-removable.patch" || die "Failed to apply removable VirtIO block patch"
+# Win32 9pfs local backend (NTFS ADS / sidecar macos_compat + SFM name mapping)
+# extracted from cat7/qemu G5-openbios for Windows shared folder support.
+git -C "$QEMU_DIR" apply "$VIRTIO_DIR/cat7-9pfs-win32.patch" || die "Failed to apply Win32 9pfs patch"
 # Apple Sound Chip: always feed the audio backend silence when idle so a live
 # backend (CoreAudio) never replays stale ring-buffer content as a hum/buzz.
 git -C "$QEMU_DIR" apply "$QFB_DIR/asc-silence.patch" || die "Failed to apply asc silence patch"
@@ -380,6 +403,10 @@ git -C "$QEMU_DIR" apply "$QFB_DIR/asc-silence.patch" || die "Failed to apply as
 # device (e.g. Studio Display speakers) is misread as N-channel frames and
 # plays several times too fast (wrong pitch) with gaps (choppy).
 git -C "$QEMU_DIR" apply "$AUDIO_DIR/coreaudio-device-format.patch" || die "Failed to apply coreaudio device format patch"
+# DirectSound backend: reset play cursor and resync dead-zone underruns for
+# Screamer idle-stop restarts, raise default latency to 50 ms, and request 1 ms
+# Windows timer resolution via timeBeginPeriod/timeEndPeriod.
+git -C "$QEMU_DIR" apply "$AUDIO_DIR/classicmac-dsound-stability.patch" || die "Failed to apply DirectSound stability patch"
 
 # ---------------------------------------------------------------------------
 # 3b. Apply the screamer (AWACS) PPC Mac audio port

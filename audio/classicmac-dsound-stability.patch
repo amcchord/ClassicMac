@@ -1,0 +1,89 @@
+diff --git a/audio/dsoundaudio.c b/audio/dsoundaudio.c
+index 338ee49..4ac70ce 100644
+--- a/audio/dsoundaudio.c
++++ b/audio/dsoundaudio.c
+@@ -53,6 +53,7 @@ struct AudioDsound {
+     LPDIRECTSOUND dsound;
+     LPDIRECTSOUNDCAPTURE dsound_capture;
+     struct audsettings settings;
++    bool timer_period_active;
+ };
+ 
+ typedef struct {
+@@ -356,6 +357,12 @@ static void dsound_enable_out(HWVoiceOut *hw, bool enable)
+ 
+         dsound_clear_sample(hw, dsb, s);
+ 
++        ds->first_time = true;
++        hr = IDirectSoundBuffer_SetCurrentPosition(dsb, 0);
++        if (FAILED(hr)) {
++            dsound_logerr(hr, "Could not reset playback buffer position");
++        }
++
+         hr = IDirectSoundBuffer_Play(dsb, 0, 0, DSBPLAY_LOOPING);
+         if (FAILED(hr)) {
+             dsound_logerr(hr, "Could not start playing buffer");
+@@ -384,17 +391,28 @@ static size_t dsound_buffer_get_free(HWVoiceOut *hw)
+     LPDIRECTSOUNDBUFFER dsb = ds->dsound_buffer;
+     HRESULT hr;
+     DWORD ppos, wpos;
++    size_t write_lead, pos_dist;
+ 
+-    hr = IDirectSoundBuffer_GetCurrentPosition(
+-        dsb, &ppos, ds->first_time ? &wpos : NULL);
++    hr = IDirectSoundBuffer_GetCurrentPosition(dsb, &ppos, &wpos);
+     if (FAILED(hr)) {
+         dsound_logerr(hr, "Could not get playback buffer position");
+         return 0;
+     }
+ 
+     if (ds->first_time) {
+-        hw->pos_emul = wpos;
++        hw->pos_emul = wpos % hw->size_emul;
+         ds->first_time = false;
++    } else {
++        /*
++         * [ppos, wpos) is DirectSound's committed unwriteable dead zone.
++         * If an underrun let the cursors overtake hw->pos_emul, resync to
++         * wpos so writes never land behind the write cursor.
++         */
++        write_lead = audio_ring_dist(wpos, ppos, hw->size_emul);
++        pos_dist = audio_ring_dist(hw->pos_emul, ppos, hw->size_emul);
++        if (pos_dist < write_lead) {
++            hw->pos_emul = wpos % hw->size_emul;
++        }
+     }
+ 
+     return audio_ring_dist(ppos, hw->pos_emul, hw->size_emul);
+@@ -545,6 +563,11 @@ static void audio_dsound_finalize(Object *obj)
+     AudioDsound *s = AUDIO_DSOUND(obj);
+     HRESULT hr;
+ 
++    if (s->timer_period_active) {
++        timeEndPeriod(1);
++        s->timer_period_active = false;
++    }
++
+     if (!s->dsound) {
+         return;
+     }
+@@ -583,7 +606,7 @@ audio_dsound_realize(AudioBackend *abe, Audiodev *dev, Error **errp)
+ 
+     if (!dso->has_latency) {
+         dso->has_latency = true;
+-        dso->latency = 10000; /* 10 ms */
++        dso->latency = 50000; /* 50 ms */
+     }
+ 
+     hr = CoInitialize (NULL);
+@@ -638,6 +661,10 @@ audio_dsound_realize(AudioBackend *abe, Audiodev *dev, Error **errp)
+         return false;
+     }
+ 
++    if (timeBeginPeriod(1) == TIMERR_NOERROR) {
++        s->timer_period_active = true;
++    }
++
+     return true;
+ }
+ 
