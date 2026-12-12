@@ -15,8 +15,9 @@ Activated only when CLASSICMAC_RETRO_WEB_PROXY=1 is set in the environment:
     destination IP and port.
   - When CLASSICMAC_RETRO_WEB_PROXY_PORT is unset, falls back to redirecting
     outbound non-private IPv4 TCP port-80 packets to 10.0.2.5:8080.
-  - Private/special IPv4 ranges (0/8, 10/8, 127/8, 169.254/16, 172.16/12,
-    192.168/16, >=224.0.0.0) and port 443 / non-HTTP traffic are left untouched.
+  - Private/special IPv4 ranges (0/8, 10/8, 100.64/10, 127/8, 169.254/16,
+    172.16/12, 192.168/16, >=224.0.0.0) and port 443 / non-HTTP traffic are
+    left untouched.
 
 SPDX-License-Identifier: GPL-2.0-or-later
 ---
@@ -58,7 +59,7 @@ diff --git a/net/slirp.c b/net/slirp.c
  } SlirpState;
  
  static struct slirp_config_str *slirp_configs;
-@@ -113,12 +131,256 @@ static void slirp_smb_cleanup(SlirpState *s);
+@@ -113,12 +131,257 @@ static void slirp_smb_cleanup(SlirpState *s);
  static inline void slirp_smb_cleanup(SlirpState *s) { }
  #endif
  
@@ -112,6 +113,7 @@ diff --git a/net/slirp.c b/net/slirp.c
 +{
 +    if ((ip & 0xff000000u) == 0x00000000u || /* 0.0.0.0/8 */
 +        (ip & 0xff000000u) == 0x0a000000u || /* 10.0.0.0/8 */
++        (ip & 0xffc00000u) == 0x64400000u || /* 100.64.0.0/10 (RFC 6598 CGNAT) */
 +        (ip & 0xff000000u) == 0x7f000000u || /* 127.0.0.0/8 */
 +        (ip & 0xffff0000u) == 0xa9fe0000u || /* 169.254.0.0/16 */
 +        (ip & 0xfff00000u) == 0xac100000u || /* 172.16.0.0/12 */
