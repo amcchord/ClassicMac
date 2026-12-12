@@ -289,6 +289,37 @@ public:
     return {textWidth(i.data().toString()) + 25, 20};
   }
 };
+class PComboMenu : public QMenu {
+public:
+  QElapsedTimer openTimer;
+  QPoint openGlobalPos;
+  bool sawPressInside = false;
+
+  explicit PComboMenu(QWidget *parent = nullptr) : QMenu(parent) {}
+
+  void noteOpened() {
+    openTimer.restart();
+    openGlobalPos = QCursor::pos();
+    sawPressInside = false;
+  }
+
+protected:
+  void mousePressEvent(QMouseEvent *e) override {
+    sawPressInside = true;
+    QMenu::mousePressEvent(e);
+  }
+
+  void mouseReleaseEvent(QMouseEvent *e) override {
+    if (e->button() == Qt::LeftButton && !sawPressInside &&
+        openTimer.isValid() && openTimer.elapsed() <= 350 &&
+        (e->globalPosition().toPoint() - openGlobalPos).manhattanLength() <=
+            QApplication::startDragDistance()) {
+      e->accept();
+      return;
+    }
+    QMenu::mouseReleaseEvent(e);
+  }
+};
 PCombo::PCombo(QWidget *p) : QComboBox(p) {
   setFixedHeight(24);
   setFocusPolicy(Qt::StrongFocus);
@@ -301,9 +332,22 @@ QSize PCombo::sizeHint() const {
     w = std::max(w, textWidth(itemText(i)) + 36);
   return {w + 4, 24};
 }
+void PCombo::mousePressEvent(QMouseEvent *e) {
+  if (e->button() == Qt::LeftButton && hideTimer.isValid() &&
+      hideTimer.elapsed() < 150) {
+    e->accept();
+    return;
+  }
+  if (e->button() == Qt::LeftButton && menu) {
+    hidePopup();
+    e->accept();
+    return;
+  }
+  QComboBox::mousePressEvent(e);
+}
 void PCombo::showPopup() {
   if (!isEnabled() || count() == 0 || menu) return;
-  auto popupMenu = new QMenu(this);
+  auto popupMenu = new PComboMenu(this);
   popupMenu->setWindowFlag(Qt::NoDropShadowWindowHint);
   menu = popupMenu;
   QAction *selected = nullptr;
@@ -324,6 +368,7 @@ void PCombo::showPopup() {
     if (i == currentIndex()) selected = action;
   }
   connect(popupMenu, &QMenu::aboutToHide, this, [this, popupMenu] {
+    hideTimer.restart();
     menu.clear();
     QComboBox::hidePopup();
     update();
@@ -333,6 +378,7 @@ void PCombo::showPopup() {
   popupMenu->setMinimumWidth(width() + 7);
   // Menu text stays over the selected button text, as in the Menu Manager.
   const int row = selected ? popupMenu->actionGeometry(selected).top() : 3;
+  popupMenu->noteOpened();
   popupMenu->popup(mapToGlobal(QPoint(-9, 4 - row)));
   popupMenu->setActiveAction(selected);
   update();
