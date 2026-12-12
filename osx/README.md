@@ -18,18 +18,21 @@ installation media is supplied by the user.
 
 - The RetroBoot engine patch has SHA-256 `46f87c4a24260c5d9684e5cd296ede3ad8ddf52109fdbbde4a7cc458a69fdadf`.
   ClassicMac applies it to upstream QEMU at
-  `98f88efe8f07067667b8d9b1a5ce9551d34036c1` (v10.0.13). Native host
-  display and audio are selected at build time. Windows supplies a stub
+  `98f88efe8f07067667b8d9b1a5ce9551d34036c1` (v10.0.13), together with
+  ClassicMac's OS X engine patches (`osx/ptolemy-screamer-drift-trim-qemu10.patch`,
+  `net/ptolemy-slirp-web-redirect.patch`, and `audio/classicmac-live-mute-qemu10.patch`).
+  Native host display and audio are selected at build time. Windows supplies a stub
   for RetroBoot's optional Linux EGL loader. [RetroBoot ead6d3b8](https://github.com/amcchord/RetroBoot/tree/ead6d3b89b8db21e263d1e19de6ffea8b0253200/emulator/osx).
 - The firmware uses OpenBIOS `e1e703ac0ad615ab0d7edea54db600aaa629bf07`.
-  Apply `powermac/openbios-classic-macos-8.patch` followed by the patches
-  under `osx/openbios` in the following order. Apply airport-radio, sound-objects-terminator,
+  `scripts/build-osx-openbios.sh` applies `powermac/openbios-classic-macos-8.patch`,
+  the patches under `osx/openbios` (airport-radio, sound-objects-terminator,
   pmu, native-find-wordlist, ati-radeon, macosx-profile, macosx-flash,
-  macosx-numbers. The pinned builder and timestamp are specified in
-  [RetroBoot's OpenBIOS source lock](https://github.com/amcchord/RetroBoot/blob/ead6d3b89b8db21e263d1e19de6ffea8b0253200/emulator/manifests/sources.lock.json).
-  This copy comes from the published RetroBoot 2.0.2 product update and
-  matches its source-built firmware hash
-  `a942695593d47a82e20455dceaf91b2f6a03f881633a4cceef3d7f326f02b73d`.
+  macosx-numbers), and `powermac/openbios-ptolemy-fixes.patch` (LBA48,
+  SunGEM `"built-in"` for Time Machine, `ofmem_common.c`, HFS/HFS+, and G4
+  `altivec` / `data-streams` fixes). The pinned builder and timestamp are
+  specified in [RetroBoot's OpenBIOS source lock](https://github.com/amcchord/RetroBoot/blob/ead6d3b89b8db21e263d1e19de6ffea8b0253200/emulator/manifests/sources.lock.json).
+  The rebuilt firmware `osx/firmware/openbios-ppc-osx` is `713,644` bytes
+  (SHA-256 `dfb2f087a75412d8703b642ddec94129eb89a3faecbab90d39b42bd887909ad9`).
 - The GPL VGA driver is built from `ppcvid/driver` (`RetroBoot` base plus DDC EDID hotplug and PCI resize interrupt support for Mac OS X live window resizing) using the existing Retro68 PowerPC toolchain (`osx/firmware/qemu_vga.ndrv`, SHA-256 `7a8a6599d8d1622a5a3e9a35472bcd5e16a1f38839251f081dd5aeeb3a468ee2`), paired with `osx/classicmac-osx-vga-resize.patch` (`-global VGA.host-resize=on`).
 - `make_macosx_flash_seed.py` generates the 16 KiB flash template.
   Flash tests exercise the actual device, including erase/program,

@@ -266,8 +266,8 @@ display-driver improvements ported from [`dadanobel/ptolemy`](https://github.com
 - **QEMU engine fixes (GPL-2.0-or-later):** Mac OS 9 PowerPC `sc` idle-loop host
   CPU reduction (`kSIGPGetTemp`), Screamer (AWACS) DBDMA input silence completion
   and host-DAC drift trimming, Power Mac G5 ATI R350/RV100 fixes (`WAIT_UNTIL`
-  `0x30000`, DXT1 transparent-black alpha handling, and Metal `MTL_PROGSLOTS` /
-  clear fixes), transparent SLIRP outbound port-80 and `10.0.2.5:8080` web proxy
+  `0x30000`, DXT1 transparent-black alpha handling, and Metal `MTL_PROGSLOTS`
+  raised from `64` to `256`), transparent SLIRP outbound port-80 and `10.0.2.5:8080` web proxy
   redirection (`net/slirp.c`), and the zero-tail HMP host-DAC `classicmac-mute`
   command across the `qemu-system-ppc`, `qemu-system-ppc-osx`, and
   `qemu-system-ppc64` engines.
@@ -279,7 +279,8 @@ display-driver improvements ported from [`dadanobel/ptolemy`](https://github.com
 - **Mac OS 9 Standard VGA hardware cursor fix (GPL-2.0-or-later):**
   `VSLPrepareCursorForHardwareCursor` color-encoding contract updates in
   `ppcvid/driver/src/DriverQDCalls.c` (supplying the 256-entry `colorEncodings`,
-  transparent/invert `specialEncodings`, and `colorMap`).
+  transparent-only `specialEncodings` via `kTransparentEncodedPixel` while
+  declining XOR/invert cursors, and `colorMap`).
 
 All host frontend features added in ClassicMac 5.6.0 inside `app/` (macOS
 Swift/SwiftUI) and `native/` (Windows/Linux C++/Qt6)—including the loopback

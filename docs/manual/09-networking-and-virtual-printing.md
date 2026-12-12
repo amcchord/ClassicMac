@@ -98,7 +98,7 @@ ClassicMac 5.6.0 includes an optional, built-in **Retro Web Proxy** (`"retroWebP
 4. Start up the Mac and browse using plain **`http://`** URLs (for example `http://en.wikipedia.org` or `http://macintoshgarden.org`):
    - **Zero-config transparent mode (default):** ClassicMac's patched QEMU SLIRP (`net/slirp.c`) intercepts outbound non-private IPv4 TCP port **`80`** connections directly in-process (zero child forks) and redirects them to ClassicMac's loopback proxy (`127.0.0.1:<port>`). You do **not** need to change any proxy setting inside classic Mac OS or Mac OS X.
    - **Explicit proxy address (`10.0.2.5:8080`):** If you prefer setting an explicit HTTP proxy inside a browser or Mac OS X Network Preferences, point HTTP Proxy to **`10.0.2.5`** port **`8080`** (supported both directly by patched SLIRP and via Unix `guestfwd` fallback).
-   - **Direct port `443`:** Outbound TCP port `443` stays direct SLIRP NAT so modern TLS-capable guest tools (such as `curl` or `InterWebPPC`) continue working unmodified. HTTP `CONNECT` tunneling is intentionally declined (`405`).
+   - **Direct port `443`:** Outbound TCP port `443` stays direct SLIRP NAT so modern TLS-capable guest tools (such as `curl` or `InterWebPPC`) continue working unmodified. HTTP `CONNECT` tunneling is intentionally declined (`501` on macOS, `405` on Windows/Linux).
 
 ```mermaid
 sequenceDiagram

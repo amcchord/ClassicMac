@@ -132,9 +132,11 @@ connection.
   show/hide. The ATI card (`guest_hwcursor=on`) draws its cursor into the
   frame: no CURSOR/MOUSE. As of ClassicMac 5.6.0, `ppcvid/driver/src/DriverQDCalls.c`
   fills `HardwareCursorDescriptorRec` / `HardwareCursorInfoRec` with the full
-  256-entry `colorEncodings`, transparent/invert `specialEncodings`, and
-  `colorMap` contract expected by `VSLPrepareCursorForHardwareCursor`, so
-  Mac OS 9 engages the QEXT hardware cursor directly over `CURSOR`/`MOUSE`.
+  256-entry `colorEncodings`, transparent-only `specialEncodings`
+  (`kTransparentEncodedPixel`, intentionally declining XOR/invert cursors so
+  QuickDraw renders XOR I-beam cursors in software), and `colorMap` contract
+  expected by `VSLPrepareCursorForHardwareCursor`, so Mac OS 9 engages the
+  QEXT hardware cursor directly over `CURSOR`/`MOUSE`.
 - **Non-integer Fit Window scaling**: In `GuestScreenNSView` (`app/`),
   integer scales (`Sharp Pixels`, `1×`, `2×`) keep crisp nearest-neighbor
   pixels while non-integer **Fit Window** scaling renders through a Metal
@@ -174,11 +176,13 @@ directory because of the `sun_path` limit.
   `VSLPrepareCursorForHardwareCursor` rejected the NDRV's
   `HardwareCursorDescriptorRec` because `colorEncodings` and `specialEncodings`
   were omitted, causing Mac OS 9 to fall back to software cursors. ClassicMac
-  5.6.0 populates the full 256-entry color encoding table, transparent/invert
-  special encodings, and `colorMap` in `ppcvid/driver/src/DriverQDCalls.c`
-  (ported from `dadanobel/ptolemy`), enabling live `CURSOR`/`MOUSE` updates
-  under Mac OS 9; `tests/test_cursor_plumbing.py` continues to verify the
-  QEMU/OpenBIOS wire path directly.
+  5.6.0 populates the full 256-entry color encoding table, transparent-only
+  `specialEncodings` (`kTransparentEncodedPixel`, declining XOR/invert cursors
+  so QuickDraw draws XOR I-beams in software), and `colorMap` in
+  `ppcvid/driver/src/DriverQDCalls.c` (ported from `dadanobel/ptolemy`),
+  enabling live `CURSOR`/`MOUSE` updates under Mac OS 9;
+  `tests/test_cursor_plumbing.py` continues to verify the QEMU/OpenBIOS wire
+  path directly.
 - The 4 MB drop-and-repaint backstop is not exercised by the tests (damage
   coalescing keeps the queue small; it needs megabytes of queued cursor
   images or events).

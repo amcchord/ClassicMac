@@ -158,7 +158,7 @@ Each `.classic` bundle retains up to three rotating plain-text emulator logs (`q
 
 In addition to standard QEMU HMP/QMP commands, ClassicMac's patched engines and frontends coordinate live session actions through:
 
-- **`classicmac-mute [on|off|1|0|true|false]` (HMP):** Zeroes host audio output right before the host DAC clip (0 ms mute tail while leaving guest audio DMA/timers unaffected) across `qemu-system-ppc`, `qemu-system-ppc-osx`, and `qemu-system-ppc64`. Invoked without an argument, reports current mute state. Frontends gracefully fall back to `sendkey audiomute` if run against an unpatched QEMU build.
+- **`classicmac-mute [on|off|toggle|1|0|true|false]` (HMP):** Zeroes host audio output right before the host DAC clip (0 ms mute tail while leaving guest audio DMA/timers unaffected) across `qemu-system-ppc`, `qemu-system-ppc-osx`, and `qemu-system-ppc64`. Invoked without an argument, reports current mute state. Frontends gracefully fall back to `sendkey audiomute` if run against an unpatched QEMU build.
 - **Hot-Plug USB Transfer Disk (QMP):** Attaches a writable removable `usb-storage` device using `blockdev-add` (`node-name: "cm-xfer-disk"`) and `device_add` (`id: "cm-xfer-usb"`, `removable: true`) on non-colliding USB buses (`usb-bus.0` on standard Power Mac G4, `osx-usb.0` / `osx-hub` port `3.3` on Power Mac G4 OS X, `usb-bus.2` on Power Mac G5), and detaches cleanly via `device_del` + `blockdev-del`.
 
 ---
@@ -177,6 +177,9 @@ All `CLASSICMAC_*` variables recognized by the application, emulators, and build
 | `CLASSICMAC_G5_RADEON7000_ROM_URL` | macOS, Windows, Linux (`G5GraphicsROMDownloader` / `catalog.cpp`) | Overrides the default `mcchord.net` HTTPS URL used when downloading the 128 KB ATI Radeon 7000 Mac FCode ROM to `ROMs/ati-radeon-7000.rom` (must use `https://` and match its pinned SHA-256 digest). |
 | `CLASSICMAC_PIPPIN_GAMES_URL` | macOS, Windows, Linux (`PippinGameCatalog` / `pippin.cpp`) | Overrides the Archive.org Pippin game metadata endpoints (`/metadata/bandai-pippin-redump/files` and `non-redump_apple-bandai_pippin`) with a custom HTTPS JSON feed. |
 | `CLASSICMAC_ATI_3D=off` | QEMU (`ati-vga`) | Diagnostic toggle: disables host OpenGL/Metal 3D acceleration while keeping ATI 2D display modes. |
+| `CLASSICMAC_OS9_IDLE_SC=0` | QEMU (`qemu-system-ppc`) | Diagnostic escape hatch: disables Mac OS 9 `sc` idle-loop host CPU throttling (default enabled). |
+| `PT_IDLE_CALLS` | QEMU (`qemu-system-ppc`) | Diagnostic tuning override for Mac OS 9 `sc` idle-loop call count threshold before yielding. |
+| `CLASSICMAC_R350_DXT1_ALPHA=0` | QEMU (`qemu-system-ppc64`) | Diagnostic escape hatch: disables the G5 ATI R350 DXT1 1-bit punch-through transparent-black alpha override (default enabled). |
 | `CLASSICMAC_PORTABLE_EXE` | Windows (`updater.cpp`) | Absolute path to the running portable `.exe` enabling in-place self-updates. |
 | `CLASSICMAC_RESOURCES` | macOS (`swift run` dev) | Overrides `AppPaths.resourcesDir` when running unbundled from source. |
 | `CLASSICMAC_REPO` | macOS (`swift run` dev) | Overrides repository root path in `AppPaths`, `AboutView`, and `IconPacksDialog`. |
