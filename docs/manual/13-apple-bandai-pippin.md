@@ -1,6 +1,6 @@
 # 13. Apple / Bandai Pippin Support
 
-ClassicMac 5.4.1 includes native **Apple / Bandai Pippin** console emulation (`-M pippin`) built directly into `qemu-system-ppc` across **macOS**, **Windows**, and **Linux**—no external DingusPPC binary or helper runtime required. You can set up a complete Pippin console in minutes using the guided **Apple Pippin Setup Wizard** (accessible from the **Mac OS Library** window), download verified discs directly from Archive.org, play with full AppleJack keyboard and physical game controller mapping, or launch games directly in Full Screen from **LaunchBox** and other game frontends.
+ClassicMac 5.5.0 includes native **Apple / Bandai Pippin** console emulation (`-M pippin`) built directly into `qemu-system-ppc` across **macOS**, **Windows**, and **Linux**—no external DingusPPC binary or helper runtime required. You can set up a complete Pippin console in minutes using the guided **Apple Pippin Setup Wizard** (accessible from the **Mac OS Library** window), download verified discs directly from Archive.org, play with full AppleJack keyboard and physical game controller mapping, or launch games directly in Full Screen from **LaunchBox** and other game frontends.
 
 <p align="center">
   <img src="../screenshots/manual/guest-pippin-marathon.png" width="400" alt="Super Marathon running on the emulated Apple / Bandai Pippin inside ClassicMac">
@@ -200,10 +200,10 @@ ClassicMac supports direct, headless-launcher-friendly command-line launching ac
 
 ```bash
 # Windows (LaunchBox emulator command-line parameters: --launch --fullscreen --pippin --cd)
-ClassicMac-5.4.1-windows-x64.exe --launch --fullscreen --pippin --cd "C:\Games\Pippin\Super Marathon.zip"
+ClassicMac-5.5.0-windows-x64.exe --launch --fullscreen --pippin --cd "C:\Games\Pippin\Super Marathon.zip"
 
 # Linux AppImage
-./ClassicMac-5.4.1-linux-x64.AppImage --launch --fullscreen --pippin --cd "/path/to/Super Marathon.zip"
+./ClassicMac-5.5.0-linux-x64.AppImage --launch --fullscreen --pippin --cd "/path/to/Super Marathon.zip"
 
 # macOS
 /Applications/ClassicMac.app/Contents/MacOS/ClassicMac --launch --fullscreen --pippin --cd "/path/to/Super Marathon.zip"
