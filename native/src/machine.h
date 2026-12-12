@@ -26,6 +26,10 @@ Machine readMachine(const QString &);
 QString uniqueFolder(const QString &parent, const QString &name);
 Machine createMachine(QString name, QString family, int size,
                       const QString &parent, const QString &cd = {});
+Machine duplicateMachine(const Machine &source, const QString &newName,
+                         const QString &parent = {});
+void growMachineDisk(Machine &machine, int newSizeGB);
+QString qemuImgBinary();
 QString binary(const QString &name);
 QString pippinROMPath();
 QString resolvePippinROM(const Machine &m);
@@ -54,9 +58,15 @@ struct PrintPorts {
     return lpd > 0 && ipp > 0 && raw > 0 && !bridgePath.isEmpty();
   }
 };
+struct WebProxyPorts {
+  quint16 port = 0;
+  QString bridgePath;
+  bool active() const { return port > 0 && !bridgePath.isEmpty(); }
+};
 QStringList qemuArguments(const Machine &m, int vncPort,
                           const QString &audioOverride = {},
-                          const PrintPorts &printPorts = {});
+                          const PrintPorts &printPorts = {},
+                          const WebProxyPorts &webProxyPorts = {});
 QStringList argumentsFor(const Machine &, int port, bool silent = false);
 bool supportedVersion(const QString &);
 bool makeSparse(QFile &);

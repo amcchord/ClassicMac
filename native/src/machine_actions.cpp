@@ -168,7 +168,7 @@ void App::showMachineActions() {
   if (!selectedMachine)
     return;
   const auto machine = *selectedMachine;
-  PDialog dialog("Manage Mac", {540, 445}, this);
+  PDialog dialog("Manage Mac", {540, 480}, this);
   dialog.setObjectName("machineActionsDialog");
   auto layout = dialogLayout(&dialog);
   layout->addWidget(label(machine.name(), &dialog));
@@ -212,6 +212,16 @@ void App::showMachineActions() {
   }, &dialog);
   checkpoints->setObjectName("manageMachineCheckpoints");
   actions->addWidget(checkpoints, 0, Qt::AlignLeft);
+  auto duplicate = button("Duplicate Mac…", [&] {
+    for (int i = 0; i < machines.size(); ++i)
+      if (machines[i].id() == machine.id()) {
+        select(i);
+        duplicateSelected();
+        return;
+      }
+  }, &dialog);
+  duplicate->setObjectName("duplicateMachineButton");
+  actions->addWidget(duplicate, 0, Qt::AlignLeft);
   auto remove = button("Delete Mac…", [&] {
     for (int i = 0; i < machines.size(); ++i)
       if (machines[i].id() == machine.id()) {
@@ -232,6 +242,7 @@ void App::showMachineActions() {
     auto engine = engines.value(machine.id());
     state->setText(powerState(engine));
     power->setEnabled(engine && engine->running);
+    duplicate->setEnabled(!engine);
     remove->setEnabled(true);
     explanation->setText(engine
         ? "Delete Mac can force stop this running Mac and move its folder "
@@ -245,6 +256,48 @@ void App::showMachineActions() {
   refresh();
   buttonRow(layout, {button("Done", [&] { dialog.done(); }, &dialog, true)});
   dialog.exec();
+}
+
+void App::duplicateSelected() {
+  const auto selectedMachine = current();
+  if (!selectedMachine)
+    return;
+  const auto source = *selectedMachine;
+  if (engines.contains(source.id()))
+    Model::fail("Shut down this Mac before duplicating it.");
+
+  PDialog prompt("Duplicate Mac", {460, 200}, this);
+  prompt.setObjectName("duplicateMachineDialog");
+  auto pv = dialogLayout(&prompt);
+  pv->addWidget(label("New Mac name:", &prompt));
+  auto nameEdit = new PEdit(source.name() + " Copy", &prompt);
+  nameEdit->setObjectName("duplicateMachineNameEdit");
+  nameEdit->setAccessibleName("New Mac name");
+  pv->addWidget(nameEdit);
+  auto hint = label("Creates an independent .classic copy with a new identity "
+                    "(uses instant copy-on-write cloning where supported).",
+                    &prompt, "small", true);
+  hint->ink = 0xff555555;
+  pv->addWidget(hint);
+  pv->addStretch();
+  auto cancel = button("Cancel", [&] { prompt.done(0); }, &prompt);
+  auto dupBtn = button("Duplicate", [&] { prompt.done(1); }, &prompt, true);
+  buttonRow(pv, {cancel, dupBtn});
+  nameEdit->setFocus();
+  nameEdit->selectAll();
+  if (prompt.exec() != 1)
+    return;
+  const QString newName = Model::sanitizedName(nameEdit->text());
+  if (newName.isEmpty())
+    Model::fail("Enter a name for the duplicated Mac.");
+  if (engines.contains(source.id()))
+    Model::fail("Shut down this Mac before duplicating it.");
+
+  Model::Machine copy;
+  runCheckpointTask(this, "Duplicating Mac",
+                    "Duplicating “" + source.name() + "”…",
+                    [&] { copy = Model::duplicateMachine(source, newName); });
+  registerMachine(copy);
 }
 
 void App::showCheckpoints(const Model::Machine &initialMachine) {
@@ -613,12 +666,20 @@ void App::showPowerActions(Engine *engine) {
   layout->addWidget(guidance);
   auto normal = new QHBoxLayout;
   auto shutDown = button("Shut Down", [&] {
-    if (target && target->running)
+    if (!target || !target->running)
+      return;
+    if (QApplication::keyboardModifiers() & Qt::ShiftModifier)
+      target->forceQuit();
+    else
       target->shutdown();
   }, &dialog);
   shutDown->setObjectName("powerShutDown");
   auto restart = button("Restart", [&] {
-    if (target && target->running)
+    if (!target || !target->running)
+      return;
+    if (QApplication::keyboardModifiers() & Qt::ShiftModifier)
+      target->forceRestart();
+    else
       target->shutdown(true);
   }, &dialog);
   restart->setObjectName("powerRestart");
@@ -626,10 +687,16 @@ void App::showPowerActions(Engine *engine) {
   normal->addWidget(restart);
   normal->addStretch();
   layout->addLayout(normal);
+  auto shiftTip = label("Tip: Hold Shift to switch Shut Down / Restart to immediate Force Shut Down / Force Restart.",
+                        &dialog, "small", true);
+  shiftTip->ink = 0xff555555;
+  layout->addWidget(shiftTip);
   layout->addWidget(label("Mac not responding? Force Stop turns off the "
                           "emulation engine immediately. Unsaved changes "
                           "will be lost and the virtual disk may need repair.",
                           &dialog, "regular", true));
+  auto forceRow = new QHBoxLayout;
+  forceRow->setSpacing(8);
   auto force = button("Force Stop…", [&] {
     if (!target || !target->running)
       return;
@@ -643,17 +710,49 @@ void App::showPowerActions(Engine *engine) {
         target->forceOff();
   }, &dialog);
   force->setObjectName("powerForceStop");
-  layout->addWidget(force, 0, Qt::AlignLeft);
+  auto forceRestartBtn = button("Force Restart…", [&] {
+    if (!target || !target->running)
+      return;
+    if (confirmAction(&dialog, "Force Restart Mac",
+                      "Force restart “" + target->machine.name() + "” now?\n\n"
+                      "Unsaved changes will be lost immediately.",
+                      "Force Restart", "forceRestartConfirmDialog"))
+      if (target && target->running)
+        target->forceRestart();
+  }, &dialog);
+  forceRestartBtn->setObjectName("powerForceRestart");
+  forceRow->addWidget(force);
+  forceRow->addWidget(forceRestartBtn);
+  forceRow->addStretch();
+  layout->addLayout(forceRow);
   layout->addStretch();
+  auto syncShiftLabels = [&] {
+    const bool shiftHeld =
+        bool(QApplication::keyboardModifiers() & Qt::ShiftModifier);
+    const QString sdText = shiftHeld ? QStringLiteral("Force Shut Down")
+                                     : QStringLiteral("Shut Down");
+    const QString rsText = shiftHeld ? QStringLiteral("Force Restart")
+                                     : QStringLiteral("Restart");
+    if (shutDown->text() != sdText)
+      shutDown->setText(sdText);
+    if (restart->text() != rsText)
+      restart->setText(rsText);
+  };
+  QTimer shiftTimer;
+  shiftTimer.setInterval(100);
+  connect(&shiftTimer, &QTimer::timeout, &dialog, syncShiftLabels);
+  shiftTimer.start();
   auto refresh = [&] {
     if (!target || !target->running) {
       dialog.done();
       return;
     }
+    syncShiftLabels();
     status->setText(powerState(target));
     shutDown->setEnabled(!target->stoppingRequested());
     restart->setEnabled(!target->stoppingRequested());
     force->setEnabled(!target->forcedStopRequested());
+    forceRestartBtn->setEnabled(!target->forcedStopRequested());
     if (target->stoppingRequested() && !target->forcedStopRequested())
       guidance->setText(
           osx ? "Mac OS X has been asked to shut down. Use Back to Mac "

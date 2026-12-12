@@ -507,4 +507,65 @@ void displayTests(const QString &fixtures, const QString &output) {
   }
   client.close();
   check(!client.resizeDesktop({800, 600}), "Disconnected resize was sent");
+
+  // Area-coverage sharp-bilinear pixel scaling tests
+  {
+    // 1. Exact 2x integer scale must remain bit-identical to nearest-neighbor (zero blur).
+    QImage src2(2, 2, QImage::Format_RGB32);
+    src2.setPixel(0, 0, qRgb(0, 0, 0));
+    src2.setPixel(1, 0, qRgb(255, 255, 255));
+    src2.setPixel(0, 1, qRgb(255, 0, 0));
+    src2.setPixel(1, 1, qRgb(0, 0, 255));
+    const QImage up2 = NativeDisplay::sharpBilinearScale(src2, {4, 4});
+    check(up2.size() == QSize(4, 4), "Sharp-bilinear 2x size mismatch");
+    for (int y = 0; y < 4; ++y)
+      for (int x = 0; x < 4; ++x)
+        check(up2.pixel(x, y) == src2.pixel(x / 2, y / 2),
+              "Sharp-bilinear 2x integer scale blurred a pixel");
+
+    // 2. Non-integer 1.5x upscale (2x1 -> 3x1): interior pixels stay 100% pure,
+    // only the straddling middle pixel blends 50%/50%.
+    QImage edge(2, 1, QImage::Format_RGB32);
+    edge.setPixel(0, 0, qRgb(0, 0, 0));
+    edge.setPixel(1, 0, qRgb(255, 255, 255));
+    const QImage up15 = NativeDisplay::sharpBilinearScale(edge, {3, 1});
+    check(up15.size() == QSize(3, 1), "Sharp-bilinear 1.5x size mismatch");
+    check(qRed(up15.pixel(0, 0)) == 0 && qGreen(up15.pixel(0, 0)) == 0 &&
+              qBlue(up15.pixel(0, 0)) == 0,
+          "Sharp-bilinear 1.5x left interior pixel was blurred");
+    check(qRed(up15.pixel(1, 0)) >= 127 && qRed(up15.pixel(1, 0)) <= 128,
+          "Sharp-bilinear 1.5x boundary pixel did not area-blend 50%");
+    check(qRed(up15.pixel(2, 0)) == 255 && qGreen(up15.pixel(2, 0)) == 255 &&
+              qBlue(up15.pixel(2, 0)) == 255,
+          "Sharp-bilinear 1.5x right interior pixel was blurred");
+
+    // 3. Downscaling preserves a thin 1-pixel white line (never drops it to black).
+    QImage thin(5, 5, QImage::Format_RGB32);
+    thin.fill(qRgb(0, 0, 0));
+    for (int i = 0; i < 5; ++i)
+      thin.setPixel(2, i, qRgb(255, 255, 255));
+    const QImage down = NativeDisplay::sharpBilinearScale(thin, {3, 3});
+    check(down.size() == QSize(3, 3) && qRed(down.pixel(1, 1)) > 120,
+          "Sharp-bilinear downscale dropped 1px vertical line");
+  }
+
+  // GuestView Ctrl+Shift+S (screenshot) and Ctrl+Shift+M (mute) shortcut signals
+  {
+    VNC dummy;
+    GuestView view(&dummy);
+    bool gotScreenshot = false;
+    bool gotMute = false;
+    QObject::connect(&view, &GuestView::screenshotRequested, &view,
+                     [&] { gotScreenshot = true; });
+    QObject::connect(&view, &GuestView::muteToggleRequested, &view,
+                     [&] { gotMute = true; });
+    QKeyEvent ssEv(QEvent::KeyPress, Qt::Key_S,
+                   Qt::ControlModifier | Qt::ShiftModifier);
+    QKeyEvent muteEv(QEvent::KeyPress, Qt::Key_M,
+                     Qt::ControlModifier | Qt::ShiftModifier);
+    QApplication::sendEvent(&view, &ssEv);
+    QApplication::sendEvent(&view, &muteEv);
+    check(gotScreenshot && gotMute,
+          "GuestView Ctrl+Shift+S or Ctrl+Shift+M shortcut signal failed");
+  }
 }

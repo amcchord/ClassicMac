@@ -14,6 +14,7 @@ class VNC : public QObject {
   Q_OBJECT
 public:
   QImage frame;
+  quint64 frameRevision = 0;
   QImage cursorImage;
   QPoint cursorHotSpot;
   bool hasCursor = false;
@@ -68,6 +69,7 @@ public:
   void release();
   void showFullScreenHint();
   void hideFullScreenHint();
+  void showTransientNotice(const QString &text, int durationMs = 3500);
   QRectF screenRect() const;
   QRect displayViewport() const;
   QSize desiredSize() const;
@@ -79,10 +81,17 @@ signals:
   void captureChanged(bool);
   void displayChanged();
   void toggleFullScreen();
+  void screenshotRequested();
+  void muteToggleRequested();
+  void filesDropped(QStringList localPaths);
 
 protected:
   bool focusNextPrevChild(bool) override { return false; }
   void paintEvent(QPaintEvent *) override;
+  void dragEnterEvent(QDragEnterEvent *) override;
+  void dragMoveEvent(QDragMoveEvent *) override;
+  void dragLeaveEvent(QDragLeaveEvent *) override;
+  void dropEvent(QDropEvent *) override;
   void keyPressEvent(QKeyEvent *) override;
   void keyReleaseEvent(QKeyEvent *) override;
   void mousePressEvent(QMouseEvent *) override;
@@ -114,7 +123,14 @@ private:
   void pollPippinGamepad();
   int mask = 0;
   bool controlClick = false;
-  QTimer resizeDebounce, resizeDeadline, resizeSettled, fullScreenHintTimer;
+  QTimer resizeDebounce, resizeDeadline, resizeSettled, fullScreenHintTimer,
+      transientNoticeTimer;
+  QString transientNoticeText;
+  bool dragHoverActive = false;
+  QImage scaledCache;
+  quint64 scaledCacheRevision = 0;
+  qint64 scaledCacheKey = 0;
+  QSize scaledCacheTargetSize;
   static constexpr int maxResizeAttempts = 60;
   QSize observedSize, pendingSize;
   QSize lastScrollFrameSize, lastScrollViewSize;
