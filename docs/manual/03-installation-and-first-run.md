@@ -8,13 +8,13 @@ ClassicMac installs as a single self-contained bundle or executable on **macOS**
 
 ### macOS (Apple Silicon, macOS 15+)
 
-1. Download **`ClassicMac-5.5.0.dmg`** (or `ClassicMac-5.5.0.zip`) from the [ClassicMac Releases](https://github.com/amcchord/ClassicMac/releases/latest) page.
+1. Download **`ClassicMac-5.6.0.dmg`** (or `ClassicMac-5.6.0.zip`) from the [ClassicMac Releases](https://github.com/amcchord/ClassicMac/releases/latest) page.
 2. Open the disk image and drag **ClassicMac.app** into your **Applications** folder.
 3. Launch **ClassicMac**. Official releases are **Developer ID signed, notarized, and stapled**, so Gatekeeper verifies the app offline without warnings.
 
 ### Windows (Windows 11 x64)
 
-1. Download **`ClassicMac-5.5.0-windows-x64.exe`**.
+1. Download **`ClassicMac-5.6.0-windows-x64.exe`**.
 2. Double-click the executable to launch ClassicMac directly—no separate installer or system-wide setup is required.
    - The portable executable caches its extracted runtime inside `%LOCALAPPDATA%` and waits for the native Qt6 app to exit.
    - To inspect or replace dynamic libraries (such as Qt6 or OpenSSL DLLs), pass `--extract="C:\path\to\folder"` from a terminal and run `classicmac.exe` from that directory.
@@ -22,15 +22,15 @@ ClassicMac installs as a single self-contained bundle or executable on **macOS**
 
 ### Linux (x86-64, `glibc 2.39+`)
 
-1. Download **`ClassicMac-5.5.0-linux-x64.AppImage`**.
+1. Download **`ClassicMac-5.6.0-linux-x64.AppImage`**.
 2. Mark the AppImage executable and launch it:
 
 ```bash
-chmod +x ClassicMac-5.5.0-linux-x64.AppImage
-./ClassicMac-5.5.0-linux-x64.AppImage
+chmod +x ClassicMac-5.6.0-linux-x64.AppImage
+./ClassicMac-5.6.0-linux-x64.AppImage
 ```
 
-- If FUSE is unavailable on your distribution or container, run `./ClassicMac-5.5.0-linux-x64.AppImage --appimage-extract-and-run` (or `--appimage-extract` and run `squashfs-root/AppRun`).
+- If FUSE is unavailable on your distribution or container, run `./ClassicMac-5.6.0-linux-x64.AppImage --appimage-extract-and-run` (or `--appimage-extract` and run `squashfs-root/AppRun`).
 
 ### Building from Source
 
@@ -109,11 +109,12 @@ Once at least one Mac exists in your Library, ClassicMac opens the Platinum **Ho
 
 - Displays every registered `.classic` machine with its Iconfactory / Platinum model icon (Quadra 800, Power Mac G4, or Power Mac 7500) and a subtitle showing its OS version and machine family.
 - **Status LED**: When a machine is active, a tiny Platinum indicator dot appears on its icon—**green** (`Running now`), **amber** (`Paused`, or `Stopped at an assertion` for Copland).
-- **Double-click** any row (or right-click for the context menu) to start a shut-down Mac or bring a running Mac's window forward.
+- **Double-click** any row (or right-click for the context menu, which also offers **Duplicate Mac** / **Duplicate…**) to start a shut-down Mac or bring a running Mac's window forward.
+- **Drag and drop onto the Home window:** Drop an `.iso`, `.toast`, `.cdr`, `.img`, or `.bin`/`.cue` installer disc onto the Home window to open **New Mac…** pre-filled with the disc and auto-detected machine model (or drop a `.classic` bundle to add and open it directly).
 - **Bottom sidebar buttons**:
   - **New Mac…** (`⌘N` on macOS): Opens the custom VM creation dialog for your own install CDs.
   - **Library…** (`⇧⌘L` on macOS): Opens the Mac OS Library catalog window to browse and download ready-to-run Macs.
-  - **Delete…** (`⌘⌫` on macOS): Removes the selected Mac from the list or moves its `.classic` folder (showing exact on-disk size) to the Trash / Recycle Bin, optionally shutting down or force-stopping a running Mac first. On Windows and Linux, **Open Mac…** also sits in the Home toolbar (and under **File → Open Mac…** on macOS).
+  - **Delete…** (`⌘⌫` on macOS): Removes the selected Mac from the list or moves its `.classic` folder (showing exact on-disk size) to the Trash / Recycle Bin, optionally shutting down or force-stopping a running Mac first. On Windows and Linux, **Open Mac…** and **Report a Problem…** also appear in the Home toolbar (on macOS, **File → Open Mac…** and **Help → Export Diagnostics…** live in the menu bar).
 
 ### 2. Selected Mac Panel (`ScreenPreview` & `About This Mac`)
 
@@ -127,7 +128,8 @@ Once at least one Mac exists in your Library, ClassicMac opens the Platinum **Ho
   - **Show in Finder** (or folder reveal): Highlights the `.classic` bundle on disk.
 - **Lifecycle buttons** (bottom right):
   - When shut down: **Start Up** (`⌘R`).
-  - When running: **Pause** / **Resume**, **Restart** (`⇧⌘R`), **Shut Down…**, and **Show Mac** (or **Open in Browser**).
+  - When running: **Pause** / **Resume**, **Restart** (`⇧⌘R`; hold **Option** on macOS or **Shift** on Windows/Linux for **Force Restart**), **Shut Down…** (hold **Option** on macOS or **Shift** on Windows/Linux for **Force Shut Down**), and **Show Mac** (or **Open in Browser**).
+- **macOS Dock menu:** Right-clicking ClassicMac's Dock icon lists your registered Macs with running status indicators so you can bring a running Mac forward or start a stopped Mac without opening the Home window first.
 
 ### 3. Platinum Window Chrome, WindowShade & Safe Shutdown
 

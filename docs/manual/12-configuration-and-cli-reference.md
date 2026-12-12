@@ -91,6 +91,7 @@ Every virtual machine stores its settings in `<Machine>.classic/config.json`. Al
 | `networkPortForwards` | Array? | `null` | Array of SLIRP forward rules `{ "protocol": "tcp"\|"udp", "hostAddress": "127.0.0.1", "hostPort": 18022, "guestPort": 22 }`. | Active in `"user"` SLIRP mode only (`hostfwd=...`). |
 | `networkSocketMode` | String? | `null` (`"mcast"`) | `"mcast"` (UDP multicast), `"listen"` (TCP server), or `"connect"` (TCP client) for `"socket"` mode. | Paired with `networkSocketEndpoint`. |
 | `networkSocketEndpoint` | String? | `null` | `host:port` endpoint for `"socket"` mode (defaults to `"230.0.0.1:1234"` for `"mcast"` or `"127.0.0.1:4444"` for TCP). | Cleared on `powerMac7500` and `pippin`. |
+| `retroWebProxy` | Bool | `false` | `true` enables ClassicMac's loopback HTTPS→HTTP Retro Web Proxy (`127.0.0.1:<ephemeral>`) with transparent SLIRP port-80 and `10.0.2.5:8080` interception, WebP/AVIF transcoding, and SSRF filtering. | Active only in `"user"` SLIRP mode with `networking == true`. Forced `false` on `pippin` and `powerMac7500`. Must stop VM to change. |
 | `sound` | Bool | `true` | `true` enables CoreAudio / PulseAudio / DirectSound audio; `false` passes `-audiodev none,id=snd0`. | Forced `false` on `powerMac7500`. Must stop VM to change. |
 | `printingEnabled` | Bool | `false` | `true` starts virtual LPD/IPP/RAW server (`515`/`631`/`9100`) forwarded to `10.0.2.4` and auto-provisions OS 9 printer on macOS. | Forced `false` on `powerMac7500`. Must stop VM to change. |
 | `printerName` | String? | `null` | `null` or `"pdf"` saves to **Printed PDFs**; any other non-blank string names a host print queue (`<= 256` chars on Qt). | Cleared on `powerMac7500` or when blank. |
@@ -149,6 +150,17 @@ A JSON array of absolute filesystem path strings pointing to known `.classic` bu
 
 Missing paths (for example on an unmounted external drive) are preserved in `library.json` across reloads (`unavailablePaths` on macOS) instead of being silently dropped.
 
+### Rotating Session Logs (`qemu.log`, `qemu.log.1`, `qemu.log.2`)
+
+Each `.classic` bundle retains up to three rotating plain-text emulator logs (`qemu.log` for the current/latest session plus backups `qemu.log.1` and `qemu.log.2`), rotated at VM launch and capped at **5 MiB** per session. Sanitized tails of these files are bundled by **Export Diagnostics…** / **Report a Problem…**.
+
+### Custom HMP & QMP Control Contracts
+
+In addition to standard QEMU HMP/QMP commands, ClassicMac's patched engines and frontends coordinate live session actions through:
+
+- **`classicmac-mute [on|off|1|0|true|false]` (HMP):** Zeroes host audio output right before the host DAC clip (0 ms mute tail while leaving guest audio DMA/timers unaffected) across `qemu-system-ppc`, `qemu-system-ppc-osx`, and `qemu-system-ppc64`. Invoked without an argument, reports current mute state. Frontends gracefully fall back to `sendkey audiomute` if run against an unpatched QEMU build.
+- **Hot-Plug USB Transfer Disk (QMP):** Attaches a writable removable `usb-storage` device using `blockdev-add` (`node-name: "cm-xfer-disk"`) and `device_add` (`id: "cm-xfer-usb"`, `removable: true`) on non-colliding USB buses (`usb-bus.0` on standard Power Mac G4, `osx-usb.0` / `osx-hub` port `3.3` on Power Mac G4 OS X, `usb-bus.2` on Power Mac G5), and detaches cleanly via `device_del` + `blockdev-del`.
+
 ---
 
 ## Environment Variables & UserDefaults Reference
@@ -176,9 +188,13 @@ All `CLASSICMAC_*` variables recognized by the application, emulators, and build
 | `CLASSICMAC_ORIG_LD_LIBRARY_PATH` / `CLASSICMAC_ORIG_QT_PLUGIN_PATH` | Linux AppImage | Restores original host library/Qt paths when spawning child QEMU processes. |
 | `UserDefaults: ClassicMacUseQEMUWindow` | macOS (`GuestWindow.swift`) | `defaults write com.classicmac.emulator ClassicMacUseQEMUWindow -bool true` uses QEMU's Cocoa window instead of Platinum's window. |
 
-### Emulator Subprocess Variables (Injected by `QEMURunner.swift`)
+### Emulator Subprocess Variables (Injected by `QEMURunner.swift` & `native/src/engine.cpp`)
 
-ClassicMac sets these internally on child emulator processes: `CLASSICMAC_VM_ID`, `CLASSICMAC_TOOLS_CD` (Quadra Tools path), and for Copland (`powerMac7500`): `CLASSICMAC_CONTROL=1`, `CLASSICMAC_MACHINE_NAME`, `CLASSICMAC_PREVIEW_PATH`, `CLASSICMAC_STATUS_PATH`, and `CLASSICMAC_RTC_PATH`.
+ClassicMac sets these internally on child emulator processes:
+
+- `CLASSICMAC_VM_ID` and `CLASSICMAC_TOOLS_CD` (Quadra Tools path).
+- `CLASSICMAC_RETRO_WEB_PROXY=1` and `CLASSICMAC_RETRO_WEB_PROXY_PORT=<host_ephemeral_port>`: Passed across macOS, Windows, and Linux whenever `"retroWebProxy": true` is active in `"user"` SLIRP networking mode. Instructs patched QEMU `net/slirp.c` to redirect outbound non-private IPv4 TCP `:80` and explicit `10.0.2.5:8080` streams directly to `10.0.2.2:<port>` in-process without forking child helpers.
+- For Copland (`powerMac7500`, macOS only): `CLASSICMAC_CONTROL=1`, `CLASSICMAC_MACHINE_NAME`, `CLASSICMAC_PREVIEW_PATH`, `CLASSICMAC_STATUS_PATH`, and `CLASSICMAC_RTC_PATH`.
 
 ### UI Snapshot & Tour Automation (`DebugSnapshots.swift`)
 
@@ -199,7 +215,7 @@ Used with an isolated `HOME` and `CFFIXED_USER_HOME` (see `docs/manual/scripts/c
 
 ## Command-Line Game Launching and Frontend Reference
 
-ClassicMac (`ClassicMac.app/Contents/MacOS/ClassicMac` on macOS, `ClassicMac-5.5.0-windows-x64.exe` / `classicmac.exe` on Windows, and `ClassicMac-5.5.0-linux-x64.AppImage` on Linux) supports unified direct-launch and fullscreen command-line options across all desktop platforms for **LaunchBox / Big Box**, **ES-DE**, **Playnite**, **Pegasus**, and shell scripts.
+ClassicMac (`ClassicMac.app/Contents/MacOS/ClassicMac` on macOS, `ClassicMac-5.6.0-windows-x64.exe` / `classicmac.exe` on Windows, and `ClassicMac-5.6.0-linux-x64.AppImage` on Linux) supports unified direct-launch and fullscreen command-line options across all desktop platforms for **LaunchBox / Big Box**, **ES-DE**, **Playnite**, **Pegasus**, and shell scripts.
 
 ### Informational & Direct-Launch CLI Flags
 
@@ -236,11 +252,11 @@ ClassicMac (`ClassicMac.app/Contents/MacOS/ClassicMac` on macOS, `ClassicMac-5.5
 ### LaunchBox Setup Examples (Pippin & PowerPC Mac)
 
 1. **Apple / Bandai Pippin (LaunchBox ROMs = `.iso`, `.cue`, `.bin`, or `.zip`):**
-   - **Emulator Application Path:** `ClassicMac-5.5.0-windows-x64.exe` (or macOS/Linux executable)
+   - **Emulator Application Path:** `ClassicMac-5.6.0-windows-x64.exe` (or macOS/Linux executable)
    - **Default Command-Line Parameters:** `--launch --fullscreen --pippin --cd`
    - **Check:** *Use file name only without file extension or folder path* = **Unchecked** (pass full quoted path)
 2. **PowerPC Mac Games on Mac OS 9 (LaunchBox ROMs = game CD images):**
-   - **Emulator Application Path:** `ClassicMac-5.5.0-windows-x64.exe`
+   - **Emulator Application Path:** `ClassicMac-5.6.0-windows-x64.exe`
    - **Default Command-Line Parameters:** `--launch --fullscreen --machine "Mac OS 9.2" --cd`
    - ClassicMac keeps `bootFromCD = false` so Mac OS 9 boots from its hard disk with ATI 3D acceleration and mounts the game CD directly on the desktop.
 3. **Per-game `.classic` Bundles (LaunchBox ROMs = `config.json` inside each `<Game>.classic` folder):**

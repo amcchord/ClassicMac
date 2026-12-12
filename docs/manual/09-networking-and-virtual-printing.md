@@ -63,6 +63,7 @@ When `networkMode` is omitted or `"user"`, QEMU's SLIRP router provides a built-
 | **Gateway / Router** | `10.0.2.2` | Virtual SLIRP router to your host's network/Internet. |
 | **DNS Server** | `10.0.2.3` | Virtual DNS proxy forwarding lookups through your host OS. |
 | **Virtual Print Host** | `10.0.2.4` | Forwarded via QEMU `guestfwd` to ClassicMac's host `PrintServer`. |
+| **Retro Web Proxy (Explicit)** | `10.0.2.5:8080` | Optional explicit HTTP proxy address when **Retro Web Proxy** is enabled (outbound TCP `:80` is also intercepted transparently without guest configuration). |
 
 ### Classic Mac OS TCP/IP Setup
 
@@ -77,11 +78,60 @@ In **Mac OS X 10.4.11 Tiger**, **Built-in Ethernet** automatically receives `10.
 
 ### What Works & SLIRP Limitations
 
-- **Web browsing & downloads:** Vintage TLS/HTTP clients such as **Classilla** (on Mac OS 8.6–9.2.2) and **Safari** (on Mac OS X Tiger) connect seamlessly through your host's Internet connection. *(Note: 1990s/2000s browsers lack modern TLS 1.2/1.3 ciphers for many current HTTPS sites; use an HTTP proxy or local archive mirror when needed.)*
+- **Web browsing & downloads:** Vintage HTTP/TLS clients such as **Classilla** (on Mac OS 8.6–9.2.2), **iCab**, **Internet Explorer**, **Netscape**, and **Safari** (on Mac OS X Tiger) connect seamlessly through your host's Internet connection. Because 1990s/2000s browsers lack modern TLS 1.2/1.3 ciphers and WebP/AVIF decoders, enable ClassicMac's built-in **[Retro Web Proxy](#built-in-retro-web-proxy-https-to-http)** below to browse modern HTTPS websites directly over HTTP.
 - **FTP & AppleShare over TCP/IP:** **Transmit 1.6** (included on `ClassicMacTools.iso`) and **Chooser → AppleShare → Server IP Address…** connect cleanly to TCP/IP servers on your LAN or the Internet.
 - **No raw ICMP `ping`:** QEMU SLIRP translates TCP and UDP sockets at user space without raw ICMP privileges, so `ping` from the guest to external hosts times out even when web browsing works normally.
 - **No inbound LAN discovery or EtherTalk:** Guest Macs sit behind QEMU's NAT at `10.0.2.15` and cannot receive unsolicited inbound connections or broadcast AppleTalk DDP packets across your physical LAN.
 - **Offline printing mode:** If you uncheck **Enable Ethernet networking** (`networking: false`) while **Enable virtual printer** is checked, ClassicMac passes `user,restrict=on` so the guest stays isolated from the Internet while still reaching the virtual printer at `10.0.2.4`.
+
+---
+
+## Built-In Retro Web Proxy (HTTPS to HTTP)
+
+ClassicMac 5.6.0 includes an optional, built-in **Retro Web Proxy** (`"retroWebProxy": false` by default) that lets vintage browsers—including **Safari** (Mac OS X), **Classilla**, **iCab**, **Internet Explorer**, and **Netscape** across **Quadra 800**, **Power Mac G4**, **Power Mac G4 — Mac OS X**, and **Power Mac G5**—open today's HTTPS websites directly on **macOS**, **Windows**, and **Linux**.
+
+### Enabling & Using the Retro Web Proxy
+
+1. Shut down your Mac and open **Get Info… → Network**.
+2. Keep **Enable Ethernet networking** checked and **Connection Mode** set to **Shared NAT (SLIRP)** (`"networkMode": "user"`).
+3. Check **Retro Web Proxy (HTTPS → HTTP)** (`"retroWebProxy": true`) and click **OK**.
+4. Start up the Mac and browse using plain **`http://`** URLs (for example `http://en.wikipedia.org` or `http://macintoshgarden.org`):
+   - **Zero-config transparent mode (default):** ClassicMac's patched QEMU SLIRP (`net/slirp.c`) intercepts outbound non-private IPv4 TCP port **`80`** connections directly in-process (zero child forks) and redirects them to ClassicMac's loopback proxy (`127.0.0.1:<port>`). You do **not** need to change any proxy setting inside classic Mac OS or Mac OS X.
+   - **Explicit proxy address (`10.0.2.5:8080`):** If you prefer setting an explicit HTTP proxy inside a browser or Mac OS X Network Preferences, point HTTP Proxy to **`10.0.2.5`** port **`8080`** (supported both directly by patched SLIRP and via Unix `guestfwd` fallback).
+   - **Direct port `443`:** Outbound TCP port `443` stays direct SLIRP NAT so modern TLS-capable guest tools (such as `curl` or `InterWebPPC`) continue working unmodified. HTTP `CONNECT` tunneling is intentionally declined (`405`).
+
+```mermaid
+sequenceDiagram
+    participant Browser as "Guest Browser (Safari / Classilla / IE / Netscape)"
+    participant SLIRP as "QEMU SLIRP (Port 80 Transparent or 10.0.2.5:8080)"
+    participant Proxy as "ClassicMac Retro Web Proxy (127.0.0.1:ephemeral)"
+    participant Origin as "Modern HTTPS Web Server (TLS 1.2 / 1.3)"
+
+    Browser->>SLIRP: "GET http://example.com/ (HTTP/1.0 or 1.1)"
+    SLIRP->>Proxy: "Redirect directly to 127.0.0.1:<port> (no fork)"
+    Proxy->>Proxy: "SSRF / Private-IP / DNS check & 64-conn cap"
+    Proxy->>Origin: "Dial validated IP over TLS 1.2/1.3 (SNI + cert verify)"
+    Origin-->>Proxy: "HTTPS response (HTML, CSS, JS, JSON, plist, WebP/AVIF)"
+    Proxy->>Proxy: "Rewrite https:// -> http://, unwrap noscript/data-src, transcode WebP/AVIF"
+    Proxy-->>Browser: "Plain HTTP response with stripped HSTS/CSP/Secure cookies"
+```
+
+### Compatibility Rewriting & Image Transcoding
+
+To make modern websites readable in 20–30-year-old browsers, `RetroWebProxy` (`app/Sources/ClassicMac/RetroWebProxy.swift` on macOS, `native/src/web_proxy.cpp` on Windows/Linux) applies clean-room HTTP/1.0–1.1 translation:
+
+- **TLS 1.2/1.3 termination with HTTP fallback:** Upgrades outbound fetches to HTTPS over your host OS's modern TLS stack (with SNI and strict system certificate validation), automatically falling back to plain HTTP for vintage servers that do not support HTTPS.
+- **Header & cookie normalization:** Strips `Strict-Transport-Security`, `Content-Security-Policy`, `Upgrade-Insecure-Requests`, hop-by-hop `Transfer-Encoding`, and `Content-Encoding` (after decompressing gzip/deflate bodies, returning `502` if decompression fails), normalizes `308` redirects to `301`, rewrites `Location:` headers from `https://` to `http://`, and strips `Secure`, `SameSite`, and `Partitioned` cookie attributes so classic browsers can stay logged in.
+- **Link, script & Software Update rewriting:** Rewrites `https://` and JSON-escaped `https:\/\/` URLs across HTML, CSS, JavaScript, JSON, XML, and **Apple Software Update** `.sucatalog`/`.dist` plists.
+- **Legacy HTML & image compatibility:** Unwraps non-redirect `<noscript>` blocks (preserving `<meta http-equiv="refresh">`), promotes lazy `data-src` / `data-lazy-src` attributes on `<img>` tags, and transcodes modern **WebP** and **AVIF** images on the fly into **JPEG** (opaque) or **PNG** (alpha) with strict pre-decode dimension caps (`<= 8192 × 8192`, `<= 32 MP`).
+
+### Security & Privacy Safeguards
+
+Because the proxy bridges an untrusted retro guest to your host network stack, ClassicMac enforces defense-in-depth protections:
+
+- **Loopback-only & bounded resources:** Listens exclusively on `127.0.0.1` (ephemeral port), enforces a **64-connection** limit (HTTP `503` when busy) and a **32 MiB** streaming response-body cap, and runs only while the VM is running.
+- **Direct-IP dialing & strict SSRF blocklist:** Resolves hostnames first, validates every address, and dials the validated IP directly (blocking DNS rebinding and host proxy bypass). Requests targeting loopback (`127.0.0.0/8`, `::1`), RFC 1918 private LANs (`10/8`, `172.16/12`, `192.168/16`), CGNAT (`100.64/10`), link-local / cloud metadata (`169.254/16`, `fe80::/10`), IPv6 ULA (`fc00::/7`), deprecated `::/96`, IPv4-mapped / NAT64 addresses, obscure octal/hex/integer IPv4 forms, IPv6 `%zone` IDs, port `0`, or `localhost` / `.local` / `.internal` hostnames are blocked with **HTTP 403**.
+- **Mode & family gating:** Retro Web Proxy requires **Shared NAT (SLIRP)** mode with Ethernet enabled; it is unavailable when networking is disabled, in `bridged` / `shared` / `host` / `socket` modes, or on **Apple / Bandai Pippin** and **Copland D11E4**.
 
 ---
 

@@ -32,12 +32,14 @@ flowchart LR
 
     subgraph Services["Host I/O & Support Services"]
         DISP["Display Pipeline (classicmac shm / Qt RFB / noVNC)"]
+        WEB["Retro Web Proxy (127.0.0.1 HTTPS -> HTTP + WebP/AVIF Transcode)"]
         PRINT["Virtual Print Server (LPD 515, IPP 631, JetDirect 9100)"]
         UPD["In-App Updater (SHA-256 & Developer ID / AppImage)"]
         CAT["Library Catalog & Transfer (HTTPS Range + Sparse Extract)"]
     end
 
     Engines --> DISP
+    Engines --> WEB
     Engines --> PRINT
     PRINT --> PDF["Ghostscript (gs pdfwrite) -> Printed PDFs or Host Printer"]
     UI --> UPD
@@ -62,10 +64,10 @@ ClassicMac provides three display architectures tailored to the host platform an
 1. **Native Platinum Window on macOS (`-display classicmac`)**:
    - Defined in `display/` and `GuestDisplaySession.swift`, QEMU connects as a stream-socket client to `/tmp/ClassicMac/<UUID>.display.sock`.
    - QEMU allocates a shared-memory framebuffer (`shm_open` unlinked immediately on macOS, `mmap(MAP_SHARED)`, `XRGB8888` format) and passes its file descriptor via `SCM_RIGHTS` inside the `SURFACE` message.
-   - Dirty regions are compared in **64×16 tiles** and coalesced into `DAMAGE` rectangles. `GuestScreenNSView` renders the shared framebuffer through double-buffered hardware `IOSurface` textures updated only for accumulated `DAMAGE` rectangles, with `CALayer` (`magnificationFilter = .nearest`) synchronized to an active `CADisplayLink` that pauses automatically when occluded or covered by Full Screen. Pointer motion is coalesced and flushed over non-blocking `DispatchSourceWrite` I/O, and refresh intervals match 60–120 Hz displays for ATI Radeon while capping Standard VGA, Quadra, and Mac OS X at 60 Hz (`16 ms`).
+   - Dirty regions are compared in **64×16 tiles** and coalesced into `DAMAGE` rectangles. `GuestScreenNSView` renders the shared framebuffer through double-buffered hardware `IOSurface` textures updated only for accumulated `DAMAGE` rectangles, using nearest-neighbor (`magnificationFilter = .nearest`) for integer scales and a Metal area-coverage sharp-bilinear shader (`SharpBilinearFilter.swift`) for non-integer **Fit Window** scaling, synchronized to an active `CADisplayLink` that pauses automatically when occluded or covered by Full Screen. Pointer motion is coalesced and flushed over non-blocking `DispatchSourceWrite` I/O, and refresh intervals match 60–120 Hz displays for ATI Radeon while capping Standard VGA, Quadra, and Mac OS X at 60 Hz (`16 ms`).
    - From power-on until Mac OS draws its desktop, `StartupCurtain` displays a classic 50% checkerboard with a compact startup Mac so firmware black and OpenBIOS yellow never flash on screen.
 2. **Native Platinum Window on Windows & Linux (`VNC` + `GuestView`)**:
-   - `native/src/vnc.cpp` connects to QEMU's `127.0.0.1` RFB endpoint, authenticates with the per-session password, renders frames into a `QImage`, and paints them in `GuestView::paintEvent` with nearest-neighbor scaling snapped to whole physical pixels (`NativeDisplay::imageRect`).
+   - `native/src/vnc.cpp` connects to QEMU's `127.0.0.1` RFB endpoint, authenticates with the per-session password, renders frames into a `QImage`, and paints them in `GuestView::paintEvent` with nearest-neighbor whole-pixel scaling (`NativeDisplay::imageRect`) for integer modes and a two-pass fixed-point area-coverage sharp-bilinear filter (`native/src/display.h`) for non-integer **Fit Window** scaling.
 3. **Optional Browser Display on macOS (`BrowserDisplayServer`)**:
    - When **Get Info → Display → Show the Mac in a web browser** is enabled, `BrowserDisplayServer` starts a loopback-only `NWListener` on `127.0.0.1` with a random port and per-run `actionToken`.
    - It serves the bundled **noVNC** client (`browser/novnc`) and proxies `/websockify?token=<actionToken>` to QEMU's private `<UUID>.vnc.sock` after validating both the HTTP `Origin` header and constant-time token match.
@@ -88,6 +90,7 @@ flowchart TD
     B --> PRV["preview.png (Last captured guest frame)"]
     B --> TPL["template-info.json (Catalog osVersion & provenance)"]
     B --> SES[".session-state.json (Clean/unclean shutdown state)"]
+    B --> LOG["qemu.log / .1 / .2 (Rotating 5 MiB session logs)"]
 
     B --> QPRAM["pram.img (Quadra 800 PRAM & DefStartRec / Pippin 256 B CUDA PRAM)"]
     B --> PFL["flash.img + nvram.img (Pippin only: 128 KiB Save Flash + 8 KiB NVRAM)"]
@@ -111,6 +114,7 @@ flowchart TD
 | `bootrom.bin`, `nvram.bin`, `copland-rtc.bin` | Copland D11E4 | Matched 4 MiB Power Mac 7500 ROM, 8,209-byte NVRAM (`DINGUSPPCNVRAM`), and persistent RTC checkpoint preventing date-rewind assertions |
 | `preview.png` | All machines | Last useful screen capture saved on shutdown (`MachinePreviewQuality.isUseful` filters blank/neutral boot frames) |
 | `.session-state.json` | All machines | Records `clean`, `lastExitReason`, `lastStartedAt`, `lastStoppedAt`, and `recoveryPrompted` so crashes can trigger an automatic `Pre-recovery backup` checkpoint |
+| `qemu.log`, `qemu.log.1`, `qemu.log.2` | All machines | Rotating per-VM emulator stdout/stderr logs (`5 MiB` cap per session, rotated on launch) included in redacted form by **Export Diagnostics…** / **Report a Problem…** |
 | `Checkpoints/` | All machines | Subdirectories keyed by UTC timestamp (`YYYYMMDDTHHMMSSZ`), each storing `checkpoint.json`, cloned `disk.img`, and any family NVRAM/PRAM |
 
 ---
@@ -176,6 +180,16 @@ Library templates are distributed as gzipped PAX/USTAR archives (including **GNU
 - `MachineTemplateInstaller` checks `statfs` for `apfs` on macOS and tracks block allocations against `requiredStorageBytes`. Any 1 MiB chunk of zeros in `disk.img` is punched with `fcntl(fd, F_PUNCHHOLE, ...)` instead of allocating zero blocks on disk.
 - On Windows, `Model::makeSparse` marks `disk.img` as an NTFS sparse file (`FSCTL_SET_SPARSE`); on Linux, `sparse_tar.c` seeks across sparse extents.
 - **Checkpoints** (`VMCheckpointStore.swift` / `native/src/checkpoint.cpp`) use `Darwin.clonefile` on macOS APFS, `ioctl(FICLONE)` (falling back to `cp --reflink=auto --sparse=always`) on Linux, and sparse chunk copies on Windows—so creating a **Fresh install**, manual, **Pre-restore backup**, or **Pre-recovery backup** checkpoint takes milliseconds and zero extra disk blocks until sectors diverge.
+
+### 5. ClassicMac 5.6 Engine, OpenBIOS, Audio & Retro Web Proxy Architecture
+
+ClassicMac 5.6.0 pairs clean-room host services (`app/` and `native/`) with targeted QEMU, OpenBIOS, and `qemu_vga.ndrv` improvements ported from [`dadanobel/ptolemy`](https://github.com/dadanobel/ptolemy) (GPL-2.0-or-later):
+
+- **Mac OS 9 Idle CPU Reduction (`sc` loop throttling):** Mac OS 9's NanoKernel spins tightly inside a `kSIGPGetTemp` supervisor-call (`sc`) idle loop when nothing is runnable. Detecting this idle `sc` pattern lets QEMU yield briefly between iterations, dropping idle Mac OS 9 host CPU consumption from ~100% of a core down to ~38% without regressing interactive or audio responsiveness.
+- **Screamer Audio DBDMA & Host-DAC Polish + Live Mute:** Completes Screamer input DBDMA buffers with silence when no capture source is active, trims output drift against the host DAC to eliminate gradual latency creep, and adds the HMP `classicmac-mute on|off` command across all three QEMU engines to zero host audio output right before the host DAC clip (0 ms mute tail while keeping guest audio DMA and timers running normally).
+- **OpenBIOS Compatibility Bundle:** Adds LBA48 storage addressing for disks larger than 137 GB, advertises `"built-in"` on the SunGEM Ethernet node (enabling Mac OS X Time Machine), fixes `ofmem_common.c` freelist/wrap edge cases and HFS/HFS+ file-descriptor/volume leaks, and exposes Power Mac G4 `altivec` / `data-streams` device-tree properties.
+- **Power Mac G5 ATI R350/RV100 & Mac OS 9 Std-VGA Hardware Cursor:** Fixes Radeon 9800/7000 `WAIT_UNTIL` (`0x30000`), DXT1 transparent-black alpha handling, and Metal `MTL_PROGSLOTS` / clear edge cases on G5, and populates the full `VSLPrepareCursorForHardwareCursor` color-encoding contract (`256` `colorEncodings`, transparent/invert `specialEncodings`, and `colorMap`) in `ppcvid/driver/src/DriverQDCalls.c` so Mac OS 9 engages the QEXT Standard VGA hardware cursor.
+- **Retro Web Proxy Loopback & SLIRP Redirect (`RetroWebProxy.swift` / `web_proxy.cpp`):** When `"retroWebProxy": true` is enabled in Shared NAT (`user`) mode, ClassicMac starts a loopback-only (`127.0.0.1`) HTTP/1.0–1.1 downgrade proxy on an ephemeral port and passes `CLASSICMAC_RETRO_WEB_PROXY=1` and `CLASSICMAC_RETRO_WEB_PROXY_PORT=<port>` to QEMU. Patched SLIRP (`net/slirp.c`) redirects both outbound non-private IPv4 TCP `:80` and explicit `10.0.2.5:8080` connections directly to `10.0.2.2:<port>` in-process (zero child-process forks), while Unix builds also register a `-cmd:` `guestfwd` on `10.0.2.5:8080` as fallback. Port `443` remains direct NAT so modern TLS-capable guest tools continue working unmodified.
 
 ---
 

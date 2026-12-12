@@ -22,8 +22,8 @@ QEMU emulator as a whole is licensed under the GNU General Public License,
 version 2. Individual source and firmware files may carry compatible licenses,
 as described by QEMU's `LICENSE` file and their source headers.
 
-The exact corresponding source is reproducible from the ClassicMac 5.5.0
-source at <https://github.com/amcchord/ClassicMac/tree/v5.5.0>. The repository's
+The exact corresponding source is reproducible from the ClassicMac 5.6.0
+source at <https://github.com/amcchord/ClassicMac/tree/v5.6.0>. The repository's
 `scripts/build-qemu.sh` retrieves the pinned upstream QEMU 11.0.2 source and
 applies every ClassicMac modification stored in the repository.
 
@@ -256,3 +256,35 @@ and Windows `virtfs` build wiring. DirectSound playback stability fixes
 (`audio/classicmac-dsound-stability.patch` and
 `audio/classicmac-dsound-stability-qemu10.patch`) modify QEMU's `audio/dsoundaudio.c`
 within the same upstream GPL-2.0 QEMU integration.
+
+### Ptolemy engine, OpenBIOS & display driver ports
+
+ClassicMac 5.6.0 incorporates selected emulation engine, firmware, and guest
+display-driver improvements ported from [`dadanobel/ptolemy`](https://github.com/dadanobel/ptolemy)
+(GPL-2.0-or-later) into ClassicMac's QEMU, OpenBIOS, and `ppcvid/driver` trees:
+
+- **QEMU engine fixes (GPL-2.0-or-later):** Mac OS 9 PowerPC `sc` idle-loop host
+  CPU reduction (`kSIGPGetTemp`), Screamer (AWACS) DBDMA input silence completion
+  and host-DAC drift trimming, Power Mac G5 ATI R350/RV100 fixes (`WAIT_UNTIL`
+  `0x30000`, DXT1 transparent-black alpha handling, and Metal `MTL_PROGSLOTS` /
+  clear fixes), transparent SLIRP outbound port-80 and `10.0.2.5:8080` web proxy
+  redirection (`net/slirp.c`), and the zero-tail HMP host-DAC `classicmac-mute`
+  command across the `qemu-system-ppc`, `qemu-system-ppc-osx`, and
+  `qemu-system-ppc64` engines.
+- **OpenBIOS compatibility fixes (GPL-2.0-or-later):** LBA48 disk addressing
+  above 137 GB, SunGEM Ethernet `"built-in"` device-tree property (enabling
+  Mac OS X Time Machine), `ofmem_common.c` freelist/wrap fixes, HFS/HFS+ file
+  descriptor and volume leak fixes, and Power Mac G4 `altivec` / `data-streams`
+  device-tree properties.
+- **Mac OS 9 Standard VGA hardware cursor fix (GPL-2.0-or-later):**
+  `VSLPrepareCursorForHardwareCursor` color-encoding contract updates in
+  `ppcvid/driver/src/DriverQDCalls.c` (supplying the 256-entry `colorEncodings`,
+  transparent/invert `specialEncodings`, and `colorMap`).
+
+All host frontend features added in ClassicMac 5.6.0 inside `app/` (macOS
+Swift/SwiftUI) and `native/` (Windows/Linux C++/Qt6)—including the loopback
+Retro Web Proxy (`RetroWebProxy.swift` / `web_proxy.cpp`), area-coverage
+sharp-bilinear scaling, smart ISO/HFS+/Mach-O probing, hot-plug USB Transfer
+Disk management, rotating session logs and sanitized Diagnostics export,
+in-app bundle duplication, offline disk expansion, and Platinum UX controls—are
+original clean-room MIT implementations authored for ClassicMac.

@@ -90,6 +90,33 @@ Choose **ClassicMac -> Check for Updates…** (macOS) or **Help -> Check for Upd
 
 ---
 
+## Rotating Session Logs & Exporting Diagnostics
+
+### Rotating Per-VM Emulator Logs (`qemu.log`)
+
+Every time a Mac starts up, ClassicMac writes the emulator's stdout/stderr output into `<Machine>.classic/qemu.log`:
+
+- **Automatic rotation:** Before launching a new session, ClassicMac rotates previous logs (`qemu.log` → `qemu.log.1` → `qemu.log.2`), preserving your last three runs without manual log collection.
+- **5 MiB size cap:** Each session log is capped at **5 MiB** so noisy guest drivers or runaway emulator warnings can never exhaust disk space.
+- **Clean cloning:** **Duplicate Mac** automatically excludes `qemu.log*` files when cloning a bundle.
+
+### Export Diagnostics… / Report a Problem…
+
+When reporting a bug or troubleshooting a tricky boot issue, ClassicMac can assemble a single privacy-sanitized `.zip` diagnostics bundle:
+
+- **macOS:** Choose **Help → Export Diagnostics…** from the menu bar.
+- **Windows & Linux:** Click **Report a Problem…** in the Home window toolbar, then click **Export Diagnostics…**.
+
+The exported `.zip` archive includes:
+1. **Host environment summary:** ClassicMac version, host OS version, CPU architecture, and runtime metadata.
+2. **Sanitized machine configurations:** Redacted `config.json` snapshots for registered machines.
+3. **Recent emulator session logs:** Tails of each machine's rotating `qemu.log`, `qemu.log.1`, and `qemu.log.2`.
+
+> [!NOTE]
+> **Built-in privacy redaction:** Before writing the `.zip`, ClassicMac automatically replaces host usernames, home directory paths (`<REDACTED>`), shared folder and external media paths, printer queue names, custom MAC addresses, hostnames, user full names, and common credential/token strings. Virtual disk images (`disk.img`), PRAM/NVRAM files, and guest data are **never** included.
+
+---
+
 ## Comprehensive Troubleshooting Playbook
 
 Use the decision tree below to isolate the subsystem involved, then follow the matching recovery steps.
@@ -161,7 +188,7 @@ Verify each link in the `10.0.2.4` virtual printing chain (covered in depth in [
 
 - On macOS, `sockaddr_un.sun_path` is strictly capped at **104 bytes**. Because `<UUID>.qmp.sock` and `<UUID>.vnc.sock` consume up to 45 bytes, ClassicMac places runtime sockets in `/tmp/ClassicMac-<uid>/` (falling back to `$TMPDIR/cm-<uid>` or `/tmp/cm-<uid>-<pid>`) rather than inside `~/Library/Application Support/ClassicMac`.
 - If a Mac fails immediately at launch with socket or permission errors, check `/tmp/ClassicMac-$(id -u)`: it must be a real directory owned by your user with `0700` permissions (`ls -ld /tmp/ClassicMac-$(id -u)`). If stale or misowned, remove it while no VMs are running and relaunch ClassicMac.
-- If a crash dialog offers **View Log**, check the saved diagnostic log for exact QEMU stderr output.
+- If a crash dialog offers **View Log**, check the saved diagnostic log (or `<Name>.classic/qemu.log`, `qemu.log.1`, `qemu.log.2`) for exact QEMU stderr output, or export a sanitized bundle via **Help → Export Diagnostics…** (macOS) / **Report a Problem…** (Windows & Linux).
 
 ### 8. Resetting Corrupted `pram.img`, `nvram.img`, or Restoring a Checkpoint
 

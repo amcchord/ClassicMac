@@ -130,9 +130,16 @@ connection.
 - **Cursor**: std-VGA with `-global VGA.hardware-cursor=on` sends CURSOR
   when the guest defines its image and MOUSE on every move and
   show/hide. The ATI card (`guest_hwcursor=on`) draws its cursor into the
-  frame: no CURSOR/MOUSE. Mac OS 9.2.1 with ClassicMac's NDRV does not use
-  the QEXT hardware cursor today (see Known limitations), so in practice
-  the std-VGA cursor is drawn into the frame as well.
+  frame: no CURSOR/MOUSE. As of ClassicMac 5.6.0, `ppcvid/driver/src/DriverQDCalls.c`
+  fills `HardwareCursorDescriptorRec` / `HardwareCursorInfoRec` with the full
+  256-entry `colorEncodings`, transparent/invert `specialEncodings`, and
+  `colorMap` contract expected by `VSLPrepareCursorForHardwareCursor`, so
+  Mac OS 9 engages the QEXT hardware cursor directly over `CURSOR`/`MOUSE`.
+- **Non-integer Fit Window scaling**: In `GuestScreenNSView` (`app/`),
+  integer scales (`Sharp Pixels`, `1×`, `2×`) keep crisp nearest-neighbor
+  pixels while non-integer **Fit Window** scaling renders through a Metal
+  area-coverage sharp-bilinear shader (`SharpBilinearFilter.swift`) that
+  eliminates shimmering pixel distortion without blurry bilinear smear.
 
 ### Reading it from the app
 
@@ -163,18 +170,15 @@ directory because of the `sun_path` limit.
 
 ## Known limitations
 
-- **Mac OS does not engage the std-VGA hardware cursor.** With
-  `VGA.hardware-cursor=on` the NDRV advertises the QEXT cursor, but on
-  Mac OS 9.2.1 no cursor definition or move ever reaches QEMU (no
-  `dpy_cursor_define`/`dpy_mouse_set` after the initial registration, at
-  Thousands and Millions); QuickDraw draws a software cursor into the frame.
-  The guest's choice does not depend on the frontend, so this predates the
-  backend (Cocoa's cursor layer never gets an image either). A likely cause
-  is the NDRV's `HardwareCursorDescriptorRec` (32-bit, no colour encodings,
-  no transparent/invert special encodings), which
-  `VSLPrepareCursorForHardwareCursor` may refuse; not investigated further
-  (needs a debug NDRV). The backend path itself is verified by
-  `tests/test_cursor_plumbing.py`.
+- **Mac OS 9 std-VGA hardware cursor (resolved in 5.6.0):** Prior to 5.6.0,
+  `VSLPrepareCursorForHardwareCursor` rejected the NDRV's
+  `HardwareCursorDescriptorRec` because `colorEncodings` and `specialEncodings`
+  were omitted, causing Mac OS 9 to fall back to software cursors. ClassicMac
+  5.6.0 populates the full 256-entry color encoding table, transparent/invert
+  special encodings, and `colorMap` in `ppcvid/driver/src/DriverQDCalls.c`
+  (ported from `dadanobel/ptolemy`), enabling live `CURSOR`/`MOUSE` updates
+  under Mac OS 9; `tests/test_cursor_plumbing.py` continues to verify the
+  QEMU/OpenBIOS wire path directly.
 - The 4 MB drop-and-repaint backstop is not exercised by the tests (damage
   coalescing keeps the queue small; it needs megabytes of queued cursor
   images or events).

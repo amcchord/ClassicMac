@@ -75,9 +75,10 @@ On **macOS**, ClassicMac draws the guest screen inside its own Platinum document
 - QEMU compares dirty regions in `64 × 16` tiles against the shared buffer (using a direct byte-swapped `bswap32` compare/copy fast path for 32-bit big-endian `PIXMAN_b8g8r8x8` guest surfaces) and emits coalesced `DAMAGE` events, engaging an `idle-refresh` backoff (`100 ms`) when the guest screen is static.
 - ClassicMac copies only accumulated `DAMAGE` rectangles into double-buffered `IOSurface` layers, avoids redundant full-frame preview copies when the Home window is occluded, pauses background/occluded `CADisplayLink` callbacks, and caps Standard VGA/Quadra/OS X refresh polling at `16 ms` (`60 Hz`) while allowing ATI Radeon to match up to `120 Hz` (`8 ms`) ProMotion displays.
 - When **Standard** VGA uses `-global VGA.untracked-vram=on`, QEMU avoids expensive page-fault write tracking during QuickDraw `BitBlt` operations.
-- The guest window toolbar includes a scale pop-up (`GuestDisplayScale`): **Sharp Pixels** (default on resizable Macs; auto-fits at integer scaling and resizes the guest desktop to match the window), **1×**, **2×**, and **Fit Window**.
+- **Mac OS 9 Standard VGA hardware cursor:** ClassicMac 5.6.0 updates `ppcvid/driver/src/DriverQDCalls.c` (`VSLPrepareCursorForHardwareCursor` 256-entry `colorEncodings`, transparent/invert `specialEncodings`, and `colorMap`, ported from `dadanobel/ptolemy`) so Mac OS 9 engages the QEXT hardware cursor directly over `-display classicmac` `CURSOR`/`MOUSE` messages rather than falling back to QuickDraw software cursors.
+- **Area-Coverage Sharp-Bilinear Scaling (`Fit Window`):** The guest window toolbar includes a scale pop-up (`GuestDisplayScale`): **Sharp Pixels** (default on resizable Macs; auto-fits at integer nearest-neighbor scaling and resizes the guest desktop to match the window), **1×**, **2×**, and **Fit Window**. Whenever **Fit Window** scales by a non-integer ratio, ClassicMac switches automatically from naive bilinear blur or uneven nearest-neighbor shimmer to an **area-coverage sharp-bilinear filter**—implemented as a dedicated Metal fragment shader (`SharpBilinearFilter.swift`) on macOS and a two-pass fixed-point separable filter (`native/src/display.h`) on Windows and Linux—preserving crisp classic bitmap fonts and 1-pixel Platinum lines at any window size.
 
-On **Windows and Linux**, QEMU runs a password-protected localhost VNC server (`127.0.0.1`, port `5900+`) that the native Qt6 Platinum window renders directly (`native/src/engine.cpp`, `vnc.cpp`).
+On **Windows and Linux**, QEMU runs a password-protected localhost VNC server (`127.0.0.1`, port `5900+`) that the native Qt6 Platinum window renders directly (`native/src/engine.cpp`, `vnc.cpp`, `display.h`).
 
 ---
 
@@ -89,7 +90,7 @@ Power Mac G4 machines can switch their **Graphics card:** setting from **Standar
   <img src="../screenshots/manual/guest-os9-mega-deluxe.png" width="760" alt="Mac OS 9.2.2 Mega Deluxe running with ATI Radeon 3D acceleration active on Apple M5 Max">
 </p>
 
-On **Power Mac G5** (`powerMacG5`), **Graphics card:** also offers **ATI Radeon 9800 (AGP)** (`atiRadeon9800`) with configurable host GL mode (**Fast**, **Compatibility**, **Software / Off** -> `g5GraphicsGLMode`) and **ATI Radeon 7000 (AGP)** (`atiRadeon7000`). Both cards use an Apple/ATI Mac FCode ROM (`g5GraphicsROMPath`), which you can either supply locally via **Choose…** or let ClassicMac download over HTTPS from `mcchord.net` (`ROMs/ati-radeon-9800.rom` / `ROMs/ati-radeon-7000.rom`) after confirming the copyright notice (`bootFromCD` falls back to Standard VGA for installation discs).
+On **Power Mac G5** (`powerMacG5`), **Graphics card:** also offers **ATI Radeon 9800 (AGP)** (`atiRadeon9800`) with configurable host GL mode (**Fast**, **Compatibility**, **Software / Off** -> `g5GraphicsGLMode`) and **ATI Radeon 7000 (AGP)** (`atiRadeon7000`). Both cards use an Apple/ATI Mac FCode ROM (`g5GraphicsROMPath`), which you can either supply locally via **Choose…** or let ClassicMac download over HTTPS from `mcchord.net` (`ROMs/ati-radeon-9800.rom` / `ROMs/ati-radeon-7000.rom`) after confirming the copyright notice (`bootFromCD` falls back to Standard VGA for installation discs). ClassicMac 5.6.0 also applies G5 ATI R350/RV100 stability and rendering fixes ported from `dadanobel/ptolemy`—including `WAIT_UNTIL` `0x30000` wait bits, DXT1 transparent-black alpha handling, and Metal `MTL_PROGSLOTS`/clear fixes.
 
 ### How the Emulated ATI Radeon R100 Works
 
@@ -193,6 +194,10 @@ The bundled **noVNC 1.7.0** viewer (`browser/viewer.js`) includes a dark top too
 ## Sound Emulation
 
 Audio hardware emulation is toggled per machine via **Play the Mac's sound** (`"sound": true` by default) in **Get Info → General Information**. Turning it off passes `-audiodev none,id=snd0` so QEMU never opens a host audio stream.
+
+While a Mac is running with sound enabled, you can **mute or unmute audio live** without stopping the VM using the guest window toolbar's **Mute / Unmute** button, **Mac → Mute Sound** (`⌥⌘M` on macOS), or `Ctrl+Shift+M` (Windows/Linux). ClassicMac issues the HMP command **`classicmac-mute on|off`**, which zeroes host audio output right before the host DAC clip across all three QEMU engines—giving an instant **0 ms mute tail** while keeping guest Sound Manager DMA and audio timers running normally (and falling back gracefully to `sendkey audiomute` on unpatched engines).
+
+ClassicMac 5.6.0 also incorporates Screamer (AWACS) fixes ported from `dadanobel/ptolemy` that complete input DBDMA descriptors with silence when no capture source is active and trim gradual output buffer drift against the host DAC for cleaner long-session playback.
 
 | Machine Family | Emulated Audio Device | Sample Rate & Notes | Host Backends (`-audiodev`) |
 | :--- | :--- | :--- | :--- |

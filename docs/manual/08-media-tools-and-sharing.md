@@ -1,6 +1,6 @@
 # 8. Media Drawer, ClassicMac Tools CD & Shared Folders
 
-Moving software, games, and documents into and out of a classic Mac works through four complementary systems in ClassicMac: the **Media** window (for optical disc images, physical CD/DVD drives, and floppy images), **Additional Hard Drives** (up to 4 extra `.img`/`.qcow2` drives in **Get Info → Sharing & Storage**), the bundled **ClassicMac Tools** disc (`ClassicMacTools.iso`), and **Shared Folders** (for live folder sharing between your host computer and the guest desktop across macOS, Linux, and Windows).
+Moving software, games, and documents into and out of a classic Mac works through six complementary systems in ClassicMac: the **Media** window (for optical disc images, physical CD/DVD drives, and floppy images), **Drag-and-Drop** onto the running guest window, a **Hot-Plug Writable USB Transfer Disk** (`usb-storage`), **Additional Hard Drives** (up to 4 extra `.img`/`.qcow2` drives in **Get Info → Sharing & Storage**), the bundled **ClassicMac Tools** disc (`ClassicMacTools.iso`), and **Shared Folders** (for live folder sharing between your host computer and the guest desktop across macOS, Linux, and Windows).
 
 ---
 
@@ -45,6 +45,29 @@ When any QEMU-backed machine (**Quadra 800**, **Power Mac G4**, **Mac OS X**, **
 - **Power Mac G4 ClassicMac Tools & G3 Virtio Profile:** On Power Mac G4, `ClassicMac Tools` is attached as a read-only Virtio volume (`classicmac-tools`), so toggling **ClassicMac Tools** saves for the next startup (showing both the currently attached disc and **Next startup:**). On legacy Mac OS 8.5/8.6 Virtio-only boots started with no IDE `cd0`, CD changes also save for the next startup.
 - **Safe Writable Floppy Eject (Quadra 800):** You cannot replace a mounted floppy directly—**Choose… / Replace…** stays disabled until you click **Eject**. Clicking **Eject** sends `blockdev-open-tray(force: false)` and polls `query-block` every `250 ms` for up to **12 seconds** while waiting for the `classicvirtio` guest driver to flush buffered writes and release the volume. ClassicMac **never** force-ejects a busy floppy; if Mac OS is still writing to it, eject the floppy icon from the guest Finder desktop (drag to Trash or `Command-Y`) first.
 - **Paused Guard:** Live media changes are blocked while a machine is paused so the guest can complete pending disk flushes safely.
+
+---
+
+## Drag-and-Drop onto a Running Guest Window
+
+While any QEMU-backed Mac is running, you can drag files, folders, or disk images directly from Finder, Windows Explorer, or your Linux file manager onto the guest screen window:
+
+- **Optical disc images (`.iso`, `.toast`, `.cdr`, `.bin`/`.cue`):** Inserts or replaces the optical disc (`cd0`) live via QMP (respecting the same polite tray-lock check as the **Media** window).
+- **Raw disk images (`.img`, `.dsk`, `.raw`):** On USB-capable Power Macs (**Power Mac G4** non-legacy, **Power Mac G4 — Mac OS X**, and **Power Mac G5**), ClassicMac lets you choose between inserting the image as a CD (`cd0`) or attaching it live as a writable **USB Transfer Disk** (`usb-storage`). On Quadra 800, `.img`/`.dsk`/`.raw` images can mount as CD or floppy media via **Media…**.
+- **Regular files & folders:** If a **Shared Folder** (`sharedFolderPath`) is configured for the machine, ClassicMac copies the dropped files/folders directly into your Shared Folder (skipping symbolic links for safety) so they appear immediately on the guest desktop volume. If no Shared Folder is configured—or on **Power Mac G4 — Mac OS X**, which does not use Virtio 9p—ClassicMac displays a helpful prompt guiding you to configure a Shared Folder or attach a **USB Transfer Disk**.
+
+---
+
+## Hot-Plug Writable USB Transfer Disk (`usb-storage`)
+
+On **Power Mac G4** (standard non-legacy mode), **Power Mac G4 — Mac OS X**, and **Power Mac G5**, you can hot-plug a writable virtual USB disk while the Mac is running—ideal for moving files into or out of **Mac OS X Tiger** (where Virtio 9p Shared Folders are unavailable) or Mac OS 9 without shutting down or burning ISO images:
+
+1. While the Mac is running, open **Media… → USB Transfer Disk** (or **Mac → USB Transfer Disk…** on macOS).
+2. Choose **Attach Disk Image…** to select an existing raw writable image (`.img`, `.dsk`, `.raw`), or click **Create Blank USB Disk…** to create a fresh writable transfer disk image (such as a `256 MB` sparse raw image).
+3. ClassicMac attaches the drive live over QMP (`blockdev-add` node `cm-xfer-disk` + `device_add usb-storage` id `cm-xfer-usb`, `removable: true`, read/write) on a dedicated non-colliding USB bus (`usb-bus.0` on Power Mac G4, `osx-usb.0` / `osx-hub` port `3.3` on Power Mac G4 OS X, or `usb-bus.2` on Power Mac G5).
+4. Initialize the blank disk once inside the guest if needed (HFS+ or MS-DOS FAT in **Disk Utility** or **Drive Setup**), copy your files, and **eject the volume inside the guest Finder first** before clicking **Eject USB Transfer Disk** in ClassicMac so all writes flush cleanly before QMP executes `device_del` / `blockdev-del`.
+
+*(Hot-plug USB Transfer Disks are session-only and are not persisted in `config.json`; they detach cleanly when the machine shuts down. Unavailable on Quadra 800, legacy `useVirtioDisk` Power Mac G4, Apple Pippin, and Copland.)*
 
 ---
 

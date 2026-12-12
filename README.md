@@ -21,7 +21,7 @@
 ---
 
 <p align="center">
-  <img src="docs/screenshots/platinum/running-ati.png" width="720" alt="ClassicMac 5.5.0 in the Apple Platinum appearance, with Mac OS 9.2.2 Mega Deluxe running on the emulated ATI Radeon">
+  <img src="docs/screenshots/platinum/running-ati.png" width="720" alt="ClassicMac 5.6.0 in the Apple Platinum appearance, with Mac OS 9.2.2 Mega Deluxe running on the emulated ATI Radeon">
 </p>
 
 <p align="center">
@@ -29,15 +29,15 @@
   <img src="docs/screenshots/powermacg4-macos92.png" width="410" alt="Mac OS 9.2.2 Mega Deluxe on the emulated Power Mac G4">
 </p>
 
-## Download ClassicMac 5.5.0
+## Download ClassicMac 5.6.0
 
 | System | Download | Requirements |
 | --- | --- | --- |
-| Windows | [Portable EXE](https://github.com/amcchord/ClassicMac/releases/download/v5.5.0/ClassicMac-5.5.0-windows-x64.exe) | Windows 11 x64; unsigned. |
-| macOS | [DMG](https://github.com/amcchord/ClassicMac/releases/download/v5.5.0/ClassicMac-5.5.0.dmg) · [ZIP](https://github.com/amcchord/ClassicMac/releases/download/v5.5.0/ClassicMac-5.5.0.zip) | Apple Silicon, macOS 15+; signed and notarized. |
-| Linux | [AppImage](https://github.com/amcchord/ClassicMac/releases/download/v5.5.0/ClassicMac-5.5.0-linux-x64.AppImage) | x64, glibc 2.39+ and a desktop. |
+| Windows | [Portable EXE](https://github.com/amcchord/ClassicMac/releases/download/v5.6.0/ClassicMac-5.6.0-windows-x64.exe) | Windows 11 x64; unsigned. |
+| macOS | [DMG](https://github.com/amcchord/ClassicMac/releases/download/v5.6.0/ClassicMac-5.6.0.dmg) · [ZIP](https://github.com/amcchord/ClassicMac/releases/download/v5.6.0/ClassicMac-5.6.0.zip) | Apple Silicon, macOS 15+; signed and notarized. |
+| Linux | [AppImage](https://github.com/amcchord/ClassicMac/releases/download/v5.6.0/ClassicMac-5.6.0-linux-x64.AppImage) | x64, glibc 2.39+ and a desktop. |
 
-[Release notes, checksums and engine sources](https://github.com/amcchord/ClassicMac/releases/tag/v5.5.0).
+[Release notes, checksums and engine sources](https://github.com/amcchord/ClassicMac/releases/tag/v5.6.0).
 Windows runs directly. Drag the Mac app to Applications. On Linux, mark the
 AppImage executable; use `--appimage-extract-and-run` if FUSE is unavailable.
 
@@ -50,12 +50,27 @@ ClassicMac is a sister project to **[RetroBoot](https://github.com/amcchord/Retr
 
 ## User Manual & Complete Documentation
 
-See the full **[ClassicMac 5.5 User Manual](docs/manual/README.md)** (13 chapters with architecture diagrams, configuration schemas, and screenshots):
+See the full **[ClassicMac 5.6 User Manual](docs/manual/README.md)** (13 chapters with architecture diagrams, configuration schemas, and screenshots):
 
 - **Getting started & requirements:** [System Requirements](docs/manual/01-system-requirements.md) · [Architecture & How It Works](docs/manual/02-architecture-how-it-works.md) · [Installation & First Run](docs/manual/03-installation-and-first-run.md)
 - **Operating systems & consoles:** [Mac OS Library & Editions](docs/manual/04-mac-os-library-and-editions.md) · [Creating Custom Macs & Manual OS Installs](docs/manual/05-installing-your-own-mac-os.md) · [Everyday Use & Input](docs/manual/06-everyday-use-and-input.md) · [Apple / Bandai Pippin Support](docs/manual/13-apple-bandai-pippin.md)
 - **Devices & I/O:** [Display, 3D Graphics & Sound](docs/manual/07-display-3d-graphics-and-sound.md) · [Media Drawer, Tools CD & Shared Folders](docs/manual/08-media-tools-and-sharing.md) · [Networking & Virtual Printing](docs/manual/09-networking-and-virtual-printing.md)
 - **Hosting & reference:** [Creating & Serving Custom Images](docs/manual/10-creating-and-serving-images.md) · [Checkpoints, Updates & Troubleshooting](docs/manual/11-checkpoints-updates-and-troubleshooting.md) · [Configuration, Bundles & CLI Reference](docs/manual/12-configuration-and-cli-reference.md)
+
+## New in ClassicMac 5.6.0
+
+- **Built-In Retro Web Proxy (`HTTPS → HTTP`, macOS, Windows, Linux):** Browse today's HTTPS websites directly in classic Safari, Classilla, iCab, Internet Explorer, and Netscape across Quadra 800, Power Mac G4, Mac OS X, and Power Mac G5 via an optional loopback-only TLS 1.2/1.3 downgrade proxy (**Get Info → Network**). Patched SLIRP intercepts outbound HTTP (`:80`) transparently with zero guest proxy configuration (plus explicit `10.0.2.5:8080`), while transcoding WebP/AVIF images to JPEG/PNG, unwrapping `<noscript>` and lazy `data-src` images, rewriting Apple Software Update plists, and enforcing strict direct-IP / SSRF protections.
+- **Engine, OpenBIOS, Audio & Display Improvements (ported from `dadanobel/ptolemy`):** Drops idle Mac OS 9 host CPU from ~100% to ~38% via PowerPC `sc` idle-loop throttling (`kSIGPGetTemp`), fixes Screamer audio DBDMA input silence completion and host-DAC drift trimming, adds instant zero-tail host-DAC live mute (`classicmac-mute on|off`), fixes Mac OS 9 Standard VGA hardware cursors (`VSLPrepareCursorForHardwareCursor` color-encoding contract in `ppcvid/driver`), improves Power Mac G5 ATI R350/RV100 (`WAIT_UNTIL` `0x30000`, DXT1 transparent-black alpha, Metal `MTL_PROGSLOTS`/clear), and updates OpenBIOS with LBA48 (>137 GB), SunGEM `"built-in"` for Time Machine, `ofmem_common.c` freelist/wrap fixes, HFS/HFS+ fd/volume leak fixes, and G4 `altivec`/`data-streams` properties.
+- **Sharp-Bilinear Scaling, Full-Screen & Platinum UX Polish (macOS, Windows, Linux):** Adds area-coverage sharp-bilinear scaling for non-integer **Fit Window** display (Metal shader on macOS, 2-pass fixed-point on Windows/Linux), macOS Full-Screen top-edge ownership with Option-key menu-bar reveal and inactive ghost-cursor hiding, one-key **Take Screenshot** (`⌃⌘S` / `Ctrl+Shift+S`), **Live Mute** (`⌥⌘M` / `Ctrl+Shift+M`), Option (macOS) / Shift (Windows/Linux) **Force Shut Down** and **Force Restart**, and a macOS **Dock menu** for quick VM switching.
+- **Drag-and-Drop, Smart ISO Detection, Hot-Plug USB Transfer Disk & Diagnostics (macOS, Windows, Linux):** Drop discs onto the Home window to open **New Mac** pre-filled with HFS+/Mach-O auto-detection (automatically rejecting Intel-only OS X discs); drop files or images onto a running Guest window to insert optical discs, attach a hot-plug writable **USB Transfer Disk** (`usb-storage`), or copy files into your Shared Folder; clone stopped bundles with **Duplicate Mac** (`clonefile`/`FICLONE`) and grow disks offline with **Expand Disk…** (`qemu-img resize`); and capture rotating per-VM `qemu.log` files (`5 MiB` cap) with **Export Diagnostics…** / **Report a Problem…** privacy-sanitized `.zip` archives.
+
+## Download ClassicMac 5.5.0 (previous)
+
+| System | Download | Requirements |
+| --- | --- | --- |
+| Windows | [Portable EXE](https://github.com/amcchord/ClassicMac/releases/download/v5.5.0/ClassicMac-5.5.0-windows-x64.exe) | Windows 11 x64; unsigned. |
+| macOS | [DMG](https://github.com/amcchord/ClassicMac/releases/download/v5.5.0/ClassicMac-5.5.0.dmg) · [ZIP](https://github.com/amcchord/ClassicMac/releases/download/v5.5.0/ClassicMac-5.5.0.zip) | Apple Silicon, macOS 15+; signed and notarized. |
+| Linux | [AppImage](https://github.com/amcchord/ClassicMac/releases/download/v5.5.0/ClassicMac-5.5.0-linux-x64.AppImage) | x64, glibc 2.39+ and a desktop. |
 
 ## New in ClassicMac 5.5.0
 
@@ -456,16 +471,16 @@ See the [desktop build and platform support guide](desktop/README.md).
   and lets you add more collections from your own copies.
 
 <p align="center">
-  <img src="docs/screenshots/platinum/guest-window.png" width="720" alt="Mac OS 9.2.2 Mega Deluxe in ClassicMac 5.5.0's Platinum window with the toolbar along the bottom">
+  <img src="docs/screenshots/platinum/guest-window.png" width="720" alt="Mac OS 9.2.2 Mega Deluxe in ClassicMac 5.6.0's Platinum window with the toolbar along the bottom">
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/platinum/main-window.png" width="410" alt="ClassicMac 5.5.0 Home window with Apple Platinum chrome">
-  <img src="docs/screenshots/manual/guest-osx-tiger.png" width="410" alt="Mac OS X 10.4.11 Tiger running inside ClassicMac 5.5.0">
+  <img src="docs/screenshots/platinum/main-window.png" width="410" alt="ClassicMac 5.6.0 Home window with Apple Platinum chrome">
+  <img src="docs/screenshots/manual/guest-osx-tiger.png" width="410" alt="Mac OS X 10.4.11 Tiger running inside ClassicMac 5.6.0">
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/pippin-super-marathon.png" width="410" alt="Super Marathon running on the emulated Apple / Bandai Pippin in ClassicMac 5.5.0">
+  <img src="docs/screenshots/pippin-super-marathon.png" width="410" alt="Super Marathon running on the emulated Apple / Bandai Pippin in ClassicMac 5.6.0">
   <img src="docs/screenshots/manual/pippin-get-info-controls.png" width="410" alt="Pippin Get Info Controls pane for keyboard and game controller mapping">
 </p>
 
@@ -591,6 +606,7 @@ ClassicMac exists because of years of brilliant work by other engineers. The pat
 - [elliotnunn/classicvirtio](https://github.com/elliotnunn/classicvirtio) for the classic Mac OS virtio drivers used for folder sharing and Quadra floppy images (68k card firmware and the PowerPC ndrvloader), and for the ndrv link recipe used to build the Power Mac video driver.
 - [QemuMacDrivers](https://github.com/qemu/QemuMacDrivers) (Benjamin Herrenschmidt, Mark Cave-Ayland) for the `qemu_vga.ndrv` Power Mac video driver that `ppcvid/driver` extends with live host-window resizing.
 - [mcayland/qemu](https://github.com/mcayland/qemu/tree/screamer) for the screamer (AWACS) PPC audio device and screamer-aware OpenBIOS (ported here onto QEMU 11.0.2).
+- [dadanobel/ptolemy](https://github.com/dadanobel/ptolemy) for the GPL-2.0-or-later PowerPC QEMU, OpenBIOS, Screamer audio, G5 ATI R350/RV100, and Mac OS 9 `qemu_vga.ndrv` hardware-cursor improvements ported in ClassicMac 5.6.0, as well as the inspiration behind ClassicMac's clean-room Retro Web Proxy and UX enhancements.
 - [Retro68](https://github.com/autc04/Retro68) for the 68k and PPC classic Mac OS cross toolchain.
 - [noVNC](https://github.com/novnc/noVNC) for the browser-native VNC client used by the private local display page.
 

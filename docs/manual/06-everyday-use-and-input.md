@@ -15,7 +15,11 @@ Every Mac in your sidebar displays a status light on its icon and a status line 
 | **Start Up / Show Mac** | `Command-R` / double-click row / **Start Up** | Launches QEMU (or brings the running window forward and resumes if paused). |
 | **Pause / Resume** | **Mac → Pause** / Home or Guest toolbar **Pause** | Freezes or resumes CPU execution via QEMU's monitor (`stop` / `cont`) or Copland's control pipe (`pause` / `resume`). Releases any captured mouse and held keys and overlays a **Paused** badge. |
 | **Restart** | `Command-Shift-R` / **Restart** | Triggers `system_reset` (or clean OS X / Copland restart). Because QEMU runs with `-action reboot=shutdown`, ClassicMac cleanly relaunches the process so updated settings, media, and boot order apply reliably. |
+| **Force Restart** | `Option-Shift-Command-R` (macOS) / hold **Option** (macOS) or **Shift** (Win/Linux) on **Restart** | Immediately kills and relaunches the emulator without waiting for a graceful guest restart (useful when a guest is completely frozen). |
 | **Shut Down…** | Guest window close box / **Mac → Shut Down…** | Sends a safe shutdown signal and lets you confirm before powering off. |
+| **Force Shut Down** | Hold **Option** (macOS) or **Shift** (Win/Linux) on **Shut Down…** / **Mac** menu | Immediately terminates the emulator without waiting for the 15-second clean shutdown timeout (marks `.session-state.json` unclean so a **Pre-recovery backup** runs next launch if checkpoints exist). |
+| **Take Screenshot** | `Control-Command-S` (macOS) / `Ctrl+Shift+S` (Win/Linux) / toolbar **Screenshot** | Captures the exact raw guest framebuffer (no window chrome) and saves a timestamped PNG to your Desktop (or Pictures/Documents fallback on Windows/Linux). |
+| **Mute / Unmute Sound** | `Option-Command-M` (macOS) / `Ctrl+Shift+M` (Win/Linux) / toolbar **Mute** | Sends HMP `classicmac-mute on\|off` to mute host audio output instantly with zero mute tail while keeping guest audio DMA/timers running (falls back to `sendkey audiomute` on unpatched engines). Shows `Muted` in the guest status bar. |
 | **Force Quit Frontmost App…** | **Mac → Force Quit Frontmost App…** | Sends `Command-Option-Escape` (`meta_l-alt-esc`) to the active classic Mac (disabled while paused or on Copland). |
 
 <p align="center">
@@ -49,18 +53,19 @@ When you quit ClassicMac while one or more Macs are running, ClassicMac asks to 
   <img src="../screenshots/windows-ux/real-guest/system7-running.png" width="760" alt="Running System 7 guest window showing the classic desktop and bottom control toolbar">
 </p>
 
-Along the bottom of each running guest window, the Platinum toolbar gives quick access to **Shut Down…**, **Restart**, **Pause / Resume**, **Media…**, **Paste Text…**, a live status readout (current resolution, active ATI renderer, or mouse capture hint), **Screen Scale**, and **Full Screen**:
+Along the bottom of each running guest window, the Platinum toolbar gives quick access to **Shut Down…** (hold **Option** on macOS or **Shift** on Windows/Linux for **Force Shut Down**), **Restart** (hold **Option** / **Shift** for **Force Restart**), **Pause / Resume**, **Mute / Unmute**, **Screenshot**, **Media…**, **Paste Text…**, a live status readout (current resolution, active ATI renderer, `Muted` badge, or mouse capture hint), **Screen Scale**, and **Full Screen**:
 
 | Scale Mode | Behavior |
 | :--- | :--- |
-| **Sharp Pixels** | Default on resizable Macs (`Power Mac G4`, `Power Mac G4 OS X`, `Power Mac G5` with Standard VGA or Radeon 9800, and `Enhanced Quadra`). Uses whole-number scaling (`1×`, `2×`, etc.) and asks the guest OS to resize its desktop to match the window. |
+| **Sharp Pixels** | Default on resizable Macs (`Power Mac G4`, `Power Mac G4 OS X`, `Power Mac G5` with Standard VGA or Radeon 9800, and `Enhanced Quadra`). Uses whole-number nearest-neighbor scaling (`1×`, `2×`, etc.) and asks the guest OS to resize its desktop to match the window. |
 | **1×** / **2×** | Locks pixel scaling to `1×` or `2×` with nearest-neighbor crisp pixels, adding scrollbars if the window is smaller than the scaled screen. |
-| **Fit Window** | Default on fixed-resolution Macs (`Power Mac G5` with Radeon 7000, non-enhanced `Quadra 800`, and `Copland`). Scales the guest framebuffer smoothly to fill the window without changing the guest's resolution. |
+| **Fit Window** | Default on fixed-resolution Macs (`Power Mac G5` with Radeon 7000, non-enhanced `Quadra 800`, `Pippin`, and `Copland`). Scales the guest framebuffer to fill the window without changing guest resolution, using an **area-coverage sharp-bilinear filter** (Metal shader on macOS, two-pass fixed-point on Windows/Linux) for non-integer factors so text and pixel edges stay crisp without shimmer or blurry smear. |
 
 - **Platinum Menus:** Clicking any Platinum drop-down menu (`PlatinumMenu` on macOS, `PComboMenu` on Windows and Linux) once keeps it open until you click an item or click outside—you do not need to hold the mouse button down while browsing menus (a quick tap within `350 ms` stays open, while press-drag-release still selects immediately, and a `150 ms` dismiss cooldown prevents accidental reopen).
 
 - **Zoom Box:** Clicking the title bar's zoom box expands a `Sharp Pixels` resizable screen to fill your display, or snaps a fixed-resolution screen to the largest whole-number scale that fits.
-- **Full Screen:** Click **Full Screen** or press `Control-Command-F` on macOS (`Ctrl+Alt+F` or `Alt+Return` on Windows/Linux; `Control-F` on Copland). In **Sharp Pixels** mode, resizable Macs automatically adjust the guest resolution to fill the display; **Fit Window**, **1×**, and **2×** keep the configured guest resolution and scale to fit without forcing a desktop resize. Background windowed display updates pause automatically while Full Screen is active, and a brief status pill at the top reminds you how to exit full screen and how to release a captured mouse.
+- **Full Screen & Top-Edge Ownership:** Click **Full Screen** or press `Control-Command-F` on macOS (`Ctrl+Alt+F` or `Alt+Return` on Windows/Linux; `Control-F` on Copland). In **Sharp Pixels** mode, resizable Macs automatically adjust the guest resolution to fill the display; **Fit Window**, **1×**, and **2×** keep the configured guest resolution and scale to fit without forcing a desktop resize. On **macOS**, ClassicMac configures full-screen presentation options (`willUseFullScreenPresentationOptions`) to hide the host menu bar and Dock completely so pushing your pointer to the top edge activates the classic Mac's own menu bar instead of triggering the host macOS menu bar; hold the **Option (`⌥`)** key while moving to the top edge (or press `Control-Command-F`) whenever you want to reveal the host macOS menu bar. Background windowed display updates pause automatically while Full Screen is active, and a brief status pill at the top reminds you how to exit full screen and how to release a captured mouse.
+- **No Inactive Ghost Cursor:** When a guest window loses focus or your pointer leaves the guest display area, ClassicMac hides the stale hardware-cursor overlay so a frozen duplicate pointer never lingers over your classic Mac desktop.
 
 ---
 
@@ -105,7 +110,7 @@ When **Right-click and scroll wheel in classic apps** (`classicInputHelpers`, on
 
 ### Keyboard Mapping & `swapAltCommand`
 
-- **On macOS:** While a guest screen has focus, `GuestScreenNSView` forwards every key—including `Command` (`⌘`) shortcuts such as `Command-Q`, `Command-W`, `Command-C`, and `Command-V`—directly to the guest Mac instead of ClassicMac's own menus (the one reserved host shortcut is `Control-Command-F` for full screen). `Caps Lock` tracks the guest keyboard's locking state.
+- **On macOS:** While a guest screen has focus, `GuestScreenNSView` forwards every key—including `Command` (`⌘`) shortcuts such as `Command-Q`, `Command-W`, `Command-C`, and `Command-V`—directly to the guest Mac instead of ClassicMac's own menus. The reserved host shortcuts handled directly by ClassicMac are `Control-Command-F` (Full Screen), `Control-Command-S` (Take Screenshot), and `Option-Command-M` (Mute / Unmute Sound). `Caps Lock` tracks the guest keyboard's locking state.
 - **On Windows & Linux:** In **Get Info…**, toggle **Swap Alt and Command keys** (`swapAltCommand`, off by default) if you prefer pressing your PC keyboard's `Alt` key as the Macintosh `Command` (`⌘`) key instead of the `Windows` / `Super` key.
 
 ### Pippin Key Mapping & Game Controllers (`Get Info → Controls`)
@@ -150,7 +155,7 @@ Classic Mac OS guests do not run a host clipboard daemon, so ClassicMac provides
 You can run multiple `.classic` machines concurrently—for example, running **System 7.5.5** alongside **Mac OS 9.2.2** and **Mac OS X 10.4.11 Tiger**:
 
 - **Independent Windows & Persistence:** Each running Mac gets its own Platinum guest window (`ClassicMac Screen <UUID>` autosaved position and scale mode), its own private Unix monitor/QMP/display sockets, and its own virtual printer and Browser Display endpoints.
-- **Switching Quickly:** Use the sidebar in the **ClassicMac** Home window (`Command-1`), click any Mac's **ScreenPreview**, or switch directly from macOS's **Window** menu.
+- **Switching Quickly & macOS Dock Menu:** Use the sidebar in the **ClassicMac** Home window (`Command-1`), click any Mac's **ScreenPreview**, switch directly from macOS's **Window** menu, or right-click ClassicMac's **Dock icon** on macOS (`applicationDockMenu`) to view every registered Mac with its running status and focus or start it in one click.
 - **Resource Budgeting:** Each running Power Mac or Tiger VM reserves its configured **Memory** (`ramMB`) plus up to `512 MB` for QEMU's TCG code-translation cache (`tb-size=512`) and an active CPU emulation thread. Use **Pause** on idle background Macs or shut down Macs you aren't actively using to free CPU and memory.
 - **Organizing Your Fleet:** Give each machine a descriptive name in **Get Info…** and customize model icons with **Iconfactory Icons…** (see [Chapter 4](04-mac-os-library-and-editions.md)) so each system stands out at a glance.
 

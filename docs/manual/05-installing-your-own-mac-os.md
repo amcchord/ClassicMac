@@ -57,6 +57,14 @@ Open **File → New Mac…** (`Command-N` / `Ctrl+N`) or click **New Mac…** in
 5. **Save in:** Choose where to store the `.classic` bundle (defaults to `~/Documents/ClassicMac` or `%USERPROFILE%\Documents\ClassicMac`).
 6. Click **Create**. ClassicMac runs `qemu-img create -f raw -o preallocation=off` (or sparse resize on Windows/Linux) to create a blank sparse `disk.img` that consumes zero guest blocks until formatted and written.
 
+### Drop-to-Create & Smart ISO Auto-Detection
+
+You do not have to guess which emulated Mac matches an installation disc:
+
+- **Drop onto the Home window:** Drag any `.iso`, `.toast`, `.cdr`, `.img`, or `.bin`/`.cue` disc image directly onto the ClassicMac Home window to open **New Mac…** pre-filled with that disc, a suggested machine name, and the matching hardware profile.
+- **Automatic HFS+ / Mach-O inspection (`MacDiskImage` / `iso_probe.cpp`):** Both drop-to-create and clicking **Choose…** inside **New Mac…** inspect the image's Apple Partition Map / GPT headers, HFS/HFS+ volumes, `SystemVersion.plist`, and Mach-O `mach_kernel` CPU architectures read-only. ClassicMac automatically distinguishes **68k System 7–8.1**, **PowerPC Mac OS 8.5–9.2.2**, **PowerPC Mac OS X (G4 / G5)**, and **Apple / Bandai Pippin** discs.
+- **Intel-only Mac OS X rejection:** If you drop or select an **Intel-only (`i386` / `x86_64`)** Mac OS X installer disc (such as a Snow Leopard or Intel-only Leopard/Tiger restore disc), ClassicMac detects the missing PowerPC slice and warns you immediately instead of creating a Mac that can never boot.
+
 ### Using Existing `.img`, `.dsk`, or `.qcow2` Disk Images
 
 ClassicMac stores virtual hard disks as raw `disk.img` files (`format=raw`) inside each `.classic` package for maximum compatibility with classic Macintosh SCSI/IDE drivers and APFS sparse/clone storage:
@@ -142,7 +150,7 @@ During startup, the engine holds `Caps Lock` for `500 ms` (until your first real
 
 ### 5. Apple / Bandai Pippin Console (Pippin OS & Games)
 
-ClassicMac 5.5.0 emulates the PowerPC 603 **Apple / Bandai Pippin** (`qemu-system-ppc -M pippin`) directly inside QEMU with Apple Taos 16-bit graphics (`ntsc`, `pal`, `vga`), AppleJack trackball/gamepad ADB input, Save Flash storage (`128 KB` `flash.img`), `8 KB` NVRAM (`nvram.img`), `256 B` PRAM (`pram.img`), and genuine Sony/Apple SCSI CD-ROM timing.
+ClassicMac 5.6.0 emulates the PowerPC 603 **Apple / Bandai Pippin** (`qemu-system-ppc -M pippin`) directly inside QEMU with Apple Taos 16-bit graphics (`ntsc`, `pal`, `vga`), AppleJack trackball/gamepad ADB input, Save Flash storage (`128 KB` `flash.img`), `8 KB` NVRAM (`nvram.img`), `256 B` PRAM (`pram.img`), and genuine Sony/Apple SCSI CD-ROM timing.
 
 <p align="center">
   <img src="../screenshots/manual/pippin-new-mac-dialog.png" width="500" alt="New Mac dialog configured for Apple / Bandai Pippin with NTSC video output and Boot ROM selected">
@@ -162,8 +170,29 @@ ClassicMac 5.5.0 emulates the PowerPC 603 **Apple / Bandai Pippin** (`qemu-syste
 3. **Start & Swap Discs:** Pippin discs self-boot directly from the CD-ROM; without a disc inserted, the console displays its animated *Insert CD* prompt. You can attach, replace, or eject Pippin discs in **Media…** (changes take effect on the next restart or startup, and raw `.bin`/`.cue` images convert automatically to `.iso`). See **[Chapter 13: Apple / Bandai Pippin Support](13-apple-bandai-pippin.md)** for full details on AppleJack controls, gamepads, Save Flash Checkpoints, and troubleshooting.
 
 <p align="center">
-  <img src="../screenshots/manual/guest-pippin-navigator.png" width="680" alt="Pippin Navigator 1.1 booted inside ClassicMac 5.5.0's Platinum window">
+  <img src="../screenshots/manual/guest-pippin-navigator.png" width="680" alt="Pippin Navigator 1.1 booted inside ClassicMac 5.6.0's Platinum window">
 </p>
+
+---
+
+## Duplicating a Mac & Expanding Disks Offline
+
+### In-App Duplicate Mac
+
+To clone an existing stopped machine as a clean experiment or backup—without copying gigabytes of blocks manually in Finder or Explorer:
+
+1. Shut down the source Mac and select it in the Home sidebar.
+2. Choose **Mac → Duplicate Mac** (`⌘D` on macOS) or right-click the machine in the sidebar and choose **Duplicate Mac** / **Duplicate…** (or click **Duplicate Mac…** in the Home window on Windows/Linux).
+3. ClassicMac clones the `.classic` bundle using **APFS `clonefile`** on macOS, **`ioctl(FICLONE)` / `--reflink`** on Linux, or **NTFS sparse copy** on Windows, assigns a brand-new UUID and unique machine name, remaps any in-bundle media or `extraDiskPaths` references to the cloned bundle, and strips old per-session `qemu.log*` and `.session-state.json` files.
+
+### Growing a Startup Hard Disk Offline (`Expand Disk…`)
+
+If a classic Mac or Mac OS X machine runs low on virtual hard drive capacity, you can grow `disk.img` non-destructively while the Mac is shut down:
+
+1. Shut down the Mac and open **Get Info… → Sharing & Storage** (`⌘I` / `Ctrl+I`).
+2. Under **Startup Hard Disk**, choose a larger target size (grow-only; presets up to **500 GB** on macOS and **2048 GB** on Windows/Linux) and click **Expand Disk…**.
+3. Confirm the prompt. ClassicMac runs `qemu-img resize -f raw` to enlarge `disk.img` sparsely without erasing existing partitions or data, and updates `diskSizeGB` in `config.json`. Shrinking is intentionally disallowed to prevent partition corruption.
+4. Start up the Mac and use **Disk Utility** (Mac OS X) or a classic disk partitioning tool to expand your volume or create a new partition in the newly available free space. *(ClassicMac 5.6.0's OpenBIOS LBA48 support allows Power Mac guests to address disks larger than 137 GB.)*
 
 ---
 
