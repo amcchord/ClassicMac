@@ -179,6 +179,11 @@ PATCHED_FILES=(
   hw/9pfs/9p.c
   hw/9pfs/9p.h
   hw/9pfs/meson.build
+  target/ppc/excp_helper.c
+  net/slirp.c
+  audio/audio-hmp-cmds.c
+  audio/audio-mixeng-be.c
+  audio/audio_int.h
 )
 # Untracked files created by patches (git apply refuses to create them again)
 # or copied by earlier releases; removed before the patches are applied.
@@ -591,10 +596,12 @@ for patch in "$CPU_DIR/retroboot-tcg-notdirty-fast" \
              "$CPU_DIR/retroboot-tcg-hot-data-pages" \
              "$CPU_DIR/retroboot-tcg-split-i128" \
              "$CPU_DIR/retroboot-ppc-msscr0-flush" \
+             "$CPU_DIR/ptolemy-ppc-os9-idle-sc" \
              "$PPCVID_DIR/retroboot-vga-fast-rows" \
              "$PPCVID_DIR/retroboot-vga-flip-during-snapshot" \
              "$PPCVID_DIR/retroboot-vga-untracked-damage" \
              "$SCREAMER_DIR/patches/retroboot-screamer-lead-strict" \
+             "$SCREAMER_DIR/patches/ptolemy-screamer-audio-polish" \
              "$QFB_DIR/retroboot-q800-restart-reset" \
              "$QFB_DIR/retroboot-q800-adb-idle" \
              "$QFB_DIR/retroboot-q800-t2-hold" \
@@ -686,6 +693,13 @@ git -C "$QEMU_DIR" apply "$PIPPIN_DIR/qemu-pippin-cuda.patch" || die "Failed to 
 git -C "$QEMU_DIR" apply "$PIPPIN_DIR/qemu-pippin-ppc603-rfi.patch" || die "Failed to apply Pippin PPC603 rfi patch"
 git -C "$QEMU_DIR" apply "$PIPPIN_DIR/qemu-pippin-scsi-cd.patch" || die "Failed to apply Pippin SCSI CD patch"
 git -C "$QEMU_DIR" apply "$PIPPIN_DIR/qemu-pippin-build.patch" || die "Failed to apply Pippin build patch"
+
+# ---------------------------------------------------------------------------
+# 3h. Transparent SLIRP HTTP proxy redirect & live host audio mute
+# ---------------------------------------------------------------------------
+log "Installing SLIRP web proxy redirect and live audio mute HMP command"
+git -C "$QEMU_DIR" apply "$ROOT_DIR/net/ptolemy-slirp-web-redirect.patch" || die "Failed to apply SLIRP web redirect patch"
+git -C "$QEMU_DIR" apply "$AUDIO_DIR/classicmac-live-mute.patch" || die "Failed to apply ClassicMac live mute patch"
 
 if [ -n "${CLASSICMAC_PREPARE_ONLY:-}" ]; then
   log "CLASSICMAC_PREPARE_ONLY set: sources prepared in $QEMU_DIR"
@@ -795,8 +809,13 @@ if "$QEMU_PPC_BIN" -machine help 2>&1 | grep -q "^mac99"; then
 else
   die "mac99 machine missing from the ppc build"
 fi
-if "$QEMU_PPC_BIN" -device screamer,help >/dev/null 2>&1; then
-  printf '    OK  screamer audio (ppc)\n'
+SCREAMER_HELP="$("$QEMU_PPC_BIN" -device screamer,help 2>&1 || true)"
+if [ -n "$SCREAMER_HELP" ]; then
+  for property in paced-dma input-dma drift-trim; do
+    printf '%s\n' "$SCREAMER_HELP" | grep -Eq "^ *$property=.*default: on" || \
+      die "screamer property $property missing or not on by default"
+  done
+  printf '    OK  screamer audio (ppc, paced-dma + input-dma + drift-trim)\n'
 else
   die "screamer audio device missing from the ppc build"
 fi
@@ -859,13 +878,22 @@ fi
 "$PYTHON_BIN" "$ATI_DIR/tests/test_radeon_textures.py" "${ATI_TEST_ARGS[@]+"${ATI_TEST_ARGS[@]}"}" \
   --qemu "$QEMU_PPC_BIN" --support "$QEMU_DIR/pc-bios" || die "Radeon 3D texture eviction test failed"
 CPU_HELP="$("$QEMU_PPC_BIN" -device 7400_v2.9-powerpc-cpu,help 2>&1 || true)"
-for property in mmu-contexts fast-fpu x-fast-fpu-mask fast-branch x-fast-branch-mask; do
+for property in mmu-contexts fast-fpu x-fast-fpu-mask fast-branch x-fast-branch-mask os9-idle-sc os9-idle-calls; do
   printf '%s\n' "$CPU_HELP" | grep -q "$property" || \
     die "PowerPC CPU property $property missing from the ppc build"
 done
+printf '%s\n' "$CPU_HELP" | grep -Eq "^ *os9-idle-sc=.*default: on" || \
+  die "PowerPC CPU property os9-idle-sc is not on by default"
 grep -q -- "-ffp-contract=off" "$BUILD_DIR/build.ninja" || \
   die "QEMU was not compiled with -ffp-contract=off"
-printf '    OK  PowerPC MMU contexts, FPU fast paths and branch cache (ppc)\n'
+printf '    OK  PowerPC MMU contexts, FPU fast paths, branch cache and OS 9 idle-sc (ppc)\n'
+for bin in "$QEMU_BIN" "$QEMU_PPC_BIN"; do
+  strings "$bin" | grep "classicmac-mute" >/dev/null || \
+    die "classicmac-mute HMP command missing from $(basename "$bin")"
+  strings "$bin" | grep "CLASSICMAC_RETRO_WEB_PROXY" >/dev/null || \
+    die "SLIRP web proxy redirect missing from $(basename "$bin")"
+done
+printf '    OK  classicmac-mute HMP command and SLIRP web proxy redirect\n'
 if "$QEMU_PPC_BIN" -display help 2>&1 | grep -qx "classicmac"; then
   printf '    OK  ClassicMac display backend listed (ppc)\n'
 else
@@ -937,6 +965,11 @@ if strings "$QEMU_DIR/pc-bios/openbios-ppc" | grep "screamer" >/dev/null; then
 else
   die "pc-bios/openbios-ppc is not the screamer-aware build"
 fi
+for sym in lba-48 altivec data-streams built-in; do
+  strings "$QEMU_DIR/pc-bios/openbios-ppc" | grep "$sym" >/dev/null || \
+    die "pc-bios/openbios-ppc is missing $sym"
+done
+printf '    OK  OpenBIOS LBA48, AltiVec and built-in Ethernet properties\n'
 if strings "$QEMU_DIR/pc-bios/openbios-ppc" | grep "iMac,1" >/dev/null && \
    strings "$QEMU_DIR/pc-bios/openbios-ppc" | grep "nvram-fetch" >/dev/null; then
   printf '    OK  classic Mac OS 8 OpenBIOS profile\n'

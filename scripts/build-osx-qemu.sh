@@ -14,6 +14,9 @@ patches=(
     "$root/osx/classicmac-texture-swap-qemu10.patch"
     "$root/osx/classicmac-texture-eviction-qemu10.patch"
     "$root/osx/classicmac-osx-vga-resize.patch"
+    "$root/osx/ptolemy-screamer-drift-trim-qemu10.patch"
+    "$root/net/ptolemy-slirp-web-redirect.patch"
+    "$root/audio/classicmac-live-mute-qemu10.patch"
 )
 extra_cflags=-O2
 extra_configure_args=()

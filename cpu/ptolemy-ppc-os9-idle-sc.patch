@@ -1,0 +1,219 @@
+From: ClassicMac <classicmac@local>
+Subject: [PATCH] target/ppc: detect Mac OS 9 idle task `sc` loop and yield host CPU
+
+Inspired by dadanobel/ptolemy (https://github.com/dadanobel/ptolemy,
+epicycle/interp.c, GPL-2.0-or-later), adapted for QEMU TCG on macOS, Windows,
+and Linux:
+
+Mac OS 9's PowerPC Nanokernel runs a tight `'idle'` task loop that repeatedly
+executes `sc` with `r0 == 0x2e` (46), `r3 == 12` (`kSIGPGetTemp`), and
+external interrupts enabled (`MSR_EE`). Under TCG without idle detection, an
+idle Mac OS 9 desktop spins at 100% of a host CPU core.
+
+This patch detects that exact instruction sequence via side-effect-free debug
+reads (`cpu_memory_rw_debug`, so no guest ISI exceptions or PTE/TLB mutations
+can ever occur), caches the verified PC + MSR_IR pair for zero-overhead fast
+checks, re-verifies before sleeping, and yields briefly (default 1000 us every
+128 consecutive idle `sc` calls) with the BQL released so host audio/display/
+timer threads run unimpeded and pending interrupts wake immediately.
+
+Disabled automatically under icount/replay/single-step or when interrupts are
+already pending (`cpu_has_work`). Tunable via CPU properties `os9-idle-sc`
+(default on), `os9-idle-calls` (default 128), `os9-idle-sleep-us` (default
+1000), or environment variables `CLASSICMAC_OS9_IDLE_SC=0` / `PT_IDLE_CALLS`.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+ target/ppc/cpu.h         |   7 +++
+ target/ppc/cpu_init.c    |   9 ++++
+ target/ppc/excp_helper.c | 112 +++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 128 insertions(+)
+
+diff --git a/target/ppc/cpu.h b/target/ppc/cpu.h
+--- a/target/ppc/cpu.h
++++ b/target/ppc/cpu.h
+@@ -1563,6 +1563,13 @@ struct ArchCPU {
+     /* RetroBoot branch caches (exec/tb-slot.h, translate.c) */
+     bool fast_branch;
+     uint32_t fast_branch_mask;
++    /* Ptolemy-inspired Mac OS 9 idle task `sc` detection (excp_helper.c) */
++    bool os9_idle_sc;
++    uint32_t os9_idle_calls;
++    uint32_t os9_idle_sleep_us;
++    uint32_t os9_idle_streak;
++    target_ulong os9_idle_pc;
++    bool os9_idle_pc_ir;
+ 
+     /* Those resources are used only during code translation */
+     /* opcode handlers */
+diff --git a/target/ppc/cpu_init.c b/target/ppc/cpu_init.c
+--- a/target/ppc/cpu_init.c
++++ b/target/ppc/cpu_init.c
+@@ -67,6 +67,11 @@ static const Property powerpc_cpu_properties[] = {
+     DEFINE_PROP_BOOL("fast-branch", PowerPCCPU, fast_branch, true),
+     DEFINE_PROP_UINT32("x-fast-branch-mask", PowerPCCPU, fast_branch_mask,
+                        PPC_FAST_BRANCH_ALL),
++    /* Yield host CPU when Mac OS 9's 'idle' task spins on sc (r0=0x2e, r3=12) */
++    DEFINE_PROP_BOOL("os9-idle-sc", PowerPCCPU, os9_idle_sc, true),
++    DEFINE_PROP_UINT32("os9-idle-calls", PowerPCCPU, os9_idle_calls, 128),
++    DEFINE_PROP_UINT32("os9-idle-sleep-us", PowerPCCPU, os9_idle_sleep_us,
++                       1000),
+ };
+ 
+ static inline void vscr_init(CPUPPCState *env, uint32_t val)
+@@ -7268,6 +7274,9 @@ static void ppc_cpu_reset_hold(Object *obj, ResetType type)
+     }
+     env->rb_ras_top = 0;
+ #endif
++    cpu->os9_idle_streak = 0;
++    cpu->os9_idle_pc = 0;
++    cpu->os9_idle_pc_ir = false;
+ 
+     msr = (target_ulong)0;
+     if (!(env->flags & POWERPC_FLAG_PPE42)) {
+diff --git a/target/ppc/excp_helper.c b/target/ppc/excp_helper.c
+--- a/target/ppc/excp_helper.c
++++ b/target/ppc/excp_helper.c
+@@ -20,6 +20,7 @@
+ #include "qemu/osdep.h"
+ #include "qemu/main-loop.h"
+ #include "qemu/log.h"
++#include "exec/icount.h"
+ #include "system/memory.h"
+ #include "system/tcg.h"
+ #include "system/system.h"
+@@ -35,6 +36,110 @@
+ /* Exception processing */
+ #ifndef CONFIG_USER_ONLY
+ 
++static inline uint32_t ppc_os9_rd32_be(const uint8_t *p)
++{
++    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
++           ((uint32_t)p[2] << 8) | p[3];
++}
++
++static bool ppc_match_os9_idle_code(CPUState *cs, target_ulong pc)
++{
++    uint8_t head[8];
++    uint8_t tail[12];
++
++    if (pc < 0xd0) {
++        return false;
++    }
++    if (cpu_memory_rw_debug(cs, pc - 0xd0, head, sizeof(head), false) != 0) {
++        return false;
++    }
++    if (ppc_os9_rd32_be(head) != 0x3e806964u ||
++        ppc_os9_rd32_be(head + 4) != 0x62946c65u) {
++        return false;
++    }
++    if (cpu_memory_rw_debug(cs, pc - 0x0c, tail, sizeof(tail), false) != 0) {
++        return false;
++    }
++    return ppc_os9_rd32_be(tail) == 0x3860000cu &&
++           ppc_os9_rd32_be(tail + 4) == 0x38800001u &&
++           ppc_os9_rd32_be(tail + 8) == 0x3800002eu;
++}
++
++static void ppc_maybe_os9_idle_sc(PowerPCCPU *cpu)
++{
++    static int env_inited;
++    static bool env_disabled;
++    static uint32_t env_calls;
++    CPUPPCState *env = &cpu->env;
++    CPUState *cs = CPU(cpu);
++    uint32_t threshold;
++    bool ir;
++
++    if (!cpu->os9_idle_sc) {
++        return;
++    }
++    if (!env_inited) {
++        const char *en = getenv("CLASSICMAC_OS9_IDLE_SC");
++        const char *calls = getenv("PT_IDLE_CALLS");
++        if (en && strcmp(en, "0") == 0) {
++            env_disabled = true;
++        }
++        if (calls && calls[0] != '\0') {
++            char *end = NULL;
++            unsigned long v = strtoul(calls, &end, 10);
++            if (end && *end == '\0') {
++                if (v == 0) {
++                    env_disabled = true;
++                } else if (v <= UINT32_MAX) {
++                    env_calls = (uint32_t)v;
++                }
++            }
++        }
++        env_inited = 1;
++    }
++    if (env_disabled) {
++        return;
++    }
++    threshold = env_calls ? env_calls : cpu->os9_idle_calls;
++    if (threshold == 0 || cpu->os9_idle_sleep_us == 0) {
++        return;
++    }
++    if (!FIELD_EX64(env->msr, MSR, EE) ||
++        env->gpr[0] != 0x2e || env->gpr[3] != 12) {
++        cpu->os9_idle_streak = 0;
++        return;
++    }
++    ir = FIELD_EX64(env->msr, MSR, IR) != 0;
++    if (env->nip != cpu->os9_idle_pc || ir != cpu->os9_idle_pc_ir) {
++        if (!ppc_match_os9_idle_code(cs, env->nip)) {
++            cpu->os9_idle_streak = 0;
++            return;
++        }
++        cpu->os9_idle_pc = env->nip;
++        cpu->os9_idle_pc_ir = ir;
++    }
++    cpu->os9_idle_streak++;
++    if (cpu->os9_idle_streak < threshold) {
++        return;
++    }
++    cpu->os9_idle_streak = 0;
++    if (!ppc_match_os9_idle_code(cs, env->nip)) {
++        cpu->os9_idle_pc = 0;
++        return;
++    }
++    if (icount_enabled() || cs->singlestep_enabled || cs->stop || cs->halted ||
++        qatomic_read(&cs->exit_request) || cpu_has_work(cs)) {
++        return;
++    }
++    if (bql_locked()) {
++        bql_unlock();
++        g_usleep(cpu->os9_idle_sleep_us);
++        bql_lock();
++    } else {
++        g_usleep(cpu->os9_idle_sleep_us);
++    }
++}
++
+ static const char *powerpc_excp_name(int excp)
+ {
+     switch (excp) {
+@@ -618,6 +715,7 @@ static void powerpc_excp_6xx(PowerPCCPU *cpu, int excp)
+         break;
+     case POWERPC_EXCP_SYSCALL:   /* System call exception                    */
+         dump_syscall(env);
++        ppc_maybe_os9_idle_sc(cpu);
+ 
+         /*
+          * We need to correct the NIP which in this case is supposed
+@@ -770,6 +869,7 @@ static void powerpc_excp_7xx(PowerPCCPU *cpu, int excp)
+             dump_hcall(env);
+         } else {
+             dump_syscall(env);
++            ppc_maybe_os9_idle_sc(cpu);
+         }
+ 
+         /*
+@@ -924,6 +1024,7 @@ static void powerpc_excp_74xx(PowerPCCPU *cpu, int excp)
+             dump_hcall(env);
+         } else {
+             dump_syscall(env);
++            ppc_maybe_os9_idle_sc(cpu);
+         }
+ 
+         /*

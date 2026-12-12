@@ -84,8 +84,9 @@ struct DriverGlobal {
 	 * of depth modes (B&W through millions) instead of just 8/15/32. */
 	Boolean				lowDepthAvail;
 
-	/* Hardware cursor state. The image is converted by VideoServicesLib to
-	 * a 16x16 non-premultiplied ARGB sprite, then sent through QEXT for host
+	/* Hardware cursor state. VideoServicesLib converts classic cursors into
+	 * color-encoded 32-bit pixels + ColorTable entries, which we resolve to a
+	 * 16x16 non-premultiplied ARGB sprite and upload through QEXT for host
 	 * composition so cursor movement no longer dirties the framebuffer. */
 	Boolean				hardwareCursorAvail;
 	Boolean				gammaLUTAvail;
@@ -94,6 +95,8 @@ struct DriverGlobal {
 	SInt32				cursorX;
 	SInt32				cursorY;
 	UInt32				cursorPixels[16 * 16];
+	UInt32				cursorEncodings[256];
+	UInt8				cursorColorMap[8 + 256 * 8];
 	UInt32				numBaseModes;		/* modes before the dynamic pair */
 	UInt32				lastReqSerial;		/* last serial we acted upon */
 	UInt32				pendingReqSerial;	/* serial being debounced */

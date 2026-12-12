@@ -1,0 +1,158 @@
+From: ClassicMac <classicmac@local>
+Subject: [PATCH] audio: add classicmac-mute HMP command for live host audio mute (QEMU 10)
+
+Adds an HMP command `classicmac-mute [on|off|toggle]` for the PowerPC Mac OS X
+(QEMU 10) engine, silencing host audio output right before `hw->clip` in
+`audio_pcm_hw_clip_out` (and in the non-mixeng fallback path of `AUD_write`)
+without detaching or stalling any guest sound device.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+ audio/audio-hmp-cmds.c | 34 ++++++++++++++++++++++++++++++++++
+ audio/audio.c          | 31 +++++++++++++++++++++++++++++++
+ audio/audio_int.h      |  3 +++
+ hmp-commands.hx        | 15 +++++++++++++++
+ include/monitor/hmp.h  |  1 +
+ 5 files changed, 84 insertions(+)
+
+diff --git a/audio/audio-hmp-cmds.c b/audio/audio-hmp-cmds.c
+--- a/audio/audio-hmp-cmds.c
++++ b/audio/audio-hmp-cmds.c
+@@ -23,6 +23,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
+ #include "audio/audio.h"
++#include "audio_int.h"
+ #include "monitor/hmp.h"
+ #include "monitor/monitor.h"
+@@ -85,3 +86,30 @@ void hmp_wavcapture(Monitor *mon, const QDict *qdict)
+     }
+     QLIST_INSERT_HEAD (&capture_head, s, entries);
+ }
++
++void hmp_classicmac_mute(Monitor *mon, const QDict *qdict)
++{
++    const char *state = qdict_get_try_str(qdict, "state");
++
++    if (!state || !state[0]) {
++        monitor_printf(mon, "audio muted: %s\n",
++                       classicmac_audio_is_muted() ? "on" : "off");
++        return;
++    }
++
++    if (!strcmp(state, "on") || !strcmp(state, "1") ||
++        !strcmp(state, "true")) {
++        classicmac_audio_set_muted(true);
++    } else if (!strcmp(state, "off") || !strcmp(state, "0") ||
++               !strcmp(state, "false")) {
++        classicmac_audio_set_muted(false);
++    } else if (!strcmp(state, "toggle")) {
++        classicmac_audio_set_muted(!classicmac_audio_is_muted());
++    } else {
++        monitor_printf(mon, "usage: classicmac-mute [on|off|toggle]\n");
++        return;
++    }
++
++    monitor_printf(mon, "audio muted: %s\n",
++                   classicmac_audio_is_muted() ? "on" : "off");
++}
+diff --git a/audio/audio.c b/audio/audio.c
+--- a/audio/audio.c
++++ b/audio/audio.c
+@@ -655,6 +655,18 @@ static size_t audio_pcm_hw_get_free(HWVoiceOut *hw)
+             INT_MAX) / hw->info.bytes_per_frame;
+ }
+ 
++static bool classicmac_audio_muted;
++
++bool classicmac_audio_is_muted(void)
++{
++    return qatomic_read(&classicmac_audio_muted);
++}
++
++void classicmac_audio_set_muted(bool muted)
++{
++    qatomic_set(&classicmac_audio_muted, muted);
++}
++
+ static void audio_pcm_hw_clip_out(HWVoiceOut *hw, void *pcm_buf, size_t len)
+ {
+     size_t clipped = 0;
+@@ -666,6 +678,9 @@ static void audio_pcm_hw_clip_out(HWVoiceOut *hw, void *pcm_buf, size_t len)
+         size_t samples_till_end_of_buf = hw->mix_buf.size - pos;
+         size_t samples_to_clip = MIN(len, samples_till_end_of_buf);
+ 
++        if (classicmac_audio_is_muted()) {
++            mixeng_clear(src, samples_to_clip);
++        }
+         hw->clip(dst, src, samples_to_clip);
+ 
+         pos = (pos + samples_to_clip) % hw->mix_buf.size;
+@@ -877,6 +892,20 @@ size_t AUD_write(SWVoiceOut *sw, void *buf, size_t size)
+     if (audio_get_pdo_out(hw->s->dev)->mixing_engine) {
+         return audio_pcm_sw_write(sw, buf, size);
+     } else {
++        if (classicmac_audio_is_muted()) {
++            uint8_t silence[4096];
++            size_t done = 0;
++            memset(silence, sw->info.is_signed ? 0 : 0x80, sizeof(silence));
++            while (done < size) {
++                size_t chunk = MIN(size - done, sizeof(silence));
++                size_t wrote = hw->pcm_ops->write(hw, silence, chunk);
++                done += wrote;
++                if (wrote < chunk) {
++                    break;
++                }
++            }
++            return done;
++        }
+         return hw->pcm_ops->write(hw, buf, size);
+     }
+ }
+diff --git a/audio/audio_int.h b/audio/audio_int.h
+--- a/audio/audio_int.h
++++ b/audio/audio_int.h
+@@ -269,4 +269,7 @@ void audio_create_pdos(Audiodev *dev);
+ AudiodevPerDirectionOptions *audio_get_pdo_in(Audiodev *dev);
+ AudiodevPerDirectionOptions *audio_get_pdo_out(Audiodev *dev);
+ 
++bool classicmac_audio_is_muted(void);
++void classicmac_audio_set_muted(bool muted);
++
+ #endif /* QEMU_AUDIO_INT_H */
+diff --git a/hmp-commands.hx b/hmp-commands.hx
+--- a/hmp-commands.hx
++++ b/hmp-commands.hx
+@@ -799,6 +799,20 @@ SRST
+ 
+ ERST
+ 
++    {
++        .name       = "classicmac-mute",
++        .args_type  = "state:s?",
++        .params     = "[on|off|toggle]",
++        .help       = "mute or unmute host audio output without disconnecting guest audio",
++        .cmd        = hmp_classicmac_mute,
++    },
++
++SRST
++``classicmac-mute`` [*on*\|*off*\|*toggle*]
++  Mute or unmute host audio output without detaching guest sound hardware.
++  With no argument, prints the current mute state.
++ERST
++
+     {
+         .name       = "memsave",
+         .args_type  = "val:l,size:i,filename:s",
+diff --git a/include/monitor/hmp.h b/include/monitor/hmp.h
+--- a/include/monitor/hmp.h
++++ b/include/monitor/hmp.h
+@@ -160,6 +160,7 @@ void hmp_pcie_aer_inject_error(Monitor *mon, const QDict *qdict);
+ void hmp_info_capture(Monitor *mon, const QDict *qdict);
+ void hmp_stopcapture(Monitor *mon, const QDict *qdict);
+ void hmp_wavcapture(Monitor *mon, const QDict *qdict);
++void hmp_classicmac_mute(Monitor *mon, const QDict *qdict);
+ void hmp_trace_event(Monitor *mon, const QDict *qdict);
+ void hmp_trace_file(Monitor *mon, const QDict *qdict);
+ void hmp_info_trace_events(Monitor *mon, const QDict *qdict);

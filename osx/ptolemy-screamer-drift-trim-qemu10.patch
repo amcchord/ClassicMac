@@ -1,0 +1,179 @@
+From: ClassicMac <classicmac@local>
+Subject: [PATCH] screamer (qemu-osx): host-DAC clock-drift EMA trim
+
+Inspired by dadanobel/ptolemy (https://github.com/dadanobel/ptolemy,
+src/audio.c, GPL-2.0-or-later), adapted for ClassicMac's PowerPC Mac OS X
+(QEMU 10) Screamer device:
+
+Tracks an exponential moving average of queued output frames vs the configured
+host pre-roll target (`lead_ms`) and trims host playback consumption by up to
++/-500 ppm (at most one 4-byte stereo frame skipped or repeated per host
+callback). Guest DMA timing, frame counter, descriptor completion, and IRQ
+cadence stay bit-exact. Controlled by property `drift-trim` (default on).
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+ hw/audio/screamer.c         | 69 +++++++++++++++++++++++++++++++++++++++++++--
+ include/hw/audio/screamer.h |  6 ++++
+ 2 files changed, 72 insertions(+), 3 deletions(-)
+
+diff --git a/hw/audio/screamer.c b/hw/audio/screamer.c
+--- a/hw/audio/screamer.c
++++ b/hw/audio/screamer.c
+@@ -288,9 +288,11 @@ static bool screamer_make_room(ScreamerState *s, uint32_t len)
+     return s->bpos + len <= SCREAMER_BUFFER_SIZE;
+ }
+ 
+-/* Hand queued audio to the host, applying a volume change where it was made. */
+-static void screamer_host_write(ScreamerState *s, int avail)
++/* Hand queued audio to the host, applying a volume change where it was made.
++ * Returns the number of bytes actually handed to the host backend. */
++static uint32_t screamer_host_write(ScreamerState *s, int avail)
+ {
++    uint32_t written = 0;
+     while (avail > 0 && s->ppos < s->bpos) {
+         uint32_t end = s->bpos;
+         int len;
+@@ -309,12 +311,27 @@ static void screamer_host_write(ScreamerState *s, int avail)
+         }
+         s->ppos += len;
+         avail -= len;
++        written += len;
+     }
+     if (s->vol_pending && s->ppos >= s->vol_pos) {
+         s->vol_pending = false;
+         screamer_update_volume(s);
+     }
++    if (s->drift_trim && s->paced_dma && s->host_started &&
++        s->trim_ppm != 0 && written >= 4) {
++        s->trim_acc += (int64_t)(written / 4) * s->trim_ppm;
++        if (s->trim_acc >= 1000000 && !s->vol_pending &&
++            s->bpos - s->ppos >= 8) {
++            s->ppos += 4;
++            s->trim_acc -= 1000000;
++        } else if (s->trim_acc <= -1000000 && s->ppos >= 4 &&
++                   (!s->vol_pending || s->ppos > s->vol_pos)) {
++            s->ppos -= 4;
++            s->trim_acc += 1000000;
++        }
++    }
+     s->last_audio_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    return written;
+ }
+ 
+ static void screamer_dma_done(void *opaque)
+@@ -601,12 +618,18 @@ static void screamerspk_callback(void *opaque, int avail)
+                              MAX(s->host_lead_max_ms, s->host_lead_ms));
+             s->host_started = false;            /* pre-roll the larger lead */
+             s->preroll_ns = now;
++            s->level_ema_q4 = 0;
++            s->trim_ppm = 0;
++            s->trim_acc = 0;
+             trace_screamer_underrun(s->underruns, s->lead_ms, queued);
+         }
+         if (!queued) {
+             if (!s->dma_pending &&
+                 now - s->dma_ns > (int64_t)s->resync_ms * SCALE_MS) {
+                 s->host_started = false;        /* stream ended */
++                s->level_ema_q4 = 0;
++                s->trim_ppm = 0;
++                s->trim_acc = 0;
+             }
+         } else if (s->host_started ||
+                    queued >= s->lead_ms * screamer_bytes_per_ms(s) ||
+@@ -614,16 +637,34 @@ static void screamerspk_callback(void *opaque, int avail)
+                     (!s->host_lead_strict ||
+                      now - s->preroll_ns >= (int64_t)s->lead_ms * SCALE_MS))) {
+-            uint32_t before = s->ppos;
++            uint32_t written;
+ 
+             if (!s->host_started) {
+                 s->host_started = true;
+                 s->host_t0_ns = now;
+                 s->host_frames = 0;
+                 s->preroll_ns = 0;
++                s->level_ema_q4 = 0;
++                s->trim_ppm = 0;
++                s->trim_acc = 0;
+             }
+-            screamer_host_write(s, avail);
+-            s->host_frames += (s->ppos - before) / 4;
+-            trace_screamer_host(avail, queued, s->ppos - before);
++            if (s->drift_trim && s->dma_pending) {
++                uint32_t target = (uint32_t)muldiv64(s->lead_ms, s->rate, 1000);
++                uint32_t queued_frames = queued / 4;
++                int32_t err, trim;
++
++                target = CLAMP(target, 256u, SCREAMER_BUFFER_SIZE / 8);
++                if (!s->level_ema_q4) {
++                    s->level_ema_q4 = (int32_t)(target << 4);
++                }
++                s->level_ema_q4 +=
++                    ((int32_t)(queued_frames << 4) - s->level_ema_q4) / 64;
++                err = (s->level_ema_q4 >> 4) - (int32_t)target;
++                trim = 2 * err;
++                s->trim_ppm = CLAMP(trim, -500, 500);
++            }
++            written = screamer_host_write(s, avail);
++            s->host_frames += written / 4;
++            trace_screamer_host(avail, queued, written);
+             return;
+         } else {
+             return;                             /* pre-roll */
+@@ -714,6 +755,9 @@ static void screamer_reset(DeviceState *dev)
+     s->lead_ms = s->host_lead_ms;
+     s->underrun_ns = 0;
+     s->dma_ns = 0;
++    s->level_ema_q4 = 0;
++    s->trim_ppm = 0;
++    s->trim_acc = 0;
+     if (s->dma_pending) {
+         s->dma_pending->processing = false;
+         timer_del(s->dma_timer);
+@@ -748,6 +792,8 @@ static void screamer_realizefn(DeviceState *dev, Error **errp)
+ 
+ static void screamer_control_write(ScreamerState *s, uint32_t val)
+ {
++    uint32_t old_rate = s->rate;
++
+     SCREAMER_DPRINTF("%s: val %" PRId32 "\n", __func__, val);
+ 
+     /* Basic rate selection */
+@@ -778,6 +824,13 @@ static void screamer_control_write(ScreamerState *s, uint32_t val)
+         break;
+     }
+ 
++    if (s->rate != old_rate) {
++        s->host_started = false;
++        s->level_ema_q4 = 0;
++        s->trim_ppm = 0;
++        s->trim_acc = 0;
++    }
++
+     SCREAMER_DPRINTF("basic rate: %d\n", s->rate);
+     screamer_update_settings(s);
+ 
+@@ -957,6 +1010,7 @@ static const Property screamer_properties[] = {
+     DEFINE_PROP_UINT32("host-lead-ms", ScreamerState, host_lead_ms, 40),
+     DEFINE_PROP_UINT32("host-lead-max-ms", ScreamerState, host_lead_max_ms, 120),
+     DEFINE_PROP_BOOL("host-lead-strict", ScreamerState, host_lead_strict, false),
++    DEFINE_PROP_BOOL("drift-trim", ScreamerState, drift_trim, true),
+ };
+ 
+ static void screamer_class_init(ObjectClass *oc, void *data)
+diff --git a/include/hw/audio/screamer.h b/include/hw/audio/screamer.h
+--- a/include/hw/audio/screamer.h
++++ b/include/hw/audio/screamer.h
+@@ -89,6 +89,12 @@ struct ScreamerState {
+     bool host_lead_strict;      /* property host-lead-strict: an idle DMA waits too */
+     int64_t preroll_ns;         /* the current pre-roll began (0: none) */
+ 
++    /* Ptolemy-inspired host-DAC clock-drift EMA trim */
++    bool drift_trim;            /* property drift-trim */
++    int32_t level_ema_q4;       /* EMA of queued frames (Q28.4) */
++    int32_t trim_ppm;           /* host consume trim (-500..+500 ppm) */
++    int64_t trim_acc;           /* fractional frame accumulator (1e6 = 1 frame) */
++
+     uint32_t idle_stop_ms;      /* stop the host stream after this long */
+     bool voice_active;
+     int64_t last_audio_ns;      /* last guest output (QEMU_CLOCK_VIRTUAL) */

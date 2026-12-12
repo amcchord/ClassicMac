@@ -1,0 +1,379 @@
+From: ClassicMac <classicmac@local>
+Subject: [PATCH] net/slirp: transparent HTTP port-80 and legacy proxy redirect
+
+Inspired by dadanobel/ptolemy's transparent HTTP proxy gateway
+(https://github.com/dadanobel/ptolemy, src/net_user.c, GPL-2.0-or-later),
+adapted for QEMU's libslirp backend with RFC 1624 incremental checksum updates
+so it works uniformly across macOS, Windows, and Linux without per-request
+process forks.
+
+Activated only when CLASSICMAC_RETRO_WEB_PROXY=1 is set in the environment:
+  - When CLASSICMAC_RETRO_WEB_PROXY_PORT=<1..65535> is also set, rewrites both
+    outbound non-private IPv4 TCP port-80 packets and explicit 10.0.2.5:8080
+    packets to SLIRP's vhost loopback alias (cfg.vhost, default 10.0.2.2) at
+    that port, and rewrites matching inbound packets back to the original
+    destination IP and port.
+  - When CLASSICMAC_RETRO_WEB_PROXY_PORT is unset, falls back to redirecting
+    outbound non-private IPv4 TCP port-80 packets to 10.0.2.5:8080.
+  - Private/special IPv4 ranges (0/8, 10/8, 100.64/10, 127/8, 169.254/16,
+    172.16/12, 192.168/16, >=224.0.0.0) and port 443 / non-HTTP traffic are
+    left untouched.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+ net/slirp.c | 256 ++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 256 insertions(+)
+
+diff --git a/net/slirp.c b/net/slirp.c
+--- a/net/slirp.c
++++ b/net/slirp.c
+@@ -86,6 +86,16 @@ struct GuestFwd {
+     Slirp *slirp;
+ };
+ 
++#define SLIRP_RETRO_WEB_NAT_SLOTS 256
++
++typedef struct SlirpRetroWebEntry {
++    uint32_t guest_ip;      /* host byte order */
++    uint32_t orig_dst_ip;   /* host byte order */
++    uint16_t guest_port;    /* host byte order */
++    uint16_t orig_dst_port; /* host byte order */
++    uint32_t seq;           /* 0 = unused, monotonic LRU counter */
++} SlirpRetroWebEntry;
++
+ typedef struct SlirpState {
+     NetClientState nc;
+     QTAILQ_ENTRY(SlirpState) entry;
+@@ -96,6 +106,14 @@ typedef struct SlirpState {
+     gchar *smb_dir;
+ #endif
+     GSList *fwd;
++    bool retro_web_enabled;
++    bool retro_web_rewrite_legacy;
++    uint32_t retro_web_target_ip;
++    uint16_t retro_web_target_port;
++    uint32_t retro_web_legacy_ip;
++    uint16_t retro_web_legacy_port;
++    uint32_t retro_web_seq;
++    SlirpRetroWebEntry retro_web_nat[SLIRP_RETRO_WEB_NAT_SLOTS];
+ } SlirpState;
+ 
+ static struct slirp_config_str *slirp_configs;
+@@ -113,12 +131,257 @@ static void slirp_smb_cleanup(SlirpState *s);
+ static inline void slirp_smb_cleanup(SlirpState *s) { }
+ #endif
+ 
++static inline uint16_t slirp_rd16_be(const uint8_t *p)
++{
++    return ((uint16_t)p[0] << 8) | p[1];
++}
++
++static inline void slirp_wr16_be(uint8_t *p, uint16_t v)
++{
++    p[0] = (uint8_t)(v >> 8);
++    p[1] = (uint8_t)v;
++}
++
++static inline uint32_t slirp_rd32_be(const uint8_t *p)
++{
++    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
++           ((uint32_t)p[2] << 8) | p[3];
++}
++
++static inline void slirp_wr32_be(uint8_t *p, uint32_t v)
++{
++    p[0] = (uint8_t)(v >> 24);
++    p[1] = (uint8_t)(v >> 16);
++    p[2] = (uint8_t)(v >> 8);
++    p[3] = (uint8_t)v;
++}
++
++/* RFC 1624 Eq. 3 incremental 16-bit one's-complement checksum update */
++static uint16_t slirp_csum_update16(uint16_t old_csum,
++                                    uint16_t old_val,
++                                    uint16_t new_val)
++{
++    uint32_t sum = (uint16_t)(~old_csum) + (uint16_t)(~old_val) + new_val;
++    sum = (sum & 0xffffu) + (sum >> 16);
++    sum = (sum & 0xffffu) + (sum >> 16);
++    return (uint16_t)(~sum);
++}
++
++static uint16_t slirp_csum_update32(uint16_t old_csum,
++                                    uint32_t old_val,
++                                    uint32_t new_val)
++{
++    uint16_t c = slirp_csum_update16(old_csum, (uint16_t)(old_val >> 16),
++                                     (uint16_t)(new_val >> 16));
++    return slirp_csum_update16(c, (uint16_t)(old_val & 0xffffu),
++                               (uint16_t)(new_val & 0xffffu));
++}
++
++static bool slirp_retro_web_is_excluded_ipv4(const SlirpState *s, uint32_t ip)
++{
++    if ((ip & 0xff000000u) == 0x00000000u || /* 0.0.0.0/8 */
++        (ip & 0xff000000u) == 0x0a000000u || /* 10.0.0.0/8 */
++        (ip & 0xffc00000u) == 0x64400000u || /* 100.64.0.0/10 (RFC 6598 CGNAT) */
++        (ip & 0xff000000u) == 0x7f000000u || /* 127.0.0.0/8 */
++        (ip & 0xffff0000u) == 0xa9fe0000u || /* 169.254.0.0/16 */
++        (ip & 0xfff00000u) == 0xac100000u || /* 172.16.0.0/12 */
++        (ip & 0xffff0000u) == 0xc0a80000u || /* 192.168.0.0/16 */
++        ip >= 0xe0000000u ||                 /* multicast/reserved/broadcast */
++        ip == s->retro_web_target_ip) {
++        return true;
++    }
++    return false;
++}
++
++static uint32_t slirp_retro_web_next_seq(SlirpState *s)
++{
++    s->retro_web_seq++;
++    if (s->retro_web_seq == 0) {
++        s->retro_web_seq = 1;
++    }
++    return s->retro_web_seq;
++}
++
++static void slirp_retro_web_invalidate(SlirpState *s, uint32_t guest_ip,
++                                       uint16_t guest_port)
++{
++    size_t i;
++
++    for (i = 0; i < SLIRP_RETRO_WEB_NAT_SLOTS; i++) {
++        SlirpRetroWebEntry *e = &s->retro_web_nat[i];
++        if (e->seq != 0 && e->guest_ip == guest_ip &&
++            e->guest_port == guest_port) {
++            e->seq = 0;
++        }
++    }
++}
++
++static void slirp_retro_web_record(SlirpState *s, uint32_t guest_ip,
++                                   uint16_t guest_port, uint32_t orig_dst_ip,
++                                   uint16_t orig_dst_port)
++{
++    size_t i, victim = 0;
++    uint32_t oldest_seq = UINT32_MAX;
++
++    for (i = 0; i < SLIRP_RETRO_WEB_NAT_SLOTS; i++) {
++        SlirpRetroWebEntry *e = &s->retro_web_nat[i];
++        if (e->seq != 0 && e->guest_ip == guest_ip &&
++            e->guest_port == guest_port) {
++            e->orig_dst_ip = orig_dst_ip;
++            e->orig_dst_port = orig_dst_port;
++            e->seq = slirp_retro_web_next_seq(s);
++            return;
++        }
++        if (e->seq == 0) {
++            victim = i;
++            oldest_seq = 0;
++        } else if (oldest_seq != 0 && e->seq < oldest_seq) {
++            oldest_seq = e->seq;
++            victim = i;
++        }
++    }
++
++    s->retro_web_nat[victim].guest_ip = guest_ip;
++    s->retro_web_nat[victim].guest_port = guest_port;
++    s->retro_web_nat[victim].orig_dst_ip = orig_dst_ip;
++    s->retro_web_nat[victim].orig_dst_port = orig_dst_port;
++    s->retro_web_nat[victim].seq = slirp_retro_web_next_seq(s);
++}
++
++static SlirpRetroWebEntry *slirp_retro_web_lookup(SlirpState *s,
++                                                  uint32_t guest_ip,
++                                                  uint16_t guest_port)
++{
++    size_t i;
++
++    for (i = 0; i < SLIRP_RETRO_WEB_NAT_SLOTS; i++) {
++        SlirpRetroWebEntry *e = &s->retro_web_nat[i];
++        if (e->seq != 0 && e->guest_ip == guest_ip &&
++            e->guest_port == guest_port) {
++            e->seq = slirp_retro_web_next_seq(s);
++            return e;
++        }
++    }
++    return NULL;
++}
++
++static void slirp_retro_web_init(SlirpState *s, struct in_addr vhost)
++{
++    const char *en = getenv("CLASSICMAC_RETRO_WEB_PROXY");
++    const char *port_str;
++
++    s->retro_web_enabled = (en != NULL && strcmp(en, "1") == 0);
++    if (!s->retro_web_enabled) {
++        return;
++    }
++
++    s->retro_web_legacy_ip = 0x0a000205u; /* 10.0.2.5 */
++    s->retro_web_legacy_port = 8080;
++    s->retro_web_target_ip = s->retro_web_legacy_ip;
++    s->retro_web_target_port = s->retro_web_legacy_port;
++    s->retro_web_rewrite_legacy = false;
++
++    port_str = getenv("CLASSICMAC_RETRO_WEB_PROXY_PORT");
++    if (port_str && port_str[0] != '\0') {
++        char *end = NULL;
++        unsigned long port = strtoul(port_str, &end, 10);
++        if (end && *end == '\0' && port >= 1 && port <= 65535 &&
++            vhost.s_addr != 0) {
++            s->retro_web_target_ip = ntohl(vhost.s_addr);
++            s->retro_web_target_port = (uint16_t)port;
++            s->retro_web_rewrite_legacy = true;
++        }
++    }
++}
++
++static bool slirp_retro_web_parse_tcp(const uint8_t *frame, size_t len,
++                                      size_t *ihl_out)
++{
++    const uint8_t *ip;
++    size_t ihl, total_len;
++
++    if (len < 14 + 20 + 20 || slirp_rd16_be(frame + 12) != 0x0800) {
++        return false;
++    }
++    ip = frame + 14;
++    if ((ip[0] >> 4) != 4) {
++        return false;
++    }
++    ihl = (size_t)(ip[0] & 0x0f) * 4;
++    if (ihl < 20 || 14 + ihl + 20 > len) {
++        return false;
++    }
++    total_len = slirp_rd16_be(ip + 2);
++    if (total_len < ihl + 20 || 14 + total_len > len) {
++        return false;
++    }
++    if (ip[9] != 6 || (slirp_rd16_be(ip + 6) & 0x3fffu) != 0) {
++        return false;
++    }
++    *ihl_out = ihl;
++    return true;
++}
++
++static void slirp_retro_web_rewrite_packet(uint8_t *frame, size_t ihl,
++                                           bool outbound,
++                                           uint32_t old_ip, uint32_t new_ip,
++                                           uint16_t old_port, uint16_t new_port)
++{
++    uint8_t *ip = frame + 14;
++    uint8_t *tcp = ip + ihl;
++    uint16_t ip_csum = slirp_rd16_be(ip + 10);
++    uint16_t tcp_csum = slirp_rd16_be(tcp + 16);
++
++    if (outbound) {
++        slirp_wr32_be(ip + 16, new_ip);
++        slirp_wr16_be(tcp + 2, new_port);
++    } else {
++        slirp_wr32_be(ip + 12, new_ip);
++        slirp_wr16_be(tcp + 0, new_port);
++    }
++
++    ip_csum = slirp_csum_update32(ip_csum, old_ip, new_ip);
++    slirp_wr16_be(ip + 10, ip_csum);
++
++    tcp_csum = slirp_csum_update32(tcp_csum, old_ip, new_ip);
++    tcp_csum = slirp_csum_update16(tcp_csum, old_port, new_port);
++    slirp_wr16_be(tcp + 16, tcp_csum);
++}
++
+ static ssize_t net_slirp_send_packet(const void *pkt, size_t pkt_len,
+                                      void *opaque)
+ {
+     SlirpState *s = opaque;
+     uint8_t min_pkt[ETH_ZLEN];
+     size_t min_pktsz = sizeof(min_pkt);
++    uint8_t rw_stack[2048];
++    uint8_t *rw_heap = NULL;
++    size_t ihl;
++
++    if (s->retro_web_enabled &&
++        slirp_retro_web_parse_tcp(pkt, pkt_len, &ihl)) {
++        const uint8_t *frame = pkt;
++        const uint8_t *ip = frame + 14;
++        const uint8_t *tcp = ip + ihl;
++        uint32_t src_ip = slirp_rd32_be(ip + 12);
++        uint32_t dst_ip = slirp_rd32_be(ip + 16);
++        uint16_t sport = slirp_rd16_be(tcp + 0);
++        uint16_t dport = slirp_rd16_be(tcp + 2);
++
++        if (src_ip == s->retro_web_target_ip &&
++            sport == s->retro_web_target_port) {
++            SlirpRetroWebEntry *e = slirp_retro_web_lookup(s, dst_ip, dport);
++            if (e) {
++                uint8_t *copy = pkt_len <= sizeof(rw_stack) ? rw_stack :
++                                (rw_heap = g_malloc(pkt_len));
++                memcpy(copy, pkt, pkt_len);
++                slirp_retro_web_rewrite_packet(copy, ihl, false,
++                                               src_ip, e->orig_dst_ip,
++                                               sport, e->orig_dst_port);
++                pkt = copy;
++            }
++        }
++    }
+ 
+     if (net_peer_needs_padding(&s->nc)) {
+         if (eth_pad_short_frame(min_pkt, &min_pktsz, pkt, pkt_len)) {
+@@ -127,13 +368,50 @@ static ssize_t net_slirp_send_packet(const void *pkt, size_t pkt_len,
+         }
+     }
+ 
+-    return qemu_send_packet(&s->nc, pkt, pkt_len);
++    {
++        ssize_t ret = qemu_send_packet(&s->nc, pkt, pkt_len);
++        g_free(rw_heap);
++        return ret;
++    }
+ }
+ 
+ static ssize_t net_slirp_receive(NetClientState *nc, const uint8_t *buf, size_t size)
+ {
+     SlirpState *s = DO_UPCAST(SlirpState, nc, nc);
++    size_t ihl;
+ 
++    if (s->retro_web_enabled &&
++        slirp_retro_web_parse_tcp(buf, size, &ihl)) {
++        const uint8_t *ip = buf + 14;
++        const uint8_t *tcp = ip + ihl;
++        uint32_t src_ip = slirp_rd32_be(ip + 12);
++        uint32_t dst_ip = slirp_rd32_be(ip + 16);
++        uint16_t sport = slirp_rd16_be(tcp + 0);
++        uint16_t dport = slirp_rd16_be(tcp + 2);
++
++        if (dst_ip == s->retro_web_target_ip &&
++            dport == s->retro_web_target_port) {
++            slirp_retro_web_invalidate(s, src_ip, sport);
++        } else if ((dport == 80 && !slirp_retro_web_is_excluded_ipv4(s, dst_ip)) ||
++                   (s->retro_web_rewrite_legacy &&
++                    dst_ip == s->retro_web_legacy_ip &&
++                    dport == s->retro_web_legacy_port)) {
++            uint8_t rw_stack[2048];
++            uint8_t *rw_heap = NULL;
++            uint8_t *copy = size <= sizeof(rw_stack) ? rw_stack :
++                            (rw_heap = g_malloc(size));
++
++            slirp_retro_web_record(s, src_ip, sport, dst_ip, dport);
++            memcpy(copy, buf, size);
++            slirp_retro_web_rewrite_packet(copy, ihl, true,
++                                           dst_ip, s->retro_web_target_ip,
++                                           dport, s->retro_web_target_port);
++            slirp_input(s->slirp, copy, size);
++            g_free(rw_heap);
++            return size;
++        }
++    }
++
+     slirp_input(s->slirp, buf, size);
+ 
+     return size;
+@@ -663,6 +940,7 @@ static int net_slirp_init(NetClientState *peer, const char *model,
+     cfg.vdnssearch = dnssearch;
+     cfg.vdomainname = vdomainname;
+     s->slirp = slirp_new(&cfg, &slirp_cb, s);
++    slirp_retro_web_init(s, host);
+     QTAILQ_INSERT_TAIL(&slirp_stacks, s, entry);
+ 
+     /*
