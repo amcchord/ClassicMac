@@ -13,9 +13,11 @@
 #include "web_proxy.h"
 #include <QDirIterator>
 #include <QElapsedTimer>
+#include <QNetworkProxy>
 #include <QRegularExpression>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <type_traits>
 #include <zlib.h>
 using namespace Platinum;
@@ -2043,6 +2045,7 @@ int selfTest(const QString &fixtures, const QString &output) {
       {
         auto sendRawHttp = [](quint16 port, const QByteArray &reqBytes) -> QByteArray {
           QTcpSocket sock;
+          sock.setProxy(QNetworkProxy::NoProxy);
           QByteArray resp;
           QEventLoop loop;
           QTimer deadline;
@@ -2058,14 +2061,17 @@ int selfTest(const QString &fixtures, const QString &output) {
             loop.quit();
           });
           QObject::connect(&sock, &QAbstractSocket::errorOccurred, &loop,
-                           [&](QAbstractSocket::SocketError) {
+                           [&](QAbstractSocket::SocketError err) {
                              resp.append(sock.readAll());
+                             if (err == QAbstractSocket::RemoteHostClosedError)
+                               return;
                              loop.quit();
                            });
           QObject::connect(&deadline, &QTimer::timeout, &loop, &QEventLoop::quit);
-          deadline.start(3000);
+          deadline.start(5000);
           sock.connectToHost(QHostAddress::LocalHost, port);
           loop.exec();
+          resp.append(sock.readAll());
           return resp;
         };
 
@@ -2093,15 +2099,22 @@ int selfTest(const QString &fixtures, const QString &output) {
 
         // End-to-end mock upstream roundtrip (test-only loopback flag)
         QTcpServer mockUpstream;
+        mockUpstream.setProxy(QNetworkProxy::NoProxy);
         require(mockUpstream.listen(QHostAddress::LocalHost, 0),
                 "Mock upstream server failed to listen");
         QObject::connect(&mockUpstream, &QTcpServer::newConnection, &mockUpstream, [&] {
           while (auto *s = mockUpstream.nextPendingConnection()) {
-            QObject::connect(s, &QTcpSocket::readyRead, s, [s] {
-              const QByteArray req = s->readAll();
-              if (!req.contains("\r\n\r\n"))
+            auto reqBuf = std::make_shared<QByteArray>();
+            auto replied = std::make_shared<bool>(false);
+            QObject::connect(s, &QTcpSocket::disconnected, s, &QObject::deleteLater);
+            QObject::connect(s, &QTcpSocket::readyRead, s, [s, reqBuf, replied] {
+              if (*replied)
                 return;
-              if (req.contains("/badgzip")) {
+              reqBuf->append(s->readAll());
+              if (!reqBuf->contains("\r\n\r\n"))
+                return;
+              *replied = true;
+              if (reqBuf->contains("/badgzip")) {
                 const QByteArray garbage("not-valid-gzip-bytes");
                 const QByteArray resp =
                     "HTTP/1.1 200 OK\r\n"
@@ -2110,6 +2123,18 @@ int selfTest(const QString &fixtures, const QString &output) {
                     "Content-Length: " + QByteArray::number(garbage.size()) + "\r\n"
                     "Connection: close\r\n\r\n" + garbage;
                 s->write(resp);
+                s->flush();
+                s->disconnectFromHost();
+                return;
+              }
+              if (reqBuf->contains("/eofclose")) {
+                const QByteArray body = "<a href=\"https://eof.test/ok\">eof</a>";
+                const QByteArray resp =
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/html\r\n"
+                    "Connection: close\r\n\r\n" + body;
+                s->write(resp);
+                s->flush();
                 s->disconnectFromHost();
                 return;
               }
@@ -2124,6 +2149,7 @@ int selfTest(const QString &fixtures, const QString &output) {
                   "Content-Length: " + QByteArray::number(body.size()) + "\r\n"
                   "Connection: close\r\n\r\n" + body;
               s->write(resp);
+              s->flush();
               s->disconnectFromHost();
             });
           }
@@ -2141,14 +2167,25 @@ int selfTest(const QString &fixtures, const QString &output) {
                     !liveResp.contains("<noscript>") &&
                     liveResp.contains("http://secure.test/x") &&
                     liveResp.contains("src=\"http://secure.test/p.jpg\""),
-                "Live RetroWebProxy end-to-end mock upstream rewrite failed");
+                QStringLiteral("Live RetroWebProxy end-to-end mock upstream rewrite failed: ") +
+                    QString::fromLatin1(liveResp.left(120)));
+        const QByteArray eofResp = sendRawHttp(
+            proxy.port(),
+            QString("GET http://127.0.0.1:%1/eofclose HTTP/1.1\r\nHost: 127.0.0.1:%1\r\n\r\n")
+                .arg(mockUpstream.serverPort())
+                .toUtf8());
+        require(eofResp.startsWith("HTTP/1.1 200 OK") &&
+                    eofResp.contains("http://eof.test/ok"),
+                QStringLiteral("Live RetroWebProxy EOF-delimited Connection: close failed: ") +
+                    QString::fromLatin1(eofResp.left(120)));
         const QByteArray badGzipResp = sendRawHttp(
             proxy.port(),
             QString("GET http://127.0.0.1:%1/badgzip HTTP/1.1\r\nHost: 127.0.0.1:%1\r\n\r\n")
                 .arg(mockUpstream.serverPort())
                 .toUtf8());
         require(badGzipResp.startsWith("HTTP/1.1 502 "),
-                "Live RetroWebProxy must return 502 when upstream gzip decode fails");
+                QStringLiteral("Live RetroWebProxy must return 502 when upstream gzip decode fails: ") +
+                    QString::fromLatin1(badGzipResp.left(120)));
         proxy.stop();
         require(!proxy.isRunning(), "RetroWebProxy stop failed");
       }

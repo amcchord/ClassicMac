@@ -5,6 +5,7 @@
 #include <QImage>
 #include <QImageReader>
 #include <QLibrary>
+#include <QNetworkProxy>
 #include <QPointer>
 #include <QRegularExpression>
 #include <QStringDecoder>
@@ -547,11 +548,13 @@ public:
     timeoutTimer.stop();
     if (upstream) {
       upstream->disconnect(this);
-      upstream->abort();
+      if (upstream->state() != QAbstractSocket::UnconnectedState)
+        upstream->abort();
     }
     if (client) {
       client->disconnect(this);
-      client->abort();
+      if (client->state() != QAbstractSocket::UnconnectedState)
+        client->abort();
     }
     if (sessionCounter && *sessionCounter > 0)
       --(*sessionCounter);
@@ -795,18 +798,27 @@ private:
     if (useHttps) {
 #ifndef QT_NO_SSL
       auto *ssl = new QSslSocket(this);
+      ssl->setProxy(QNetworkProxy::NoProxy);
       upstream = ssl;
       connect(ssl, &QSslSocket::encrypted, this, [this, ssl] {
-        if (!finished)
+        if (!finished) {
           ssl->write(buildUpstreamRequest());
+          ssl->flush();
+        }
       });
       connect(ssl, &QSslSocket::sslErrors, this,
               [handleFailure](const QList<QSslError> &) { handleFailure(); });
       connect(ssl, &QAbstractSocket::errorOccurred, this,
               [this, handleFailure](QAbstractSocket::SocketError err) {
-                if (err == QAbstractSocket::RemoteHostClosedError &&
-                    !upstreamBuf.isEmpty())
+                if (err == QAbstractSocket::RemoteHostClosedError) {
+                  // On Windows Winsock, RemoteHostClosedError can fire before
+                  // readyRead drains the receive buffer; let disconnected ->
+                  // onUpstreamFinished() drain remaining bytes and decide
+                  // valid response vs empty-response fallback / 502.
+                  if (upstream)
+                    upstreamBuf.append(upstream->readAll());
                   return;
+                }
                 handleFailure();
               });
       connect(ssl, &QIODevice::readyRead, this, &ProxySession::onUpstreamRead);
@@ -818,16 +830,21 @@ private:
 #endif
     } else {
       auto *tcp = new QTcpSocket(this);
+      tcp->setProxy(QNetworkProxy::NoProxy);
       upstream = tcp;
       connect(tcp, &QTcpSocket::connected, this, [this, tcp] {
-        if (!finished)
+        if (!finished) {
           tcp->write(buildUpstreamRequest());
+          tcp->flush();
+        }
       });
       connect(tcp, &QAbstractSocket::errorOccurred, this,
               [this, handleFailure](QAbstractSocket::SocketError err) {
-                if (err == QAbstractSocket::RemoteHostClosedError &&
-                    !upstreamBuf.isEmpty())
+                if (err == QAbstractSocket::RemoteHostClosedError) {
+                  if (upstream)
+                    upstreamBuf.append(upstream->readAll());
                   return;
+                }
                 handleFailure();
               });
       connect(tcp, &QIODevice::readyRead, this, &ProxySession::onUpstreamRead);
@@ -892,6 +909,11 @@ private:
       return;
     if (upstream)
       upstreamBuf.append(upstream->readAll());
+    if (upstreamBuf.size() > kMaxResponseBytes) {
+      sendAndClose(makeErrorResponse(502, "Bad Gateway",
+                                     "Upstream response exceeded 32 MB limit.\n"));
+      return;
+    }
     if (upstreamBuf.isEmpty()) {
       if (usingHttps && !fallbackAttempted && req.port != 443) {
         fallbackAttempted = true;
@@ -1454,6 +1476,7 @@ bool Server::start() {
   stop();
   sessionsRoot = new QObject(this);
   tcpServer = new QTcpServer(this);
+  tcpServer->setProxy(QNetworkProxy::NoProxy);
   if (!tcpServer->listen(QHostAddress::LocalHost, 0)) {
     stop();
     return false;
