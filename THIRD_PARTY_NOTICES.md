@@ -210,8 +210,16 @@ Its legacy DES operation is used only for the loopback RFB password challenge;
 HTTPS uses the platform Qt TLS backend with normal certificate verification.
 
 zlib is dynamically linked under the zlib License (<https://zlib.net/zlib_license.html>).
+
+libwebp (`libwebp-7.dll` / `libsharpyuv-0.dll` on Windows; `libwebp.so.7` /
+`libsharpyuv.so.0` on Linux) is dynamically loaded at runtime by the Retro Web
+Proxy to transcode WebP images to JPEG/PNG for classic Mac browsers. libwebp is
+copyright Google Inc. and licensed under the BSD-3-Clause License; upstream
+source and license: <https://chromium.googlesource.com/webm/libwebp> and
+<https://chromium.googlesource.com/webm/libwebp/+/refs/heads/main/COPYING>.
+
 On Windows, per-package MSYS2 dependency license notices (covering Qt 6,
-OpenSSL, zlib, GCC runtime / winpthreads, GLib, pixman, libpng, Zstandard,
+OpenSSL, zlib, libwebp, GCC runtime / winpthreads, GLib, pixman, libpng, Zstandard,
 libslirp, GNU libintl/gettext, PCRE2, ICU, HarfBuzz, FreeType, Graphite2,
 Brotli, bzip2, libiconv, libjpeg-turbo, libffi, dtc, double-conversion, md4c,
 libb2, libgcrypt/libgpg-error, GnuTLS/Nettle/GMP/libtasn1/p11-kit/libunistring/libidn2,

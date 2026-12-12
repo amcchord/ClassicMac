@@ -57,11 +57,12 @@ deps(build / 'classicmac')
 
 # Qt's OpenSSL backend dlopens libssl, so ldd does not report it. Bundle the
 # matching pair; a newer host libssl cannot use this build's older libcrypto.
+# RetroWebProxy likewise dlopens libwebp.so.7 for WebP -> JPEG/PNG transcoding.
 listing = subprocess.check_output(['ldconfig', '-p'], text=True)
-for soname in ['libssl.so.3', 'libcrypto.so.3']:
+for soname in ['libssl.so.3', 'libcrypto.so.3', 'libwebp.so.7']:
     match = re.search(r'\s' + re.escape(soname) + r' .* => (/\S+)', listing)
     if not match:
-        raise SystemExit('Missing TLS runtime ' + soname)
+        raise SystemExit('Missing runtime library ' + soname)
     source = Path(match[1])
     if soname not in seen:
         seen.add(soname)

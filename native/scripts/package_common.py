@@ -32,6 +32,8 @@ DLL_LICENSE_ALIASES = {
     'libbrotli': ('brotli',),
     'libjpeg': ('libjpeg-turbo',),
     'libpng': ('libpng',),
+    'libwebp': ('libwebp',),
+    'libsharpyuv': ('libwebp',),
     'libpcre2': ('pcre2',),
     'libglib': ('glib2',),
     'libgio': ('glib2',),

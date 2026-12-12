@@ -1,5 +1,6 @@
 #include "web_proxy.h"
 #include <QBuffer>
+#include <QCoreApplication>
 #include <QHostInfo>
 #include <QImage>
 #include <QImageReader>
@@ -286,17 +287,34 @@ QImage decodeWebPViaDynamicLib(const QByteArray &data) {
   static DecodeFn decodeRGBA = nullptr;
   static FreeFn webpFree = nullptr;
   std::call_once(initFlag, [] {
-    const QStringList names = {
+    QStringList names;
+    const QString appDir = QCoreApplication::instance()
+                               ? QCoreApplication::applicationDirPath()
+                               : QString();
 #ifdef Q_OS_WIN
-        QStringLiteral("libwebp-7"), QStringLiteral("libwebp"),
-        QStringLiteral("webp"),
+    if (!appDir.isEmpty()) {
+      names << appDir + QStringLiteral("/libwebp-7.dll")
+            << appDir + QStringLiteral("/libwebp.dll");
+    }
+    names << QStringLiteral("libwebp-7") << QStringLiteral("libwebp")
+          << QStringLiteral("webp");
 #elif defined(Q_OS_MACOS)
-        QStringLiteral("libwebp.7.dylib"), QStringLiteral("libwebp.dylib"),
+    if (!appDir.isEmpty()) {
+      names << appDir + QStringLiteral("/../Frameworks/libwebp.7.dylib")
+            << appDir + QStringLiteral("/libwebp.7.dylib")
+            << appDir + QStringLiteral("/libwebp.dylib");
+    }
+    names << QStringLiteral("libwebp.7.dylib")
+          << QStringLiteral("libwebp.dylib");
 #else
-        QStringLiteral("libwebp.so.7"), QStringLiteral("libwebp.so.6"),
-        QStringLiteral("libwebp"),
+    if (!appDir.isEmpty()) {
+      names << appDir + QStringLiteral("/lib/libwebp.so.7")
+            << appDir + QStringLiteral("/../lib/libwebp.so.7")
+            << appDir + QStringLiteral("/libwebp.so.7");
+    }
+    names << QStringLiteral("libwebp.so.7") << QStringLiteral("libwebp.so.6")
+          << QStringLiteral("libwebp");
 #endif
-    };
     for (const QString &libName : names) {
       auto *lib = new QLibrary(libName);
       if (lib->load()) {

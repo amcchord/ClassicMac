@@ -57,8 +57,11 @@ for group, names in [
         source = plugin / group / name
         if source.exists():
             stage(source, app / 'plugins' / group / name)
-for pattern in ['libssl-*.dll', 'libcrypto-*.dll']:
-    for source in (prefix / 'bin').glob(pattern):
+for pattern in ['libssl-*.dll', 'libcrypto-*.dll', 'libwebp-*.dll']:
+    matches = sorted((prefix / 'bin').glob(pattern))
+    if pattern == 'libwebp-*.dll' and not matches:
+        raise SystemExit('Missing WebP runtime DLL (libwebp-*.dll)')
+    for source in matches:
         stage(source)
 
 (app / 'qt.conf').write_text('[Paths]\nPlugins=plugins\n')

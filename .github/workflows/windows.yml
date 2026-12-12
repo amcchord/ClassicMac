@@ -288,7 +288,7 @@ jobs:
             mingw-w64-ucrt-x86_64-libgcrypt mingw-w64-ucrt-x86_64-zstd
             mingw-w64-ucrt-x86_64-qt6-base mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-openssl mingw-w64-ucrt-x86_64-zlib
-            mingw-w64-ucrt-x86_64-nsis
+            mingw-w64-ucrt-x86_64-libwebp mingw-w64-ucrt-x86_64-nsis
       - name: Configure pre-installed MSYS2 shell shim
         if: ${{ !inputs.use_github_runner }}
         shell: pwsh
@@ -366,6 +366,10 @@ jobs:
       - name: Build native C++ frontend and portable package
         shell: msys2 {0}
         run: |
+          if [ ! -f /ucrt64/bin/libwebp-7.dll ]; then
+            pacman -S --needed --noconfirm mingw-w64-ucrt-x86_64-libwebp || \
+              pacman -Sy --needed --noconfirm mingw-w64-ucrt-x86_64-libwebp
+          fi
           cmake -S native -B output/native-build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build output/native-build -j "${CLASSICMAC_BUILD_JOBS}"
           QT_QPA_PLATFORM=offscreen output/native-build/classicmac.exe --self-test app/Tests/ClassicMacTests/Fixtures/Platinum output/native-pixels
