@@ -1166,14 +1166,19 @@ void Engine::attachUsbTransferDisk(const QString &path) {
   if (!usbTransferDiskPath.isEmpty())
     fail("A USB transfer disk is already attached. Detach it before attaching another.");
   const QFileInfo fi(path);
-  if (!fi.isFile() || fi.isSymLink())
-    fail("Choose a regular writable disk image file for the USB transfer disk.");
+  if (!fi.isFile() || fi.isSymLink() || !fi.isWritable() || fi.size() <= 0)
+    fail("Choose a regular, non-empty, writable disk image file for the USB transfer disk.");
   const QString canon = fi.canonicalFilePath();
   const QString bootCanon =
       QFileInfo(machine.folder + "/" + machine.config["diskImageName"].toString())
           .canonicalFilePath();
   if (!canon.isEmpty() && !bootCanon.isEmpty() && canon == bootCanon)
     fail("The Mac's startup hard disk cannot be attached as a USB transfer disk.");
+  for (const auto &entry : machine.config["extraDiskPaths"].toArray()) {
+    const QString extraCanon = QFileInfo(entry.toString()).canonicalFilePath();
+    if (!canon.isEmpty() && !extraCanon.isEmpty() && canon == extraCanon)
+      fail("An already-attached additional hard drive cannot also be attached as a USB transfer disk.");
+  }
   const auto busPort = usbTransferBusAndPort(machine);
   if (busPort.first.isEmpty())
     fail("No free USB port is available on this Mac.");

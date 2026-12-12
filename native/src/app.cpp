@@ -834,10 +834,27 @@ void App::takeScreenshot(Engine *e, GuestView *screen) {
 static bool copyEntryRecursively(const QString &srcPath, const QString &dstDir,
                                  QString *errorOut) {
   const QFileInfo srcInfo(srcPath);
-  if (!srcInfo.exists()) {
+  if (!srcInfo.exists() || srcInfo.isSymLink()) {
     if (errorOut)
-      *errorOut = QStringLiteral("Dropped item no longer exists.");
+      *errorOut = srcInfo.isSymLink()
+                      ? QStringLiteral("Skipped symbolic link: %1").arg(srcInfo.fileName())
+                      : QStringLiteral("Dropped item no longer exists.");
     return false;
+  }
+  const QString srcCanon = srcInfo.canonicalFilePath();
+  const QString dstDirCanon = QFileInfo(dstDir).canonicalFilePath();
+  if (srcInfo.isDir() && !srcCanon.isEmpty() && !dstDirCanon.isEmpty()) {
+#ifdef Q_OS_WIN
+    const Qt::CaseSensitivity pathCase = Qt::CaseInsensitive;
+#else
+    const Qt::CaseSensitivity pathCase = Qt::CaseSensitive;
+#endif
+    if (dstDirCanon.compare(srcCanon, pathCase) == 0 ||
+        dstDirCanon.startsWith(srcCanon + QLatin1Char('/'), pathCase)) {
+      if (errorOut)
+        *errorOut = QStringLiteral("Cannot copy a folder into itself.");
+      return false;
+    }
   }
   auto uniqueDstPath = [&](const QString &dir, const QString &name) {
     QString candidate = dir + QLatin1Char('/') + name;
@@ -878,6 +895,8 @@ static bool copyEntryRecursively(const QString &srcPath, const QString &dstDir,
     while (it.hasNext()) {
       it.next();
       const QFileInfo info = it.fileInfo();
+      if (info.isSymLink())
+        continue;
       const QString rel =
           QDir(srcClean).relativeFilePath(info.absoluteFilePath());
       const QString target = dstPath + QLatin1Char('/') + rel;

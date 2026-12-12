@@ -2,9 +2,11 @@
 #include <QBuffer>
 #include <QHostInfo>
 #include <QImage>
+#include <QImageReader>
 #include <QLibrary>
 #include <QPointer>
 #include <QRegularExpression>
+#include <QStringDecoder>
 #ifndef QT_NO_SSL
 #include <QSslSocket>
 #endif
@@ -12,7 +14,9 @@
 #include <QTimer>
 #include <QUrl>
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <zlib.h>
 
 namespace WebProxy {
@@ -22,7 +26,53 @@ namespace {
 constexpr qint64 kMaxRequestHeaderBytes = 64 * 1024;
 constexpr qint64 kMaxRequestBodyBytes = 16 * 1024 * 1024;
 constexpr qint64 kMaxResponseBytes = 32 * 1024 * 1024;
+constexpr int kMaxConcurrentSessions = 64;
+constexpr int kMaxImageDimension = 8192;
+constexpr qint64 kMaxImagePixels = 33554432LL; // 32M pixels
 constexpr int kUpstreamTimeoutMs = 20000;
+
+bool hasCrlfOrNul(const QByteArray &b) {
+  for (char ch : b) {
+    if (ch == '\r' || ch == '\n' || ch == '\0')
+      return true;
+  }
+  return false;
+}
+
+bool isValidHeaderName(const QByteArray &name) {
+  if (name.isEmpty())
+    return false;
+  for (unsigned char c : name) {
+    if (c <= 0x20 || c >= 0x7f || c == ':')
+      return false;
+  }
+  return true;
+}
+
+QByteArray sanitizeWireLine(QByteArray b) {
+  b.replace('\r', ' ');
+  b.replace('\n', ' ');
+  b.replace('\0', ' ');
+  return b;
+}
+
+bool decodeTextUtf8OrLatin1(const QByteArray &data, QString &outText,
+                            bool &wasUtf8) {
+  QStringDecoder dec(QStringDecoder::Utf8);
+  QString decoded = dec.decode(data);
+  if (!dec.hasError()) {
+    outText = std::move(decoded);
+    wasUtf8 = true;
+    return true;
+  }
+  outText = QString::fromLatin1(data);
+  wasUtf8 = false;
+  return true;
+}
+
+QByteArray encodeTextMatching(const QString &text, bool asUtf8) {
+  return asUtf8 ? text.toUtf8() : text.toLatin1();
+}
 
 bool isBlockedIPv4(quint32 ip) {
   const quint8 a = quint8((ip >> 24) & 0xffu);
@@ -106,11 +156,12 @@ bool tryParseObscureIPv4(const QString &host, quint32 &outIp) {
 
 QString stripBracketsAndZone(QString h) {
   h = h.trimmed();
-  if (h.startsWith('[') && h.endsWith(']'))
+  if (h.startsWith('[') && h.endsWith(']')) {
     h = h.mid(1, h.size() - 2);
-  const int pct = h.indexOf('%');
-  if (pct >= 0)
-    h.truncate(pct);
+    const int pct = h.indexOf('%');
+    if (pct >= 0)
+      h.truncate(pct);
+  }
   return h;
 }
 
@@ -227,13 +278,14 @@ bool isAvifBytes(const QByteArray &data) {
 }
 
 QImage decodeWebPViaDynamicLib(const QByteArray &data) {
+  using InfoFn = int (*)(const uint8_t *, size_t, int *, int *);
   using DecodeFn = uint8_t *(*)(const uint8_t *, size_t, int *, int *);
   using FreeFn = void (*)(void *);
-  static bool resolved = false;
+  static std::once_flag initFlag;
+  static InfoFn getInfo = nullptr;
   static DecodeFn decodeRGBA = nullptr;
   static FreeFn webpFree = nullptr;
-  if (!resolved) {
-    resolved = true;
+  std::call_once(initFlag, [] {
     const QStringList names = {
 #ifdef Q_OS_WIN
         QStringLiteral("libwebp-7"), QStringLiteral("libwebp"),
@@ -248,22 +300,39 @@ QImage decodeWebPViaDynamicLib(const QByteArray &data) {
     for (const QString &libName : names) {
       auto *lib = new QLibrary(libName);
       if (lib->load()) {
-        decodeRGBA = reinterpret_cast<DecodeFn>(lib->resolve("WebPDecodeRGBA"));
-        webpFree = reinterpret_cast<FreeFn>(lib->resolve("WebPFree"));
-        if (decodeRGBA)
+        auto infoSym = reinterpret_cast<InfoFn>(lib->resolve("WebPGetInfo"));
+        auto decSym =
+            reinterpret_cast<DecodeFn>(lib->resolve("WebPDecodeRGBA"));
+        auto freeSym = reinterpret_cast<FreeFn>(lib->resolve("WebPFree"));
+        // Require both decode and matching library WebPFree (critical for Win32 CRT safety).
+        if (infoSym && decSym && freeSym) {
+          getInfo = infoSym;
+          decodeRGBA = decSym;
+          webpFree = freeSym;
           break;
+        }
       }
       delete lib;
     }
-  }
-  if (!decodeRGBA)
+  });
+  if (!getInfo || !decodeRGBA || !webpFree)
     return {};
+  int probeW = 0, probeH = 0;
+  if (!getInfo(reinterpret_cast<const uint8_t *>(data.constData()),
+               size_t(data.size()), &probeW, &probeH) ||
+      probeW <= 0 || probeH <= 0 || probeW > kMaxImageDimension ||
+      probeH > kMaxImageDimension ||
+      qint64(probeW) * qint64(probeH) > kMaxImagePixels) {
+    return {};
+  }
   int w = 0, h = 0;
   uint8_t *rgba = decodeRGBA(reinterpret_cast<const uint8_t *>(data.constData()),
                              size_t(data.size()), &w, &h);
-  if (!rgba || w <= 0 || h <= 0 || w > 16384 || h > 16384) {
-    if (rgba && webpFree)
-      webpFree(rgba);
+  if (!rgba)
+    return {};
+  if (w <= 0 || h <= 0 || w > kMaxImageDimension || h > kMaxImageDimension ||
+      qint64(w) * qint64(h) > kMaxImagePixels) {
+    webpFree(rgba);
     return {};
   }
   QImage img(w, h, QImage::Format_RGBA8888);
@@ -271,10 +340,7 @@ QImage decodeWebPViaDynamicLib(const QByteArray &data) {
     std::memcpy(img.scanLine(y), rgba + size_t(y) * size_t(w) * 4,
                 size_t(w) * 4);
   }
-  if (webpFree)
-    webpFree(rgba);
-  else
-    std::free(rgba);
+  webpFree(rgba);
   return img;
 }
 
@@ -289,7 +355,9 @@ HttpResponse makeErrorResponse(int code, const QByteArray &reason,
 }
 
 QByteArray rewriteLazyImgTags(const QByteArray &html) {
-  QString s = QString::fromUtf8(html);
+  QString s;
+  bool wasUtf8 = true;
+  decodeTextUtf8OrLatin1(html, s, wasUtf8);
   static const QRegularExpression imgTagRe(
       QStringLiteral("<img\\b[^>]*>"),
       QRegularExpression::CaseInsensitiveOption |
@@ -343,11 +411,14 @@ QByteArray rewriteLazyImgTags(const QByteArray &html) {
     out.append(tag);
   }
   out.append(s.mid(lastPos));
-  return out.toUtf8();
+  return encodeTextMatching(out, wasUtf8);
 }
 
 bool parseUpstreamRawResponse(const QByteArray &raw, bool isHeadRequest,
-                              HttpResponse &outResp) {
+                              HttpResponse &outResp,
+                              bool *decompressErrorOut = nullptr) {
+  if (decompressErrorOut)
+    *decompressErrorOut = false;
   int headerEnd = raw.indexOf("\r\n\r\n");
   int sepLen = 4;
   if (headerEnd < 0) {
@@ -364,6 +435,8 @@ bool parseUpstreamRawResponse(const QByteArray &raw, bool isHeadRequest,
   QByteArray statusLine = lines[0];
   if (statusLine.endsWith('\r'))
     statusLine.chop(1);
+  if (hasCrlfOrNul(statusLine))
+    return false;
   // HTTP/1.x <code> <reason>
   const int sp1 = statusLine.indexOf(' ');
   if (sp1 < 0 || !statusLine.startsWith("HTTP/"))
@@ -378,18 +451,24 @@ bool parseUpstreamRawResponse(const QByteArray &raw, bool isHeadRequest,
   outResp = HttpResponse{};
   outResp.statusCode = code;
   outResp.reasonPhrase =
-      sp2 > 0 ? statusLine.mid(sp2 + 1).trimmed() : QByteArray("OK");
+      sp2 > 0 ? sanitizeWireLine(statusLine.mid(sp2 + 1).trimmed())
+              : QByteArray("OK");
   for (int i = 1; i < lines.size(); ++i) {
     QByteArray line = lines[i];
     if (line.endsWith('\r'))
       line.chop(1);
     if (line.isEmpty())
       continue;
+    if (hasCrlfOrNul(line))
+      return false;
     const int colon = line.indexOf(':');
     if (colon <= 0)
       continue;
-    outResp.headers.emplaceBack(line.left(colon).trimmed(),
-                                line.mid(colon + 1).trimmed());
+    const QByteArray name = line.left(colon).trimmed();
+    const QByteArray val = line.mid(colon + 1).trimmed();
+    if (!isValidHeaderName(name))
+      continue;
+    outResp.headers.emplaceBack(name, val);
   }
   if (isHeadRequest || code == 204 || code == 304 || (code >= 100 && code < 200)) {
     outResp.body.clear();
@@ -399,17 +478,23 @@ bool parseUpstreamRawResponse(const QByteArray &raw, bool isHeadRequest,
       headerValue(outResp.headers, "Transfer-Encoding").toLower();
   if (te.contains("chunked")) {
     QByteArray decoded;
-    if (!decodeChunkedBody(body, decoded, kMaxResponseBytes))
+    if (!decodeChunkedBody(body, decoded, kMaxResponseBytes)) {
+      if (decompressErrorOut)
+        *decompressErrorOut = true;
       return false;
+    }
     body = decoded;
   }
   const QByteArray ce =
       headerValue(outResp.headers, "Content-Encoding").toLower();
   if (!ce.isEmpty() && ce != "identity") {
     QByteArray decompressed;
-    if (decompressBody(body, ce, decompressed, kMaxResponseBytes)) {
-      body = decompressed;
+    if (!decompressBody(body, ce, decompressed, kMaxResponseBytes)) {
+      if (decompressErrorOut)
+        *decompressErrorOut = true;
+      return false;
     }
+    body = decompressed;
   }
   outResp.body = body;
   return true;
@@ -418,9 +503,11 @@ bool parseUpstreamRawResponse(const QByteArray &raw, bool isHeadRequest,
 class ProxySession : public QObject {
 public:
   ProxySession(QTcpSocket *clientSock, bool allowLoopback, bool disableHttps,
-               QObject *parent)
+               int *activeCounter, QObject *parent)
       : QObject(parent), client(clientSock), allowLoopbackForTest(allowLoopback),
-        disableHttpsUpgradeForTest(disableHttps) {
+        disableHttpsUpgradeForTest(disableHttps), sessionCounter(activeCounter) {
+    if (sessionCounter)
+      ++(*sessionCounter);
     client->setParent(this);
     timeoutTimer.setSingleShot(true);
     connect(&timeoutTimer, &QTimer::timeout, this, [this] {
@@ -438,12 +525,26 @@ public:
     if (client->bytesAvailable() > 0)
       onClientRead();
   }
+  ~ProxySession() override {
+    timeoutTimer.stop();
+    if (upstream) {
+      upstream->disconnect(this);
+      upstream->abort();
+    }
+    if (client) {
+      client->disconnect(this);
+      client->abort();
+    }
+    if (sessionCounter && *sessionCounter > 0)
+      --(*sessionCounter);
+  }
 
 private:
   QTcpSocket *client = nullptr;
   QByteArray clientBuf;
   bool allowLoopbackForTest = false;
   bool disableHttpsUpgradeForTest = false;
+  int *sessionCounter = nullptr;
   bool requestDispatched = false;
   bool finished = false;
   bool fallbackAttempted = false;
@@ -598,12 +699,15 @@ private:
 
   QByteArray buildUpstreamRequest() const {
     QByteArray out;
-    out.append(req.method);
+    out.append(sanitizeWireLine(req.method));
     out.append(' ');
-    out.append(req.targetPath.isEmpty() ? QByteArray("/") : req.targetPath);
+    out.append(req.targetPath.isEmpty() ? QByteArray("/")
+                                        : sanitizeWireLine(req.targetPath));
     out.append(" HTTP/1.1\r\n");
 
-    QByteArray hostHdr = req.host.toUtf8();
+    QByteArray hostHdr = sanitizeWireLine(req.host.toUtf8());
+    if (hostHdr.contains(':') && !hostHdr.startsWith('['))
+      hostHdr = '[' + hostHdr + ']';
     const quint16 activePort = usingHttps ? (req.port == 80 ? 443 : req.port)
                                           : effectiveHttpPort;
     if ((usingHttps && activePort != 443) || (!usingHttps && activePort != 80)) {
@@ -618,8 +722,12 @@ private:
     for (const auto &h : req.headers) {
       const QByteArray k = h.first.toLower();
       if (k == "host" || k == "connection" || k == "proxy-connection" ||
-          k == "keep-alive" || k == "proxy-authorization" || k == "te" ||
-          k == "upgrade" || k == "accept-encoding" || k == "content-length")
+          k == "keep-alive" || k == "proxy-authorization" ||
+          k == "proxy-authenticate" || k == "te" || k == "trailer" ||
+          k == "transfer-encoding" || k == "upgrade" ||
+          k == "accept-encoding" || k == "content-length")
+        continue;
+      if (!isValidHeaderName(h.first) || hasCrlfOrNul(h.second))
         continue;
       if (k == "user-agent")
         hasUserAgent = true;
@@ -742,11 +850,19 @@ private:
         if (m.hasMatch()) {
           bool ok = false;
           const qint64 cl = m.captured(1).toLongLong(&ok);
-          if (ok && cl >= 0 &&
-              upstreamBuf.size() >= headerEnd + sepLen + cl) {
-            upstreamBuf.truncate(int(headerEnd + sepLen + cl));
-            onUpstreamFinished();
+          if (ok && cl > kMaxResponseBytes) {
+            sendAndClose(makeErrorResponse(
+                502, "Bad Gateway",
+                "Upstream response exceeded 32 MB limit.\n"));
             return;
+          }
+          if (ok && cl >= 0 && cl <= kMaxResponseBytes) {
+            const qint64 needed = qint64(headerEnd) + qint64(sepLen) + cl;
+            if (needed <= kMaxResponseBytes && upstreamBuf.size() >= needed) {
+              upstreamBuf.truncate(int(needed));
+              onUpstreamFinished();
+              return;
+            }
           }
         }
       }
@@ -770,14 +886,19 @@ private:
     }
     const bool isHead = req.method.compare("HEAD", Qt::CaseInsensitive) == 0;
     HttpResponse parsed;
-    if (!parseUpstreamRawResponse(upstreamBuf, isHead, parsed)) {
-      if (usingHttps && !fallbackAttempted && req.port != 443) {
+    bool decompressFailed = false;
+    if (!parseUpstreamRawResponse(upstreamBuf, isHead, parsed,
+                                  &decompressFailed)) {
+      if (!decompressFailed && usingHttps && !fallbackAttempted &&
+          req.port != 443) {
         fallbackAttempted = true;
         connectUpstream(false);
         return;
       }
-      sendAndClose(makeErrorResponse(502, "Bad Gateway",
-                                     "Malformed upstream HTTP response.\n"));
+      sendAndClose(makeErrorResponse(
+          502, "Bad Gateway",
+          decompressFailed ? "Failed to decode upstream HTTP response body.\n"
+                           : "Malformed upstream HTTP response.\n"));
       return;
     }
     const HttpResponse downgraded =
@@ -870,7 +991,10 @@ bool isBlockedAddress(const QHostAddress &addr) {
 }
 
 bool isBlockedHostLiteral(const QString &rawHost) {
-  QString h = stripBracketsAndZone(rawHost).toLower();
+  const QString trimmed = rawHost.trimmed();
+  if (trimmed.contains('%') && !(trimmed.startsWith('[') && trimmed.endsWith(']')))
+    return true;
+  QString h = stripBracketsAndZone(trimmed).toLower();
   if (h.isEmpty() || h.size() > 255)
     return true;
   for (QChar ch : h) {
@@ -907,6 +1031,8 @@ ParsedRequest parseHttpRequest(const QByteArray &rawHeaders,
   QByteArray reqLine = lines[0];
   if (reqLine.endsWith('\r'))
     reqLine.chop(1);
+  if (hasCrlfOrNul(reqLine))
+    return req;
   const QList<QByteArray> parts = reqLine.split(' ');
   if (parts.size() < 2 || parts.size() > 3)
     return req;
@@ -915,7 +1041,9 @@ ParsedRequest parseHttpRequest(const QByteArray &rawHeaders,
   req.httpVersion =
       parts.size() >= 3 ? parts[2].trimmed() : QByteArray("HTTP/1.0");
   if (req.method.isEmpty() || target.isEmpty() ||
-      !req.httpVersion.startsWith("HTTP/"))
+      !req.httpVersion.startsWith("HTTP/") ||
+      !isValidHeaderName(req.method) || hasCrlfOrNul(target) ||
+      hasCrlfOrNul(req.httpVersion))
     return req;
   for (int i = 1; i < lines.size(); ++i) {
     QByteArray line = lines[i];
@@ -923,16 +1051,23 @@ ParsedRequest parseHttpRequest(const QByteArray &rawHeaders,
       line.chop(1);
     if (line.isEmpty())
       continue;
+    if (hasCrlfOrNul(line))
+      return ParsedRequest{};
     const int colon = line.indexOf(':');
     if (colon <= 0)
-      continue;
-    req.headers.emplaceBack(line.left(colon).trimmed(),
-                            line.mid(colon + 1).trimmed());
+      return ParsedRequest{};
+    const QByteArray hName = line.left(colon).trimmed();
+    const QByteArray hVal = line.mid(colon + 1).trimmed();
+    if (!isValidHeaderName(hName))
+      return ParsedRequest{};
+    req.headers.emplaceBack(hName, hVal);
   }
   req.body = body;
   if (req.method == "CONNECT") {
     req.isConnect = true;
-    splitHostPort(QString::fromUtf8(target), req.host, req.port, 443);
+    if (!splitHostPort(QString::fromUtf8(target), req.host, req.port, 443) ||
+        req.port == 0)
+      return ParsedRequest{};
     req.valid = true;
     return req;
   }
@@ -941,9 +1076,14 @@ ParsedRequest parseHttpRequest(const QByteArray &rawHeaders,
     const bool isHttps = target.toLower().startsWith("https://");
     const QUrl url(QString::fromUtf8(target));
     if (!url.isValid() || url.host().isEmpty())
-      return req;
+      return ParsedRequest{};
+    const int parsedPort = url.port(isHttps ? 443 : 80);
+    if (parsedPort < 1 || parsedPort > 65535)
+      return ParsedRequest{};
     req.host = url.host();
-    req.port = quint16(url.port(isHttps ? 443 : 80));
+    if (req.host.contains('%') && !req.host.contains(':'))
+      return ParsedRequest{};
+    req.port = quint16(parsedPort);
     QByteArray path = url.path(QUrl::FullyEncoded).toUtf8();
     if (path.isEmpty())
       path = "/";
@@ -951,18 +1091,23 @@ ParsedRequest parseHttpRequest(const QByteArray &rawHeaders,
       path.append('?');
       path.append(url.query(QUrl::FullyEncoded).toUtf8());
     }
+    if (hasCrlfOrNul(path))
+      return ParsedRequest{};
     req.targetPath = path;
     req.valid = true;
     return req;
   }
   // Transparent origin-form request: GET /path HTTP/1.1 + Host: host[:port]
   if (!target.startsWith('/'))
-    return req;
+    return ParsedRequest{};
   const QByteArray hostHdr = headerValue(req.headers, "Host");
-  if (hostHdr.isEmpty())
-    return req;
-  if (!splitHostPort(QString::fromUtf8(hostHdr), req.host, req.port, 80))
-    return req;
+  if (hostHdr.isEmpty() || hasCrlfOrNul(hostHdr))
+    return ParsedRequest{};
+  if (!splitHostPort(QString::fromUtf8(hostHdr), req.host, req.port, 80) ||
+      req.port == 0)
+    return ParsedRequest{};
+  if (req.host.contains('%') && !req.host.contains(':'))
+    return ParsedRequest{};
   req.targetPath = target;
   req.valid = true;
   return req;
@@ -1074,7 +1219,9 @@ QByteArray sanitizeSetCookieHeader(const QByteArray &cookieValue) {
 }
 
 QByteArray rewriteHttpsReferences(const QByteArray &data) {
-  QString s = QString::fromUtf8(data);
+  QString s;
+  bool wasUtf8 = true;
+  decodeTextUtf8OrLatin1(data, s, wasUtf8);
   static const QRegularExpression httpsRe(
       QStringLiteral("https://"), QRegularExpression::CaseInsensitiveOption);
   static const QRegularExpression escapedHttpsRe(
@@ -1082,11 +1229,13 @@ QByteArray rewriteHttpsReferences(const QByteArray &data) {
       QRegularExpression::CaseInsensitiveOption);
   s.replace(httpsRe, QStringLiteral("http://"));
   s.replace(escapedHttpsRe, QStringLiteral("http:\\/\\/"));
-  return s.toUtf8();
+  return encodeTextMatching(s, wasUtf8);
 }
 
 QByteArray rewriteHtmlCompatibility(const QByteArray &html) {
-  QString s = QString::fromUtf8(html);
+  QString s;
+  bool wasUtf8 = true;
+  decodeTextUtf8OrLatin1(html, s, wasUtf8);
   // Strip restrictive meta headers that block downgraded HTTP resources.
   static const QRegularExpression metaCspRe(
       QStringLiteral("<meta\\b[^>]*http-equiv\\s*=\\s*[\"']?"
@@ -1096,17 +1245,31 @@ QByteArray rewriteHtmlCompatibility(const QByteArray &html) {
           QRegularExpression::DotMatchesEverythingOption);
   s.remove(metaCspRe);
 
-  // Unwrap <noscript> fallback blocks so retro browsers display fallback content.
-  static const QRegularExpression noscriptOpenRe(
-      QStringLiteral("<noscript\\b[^>]*>"),
+  // Unwrap <noscript> fallback blocks while preserving JS-required meta-refresh redirects.
+  static const QRegularExpression noscriptBlockRe(
+      QStringLiteral("<noscript\\b[^>]*>(.*?)</noscript\\s*>"),
+      QRegularExpression::CaseInsensitiveOption |
+          QRegularExpression::DotMatchesEverythingOption);
+  static const QRegularExpression metaRefreshRe(
+      QStringLiteral("<meta\\b[^>]*http-equiv\\s*=\\s*[\"']?refresh[\"']?"),
       QRegularExpression::CaseInsensitiveOption);
-  static const QRegularExpression noscriptCloseRe(
-      QStringLiteral("</noscript\\s*>"),
-      QRegularExpression::CaseInsensitiveOption);
-  s.remove(noscriptOpenRe);
-  s.remove(noscriptCloseRe);
+  QString unwrapped;
+  unwrapped.reserve(s.size());
+  int lastPos = 0;
+  auto it = noscriptBlockRe.globalMatch(s);
+  while (it.hasNext()) {
+    const auto m = it.next();
+    unwrapped.append(s.mid(lastPos, m.capturedStart() - lastPos));
+    lastPos = m.capturedEnd();
+    const QString inner = m.captured(1);
+    if (metaRefreshRe.match(inner).hasMatch())
+      unwrapped.append(m.captured(0));
+    else
+      unwrapped.append(inner);
+  }
+  unwrapped.append(s.mid(lastPos));
 
-  QByteArray bytes = rewriteHttpsReferences(s.toUtf8());
+  QByteArray bytes = rewriteHttpsReferences(encodeTextMatching(unwrapped, wasUtf8));
   bytes = rewriteLazyImgTags(bytes);
   return bytes;
 }
@@ -1118,10 +1281,27 @@ bool transcodeModernImage(const QByteArray &data, const QByteArray &contentType,
   const bool wantAvif = ctLower.contains("image/avif") || isAvifBytes(data);
   if (!wantWebp && !wantAvif)
     return false;
-  QImage img = QImage::fromData(data);
+  QImage img;
+  {
+    QByteArray copy = data;
+    QBuffer inBuf(&copy);
+    inBuf.open(QIODevice::ReadOnly);
+    QImageReader reader(&inBuf);
+    const QSize sz = reader.size();
+    if (sz.isValid()) {
+      if (sz.width() <= 0 || sz.height() <= 0 ||
+          sz.width() > kMaxImageDimension || sz.height() > kMaxImageDimension ||
+          qint64(sz.width()) * qint64(sz.height()) > kMaxImagePixels) {
+        return false;
+      }
+      img = reader.read();
+    }
+  }
   if (img.isNull() && wantWebp)
     img = decodeWebPViaDynamicLib(data);
-  if (img.isNull())
+  if (img.isNull() || img.width() <= 0 || img.height() <= 0 ||
+      img.width() > kMaxImageDimension || img.height() > kMaxImageDimension ||
+      qint64(img.width()) * qint64(img.height()) > kMaxImagePixels)
     return false;
   QBuffer buf(&outBytes);
   outBytes.clear();
@@ -1143,9 +1323,15 @@ HttpResponse downgradeResponse(const HttpResponse &upstream,
                                const QByteArray &requestPath,
                                bool isHeadRequest) {
   HttpResponse out;
-  out.statusCode = upstream.statusCode;
-  out.reasonPhrase = upstream.reasonPhrase.isEmpty() ? QByteArray("OK")
-                                                     : upstream.reasonPhrase;
+  if (upstream.statusCode == 308) {
+    out.statusCode = 301;
+    out.reasonPhrase = "Moved Permanently";
+  } else {
+    out.statusCode = upstream.statusCode;
+    out.reasonPhrase = upstream.reasonPhrase.isEmpty()
+                           ? QByteArray("OK")
+                           : sanitizeWireLine(upstream.reasonPhrase);
+  }
   out.body = isHeadRequest ? QByteArray() : upstream.body;
 
   QByteArray contentType = headerValue(upstream.headers, "Content-Type");
@@ -1212,18 +1398,21 @@ QByteArray serializeHttpResponse(const HttpResponse &resp,
   out.append(httpVersion.startsWith("HTTP/1.0") ? "HTTP/1.0 " : "HTTP/1.1 ");
   out.append(QByteArray::number(resp.statusCode));
   out.append(' ');
-  out.append(resp.reasonPhrase.isEmpty() ? QByteArray("OK") : resp.reasonPhrase);
+  out.append(resp.reasonPhrase.isEmpty() ? QByteArray("OK")
+                                         : sanitizeWireLine(resp.reasonPhrase));
   out.append("\r\n");
   bool hasLength = false;
   bool hasConn = false;
   for (const auto &h : resp.headers) {
+    if (!isValidHeaderName(h.first))
+      continue;
     if (h.first.compare("Content-Length", Qt::CaseInsensitive) == 0)
       hasLength = true;
     if (h.first.compare("Connection", Qt::CaseInsensitive) == 0)
       hasConn = true;
     out.append(h.first);
     out.append(": ");
-    out.append(h.second);
+    out.append(sanitizeWireLine(h.second));
     out.append("\r\n");
   }
   if (!hasLength) {
@@ -1245,6 +1434,7 @@ Server::~Server() { stop(); }
 
 bool Server::start() {
   stop();
+  sessionsRoot = new QObject(this);
   tcpServer = new QTcpServer(this);
   if (!tcpServer->listen(QHostAddress::LocalHost, 0)) {
     stop();
@@ -1263,6 +1453,11 @@ void Server::stop() {
     tcpServer->deleteLater();
     tcpServer = nullptr;
   }
+  if (sessionsRoot) {
+    delete sessionsRoot;
+    sessionsRoot = nullptr;
+  }
+  activeSessions = 0;
 }
 
 bool Server::isRunning() const {
@@ -1274,8 +1469,19 @@ void Server::handleNewConnection() {
     QTcpSocket *sock = tcpServer->nextPendingConnection();
     if (!sock)
       continue;
+    if (activeSessions >= kMaxConcurrentSessions) {
+      const QByteArray busy = serializeHttpResponse(
+          makeErrorResponse(503, "Service Unavailable",
+                            "Retro Web Proxy connection limit reached.\n"));
+      sock->write(busy);
+      sock->flush();
+      sock->disconnectFromHost();
+      connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+      QTimer::singleShot(1000, sock, &QObject::deleteLater);
+      continue;
+    }
     new ProxySession(sock, allowLoopbackForTest, disableHttpsUpgradeForTest,
-                     this);
+                     &activeSessions, sessionsRoot ? sessionsRoot : static_cast<QObject *>(this));
   }
 }
 

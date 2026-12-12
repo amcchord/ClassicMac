@@ -393,26 +393,32 @@ void inspectGpt(QFile &f, quint64 fileSize, ProbeState &state) {
     return;
   if (std::memcmp(hdr.constData(), "EFI PART", 8) != 0)
     return;
+  constexpr quint64 kMaxLba = std::numeric_limits<quint64>::max() / 512ULL;
   const quint64 entriesLba = le64(hdr, 72);
   const quint32 numEntries = qMin<quint32>(le32(hdr, 80), 128);
   const quint32 entrySize = le32(hdr, 84);
-  if (entrySize < 128 || entrySize > 1024)
+  if (entrySize < 128 || entrySize > 1024 || entriesLba > kMaxLba)
     return;
+  const quint64 tableBase = entriesLba * 512ULL;
   static const unsigned char kAppleHfsGuid[16] = {
       0x00, 0x53, 0x46, 0x48, 0x00, 0x00, 0xAA, 0x11,
       0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC};
   for (quint32 i = 0; i < numEntries; ++i) {
+    const quint64 delta = quint64(i) * quint64(entrySize);
+    if (delta > std::numeric_limits<quint64>::max() - tableBase)
+      break;
     QByteArray ent;
-    const quint64 off = entriesLba * 512ULL + quint64(i) * quint64(entrySize);
+    const quint64 off = tableBase + delta;
     if (!readBytes(f, off, 128, fileSize, ent))
       break;
     if (std::memcmp(ent.constData(), kAppleHfsGuid, 16) != 0)
       continue;
     const quint64 firstLba = le64(ent, 32);
     const quint64 lastLba = le64(ent, 40);
-    if (lastLba >= firstLba) {
+    if (lastLba >= firstLba && firstLba <= kMaxLba && lastLba <= kMaxLba &&
+        (lastLba - firstLba) < kMaxLba) {
       const quint64 pStart = firstLba * 512ULL;
-      const quint64 pLen = (lastLba - firstLba + 1) * 512ULL;
+      const quint64 pLen = (lastLba - firstLba + 1ULL) * 512ULL;
       if (pStart < fileSize && pLen >= 1536)
         inspectHfsOrWrapper(f, pStart, pLen, fileSize, state);
     }

@@ -66,7 +66,9 @@ public:
 
 private:
   QTcpServer *tcpServer = nullptr;
+  QObject *sessionsRoot = nullptr;
   quint16 boundPort = 0;
+  int activeSessions = 0;
   void handleNewConnection();
 };
 

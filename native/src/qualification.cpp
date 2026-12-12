@@ -1865,6 +1865,24 @@ int selfTest(const QString &fixtures, const QString &output) {
             "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443");
         require(conn.valid && conn.isConnect,
                 "RetroWebProxy CONNECT parse failed");
+        // Verifier security checks: reject CRLF injection, port 0, and non-IPv6 '%'
+        require(!WebProxy::parseHttpRequest("GET http://example.com:0/ HTTP/1.1\r\nHost: example.com:0").valid,
+                "RetroWebProxy must reject port 0 in absolute URI");
+        require(!WebProxy::parseHttpRequest("GET / HTTP/1.1\r\nHost: example.com:0").valid,
+                "RetroWebProxy must reject port 0 in Host header");
+        require(!WebProxy::parseHttpRequest("GET /foo\rInjected: 1 HTTP/1.1\r\nHost: example.com").valid,
+                "RetroWebProxy must reject embedded CR in request target");
+        require(!WebProxy::parseHttpRequest("GET / HTTP/1.1\r\nHost: example.com\r\nX-Test: a\rb").valid,
+                "RetroWebProxy must reject embedded CR in header value");
+        require(WebProxy::isBlockedHostLiteral("example.com%00evil"),
+                "RetroWebProxy must block % in non-IPv6 hosts");
+        WebProxy::HttpResponse crlfResp;
+        crlfResp.statusCode = 200;
+        crlfResp.reasonPhrase = "OK\r\nX-Injected: bad";
+        crlfResp.headers.emplaceBack("X-Val", "ok\r\nSet-Cookie: evil=1");
+        const QByteArray ser = WebProxy::serializeHttpResponse(crlfResp);
+        require(!ser.contains("\r\nX-Injected:") && !ser.contains("\r\nSet-Cookie: evil=1"),
+                "RetroWebProxy serializeHttpResponse allowed CRLF header injection");
       }
 
       // 3. Chunked decoding & gzip/deflate decompression
@@ -1959,7 +1977,7 @@ int selfTest(const QString &fixtures, const QString &output) {
                     down.body.contains("src=\"http://cdn.example.com/lazy.png\""),
                 "RetroWebProxy lazy img data-src/data-lazy-src promotion failed");
 
-        // Software Update plist rewrite
+        // Software Update plist rewrite, 308->301 normalization, <noscript> meta-refresh preservation, Latin-1 fallback
         WebProxy::HttpResponse plistUp;
         plistUp.statusCode = 200;
         plistUp.headers = {{"Content-Type", "text/plain"}};
@@ -1969,6 +1987,28 @@ int selfTest(const QString &fixtures, const QString &output) {
         require(plistDown.body.contains("http://swcdn.apple.com/pkg") &&
                     !plistDown.body.contains("https://"),
                 "RetroWebProxy Software Update plist rewrite failed");
+
+        WebProxy::HttpResponse redir308;
+        redir308.statusCode = 308;
+        redir308.reasonPhrase = "Permanent Redirect";
+        redir308.headers = {{"Location", "https://example.com/moved"}};
+        const auto down308 = WebProxy::downgradeResponse(redir308, "/old");
+        require(down308.statusCode == 301 && down308.reasonPhrase == "Moved Permanently",
+                "RetroWebProxy 308->301 redirect normalization failed");
+
+        const QByteArray noscriptRefresh =
+            "<noscript><meta http-equiv=\"refresh\" content=\"0;url=/nojs\"></noscript>"
+            "<noscript><p>Visible fallback</p></noscript>";
+        const QByteArray rwRefresh = WebProxy::rewriteHtmlCompatibility(noscriptRefresh);
+        require(rwRefresh.contains("<noscript><meta http-equiv=\"refresh\"") &&
+                    rwRefresh.contains("<p>Visible fallback</p>") &&
+                    !rwRefresh.contains("<noscript><p>"),
+                "RetroWebProxy <noscript> meta-refresh preservation failed");
+
+        const QByteArray latin1Html("Caf\xe9 <a href=\"https://example.com/\">link</a>");
+        const QByteArray rwLatin1 = WebProxy::rewriteHtmlCompatibility(latin1Html);
+        require(rwLatin1.contains("Caf\xe9") && rwLatin1.contains("http://example.com/"),
+                "RetroWebProxy Latin-1 fallback corrupted non-UTF-8 bytes");
       }
 
       // 5. WebP -> JPEG (opaque) and WebP -> PNG (alpha) transcoding
@@ -2061,6 +2101,18 @@ int selfTest(const QString &fixtures, const QString &output) {
               const QByteArray req = s->readAll();
               if (!req.contains("\r\n\r\n"))
                 return;
+              if (req.contains("/badgzip")) {
+                const QByteArray garbage("not-valid-gzip-bytes");
+                const QByteArray resp =
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/html\r\n"
+                    "Content-Encoding: gzip\r\n"
+                    "Content-Length: " + QByteArray::number(garbage.size()) + "\r\n"
+                    "Connection: close\r\n\r\n" + garbage;
+                s->write(resp);
+                s->disconnectFromHost();
+                return;
+              }
               const QByteArray body =
                   "<noscript><a href=\"https://secure.test/x\">hi</a></noscript>"
                   "<img data-src=\"https://secure.test/p.jpg\">";
@@ -2090,6 +2142,13 @@ int selfTest(const QString &fixtures, const QString &output) {
                     liveResp.contains("http://secure.test/x") &&
                     liveResp.contains("src=\"http://secure.test/p.jpg\""),
                 "Live RetroWebProxy end-to-end mock upstream rewrite failed");
+        const QByteArray badGzipResp = sendRawHttp(
+            proxy.port(),
+            QString("GET http://127.0.0.1:%1/badgzip HTTP/1.1\r\nHost: 127.0.0.1:%1\r\n\r\n")
+                .arg(mockUpstream.serverPort())
+                .toUtf8());
+        require(badGzipResp.startsWith("HTTP/1.1 502 "),
+                "Live RetroWebProxy must return 502 when upstream gzip decode fails");
         proxy.stop();
         require(!proxy.isRunning(), "RetroWebProxy stop failed");
       }
@@ -2376,6 +2435,22 @@ int selfTest(const QString &fixtures, const QString &output) {
                     resHfsPpc.suggestedFamily == "powerMacOSX" &&
                     resHfsPpc.volumeName == "Mac OS X Install Disc 10.3",
                 "HFS+ B-tree PowerPC mach_kernel detection failed");
+
+        // Malformed GPT overflow guard
+        const QString badGpt = tmp.path() + "/OverflowGPT.img";
+        {
+          QByteArray g(2048, '\0');
+          std::memcpy(g.data() + 512, "EFI PART", 8);
+          for (int i = 0; i < 8; ++i) g[512 + 72 + i] = char(0xff); // entriesLba = UINT64_MAX
+          g[512 + 80] = 1;   // numEntries = 1
+          g[512 + 84] = char(128); // entrySize = 128
+          QFile f(badGpt);
+          require(f.open(QFile::WriteOnly) && f.write(g) == g.size(),
+                  "Write overflow GPT fixture");
+        }
+        const auto resBadGpt = IsoProbe::inspect(badGpt);
+        require(!resBadGpt.isIntelOnlyOSX && !resBadGpt.hasPowerPCKernel,
+                "Malformed GPT overflow guard failed");
       }
 
       // 10. Duplicate Machine, Offline Disk Grow, Rotating Session Logs & Diagnostics ZIP
@@ -2403,13 +2478,26 @@ int selfTest(const QString &fixtures, const QString &output) {
                     QFileInfo::exists(orig.folder + "/qemu.log.2"),
                 "Session log rotation 1->2 failed");
 
+        // Add an in-bundle extra disk to verify duplicateMachine remaps extraDiskPaths
+        {
+          QFile ef(orig.folder + "/extra-data.img");
+          require(ef.open(QFile::WriteOnly) && ef.write(QByteArray(4096, 0x5A)) == 4096,
+                  "Write in-bundle extra disk");
+          orig.config["extraDiskPaths"] = QJsonArray{orig.folder + "/extra-data.img"};
+          orig.config = Model::validate(orig.config);
+          Model::writeJSON(orig.folder + "/config.json", orig.config);
+        }
+
         // Duplicate machine
         auto copy = Model::duplicateMachine(orig, "Original Mac Copy", dupParent);
         require(copy.id() != orig.id() && copy.name() == "Original Mac Copy" &&
                     copy.folder != orig.folder &&
                     QFileInfo::exists(copy.folder + "/disk.img") &&
+                    QFileInfo::exists(copy.folder + "/extra-data.img") &&
+                    copy.config["extraDiskPaths"].toArray().first().toString() ==
+                        copy.folder + "/extra-data.img" &&
                     !QFileInfo::exists(copy.folder + "/qemu.log.1"),
-                "Duplicate Machine validation failed");
+                "Duplicate Machine validation or extraDiskPaths remap failed");
 
         // Offline Disk Grow (grow-only 1 GB -> 2 GB; reject shrink/same)
         bool shrinkThrew = false;

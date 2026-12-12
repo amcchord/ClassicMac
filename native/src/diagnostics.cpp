@@ -154,6 +154,30 @@ QString sanitizeText(const QString &raw, const QString &homeOverride,
     out.replace(userRe, QStringLiteral("<USER>"));
   }
 
+  // Redact host machine name when non-generic.
+  const QString hostName = QSysInfo::machineHostName().trimmed();
+  if (hostName.size() >= 3 &&
+      hostName.compare(QLatin1String("localhost"), Qt::CaseInsensitive) != 0 &&
+      hostName.compare(QLatin1String("localhost.localdomain"),
+                       Qt::CaseInsensitive) != 0) {
+    const QRegularExpression hostRe(
+        QStringLiteral("(?<![A-Za-z0-9_])") +
+            QRegularExpression::escape(hostName) +
+            QStringLiteral("(?![A-Za-z0-9_])"),
+        QRegularExpression::CaseInsensitiveOption);
+    out.replace(hostRe, QStringLiteral("<HOST>"));
+    const QString shortHost = hostName.section('.', 0, 0).trimmed();
+    if (shortHost.size() >= 3 && shortHost != hostName &&
+        shortHost.compare(QLatin1String("localhost"), Qt::CaseInsensitive) != 0) {
+      const QRegularExpression shortHostRe(
+          QStringLiteral("(?<![A-Za-z0-9_])") +
+              QRegularExpression::escape(shortHost) +
+              QStringLiteral("(?![A-Za-z0-9_])"),
+          QRegularExpression::CaseInsensitiveOption);
+      out.replace(shortHostRe, QStringLiteral("<HOST>"));
+    }
+  }
+
   // Redact VNC password JSON values if ever captured.
   static const QRegularExpression passRe(
       QStringLiteral("(\"password\"\\s*:\\s*\")[^\"]*(\")"),
@@ -359,10 +383,11 @@ void exportZip(const QString &zipPath, const QList<Model::Machine> &machines,
 
   for (int i = 0; i < machines.size(); ++i) {
     const auto &m = machines[i];
+    const QString cleanMachineName = sanitizeText(m.name());
     const QString prefix =
         QStringLiteral("machines/%1-%2/")
             .arg(i + 1)
-            .arg(safeArchiveSlug(m.name(), i));
+            .arg(safeArchiveSlug(cleanMachineName, i));
     const QJsonObject cleanCfg = sanitizeConfig(m.config);
     entries.append({prefix + QStringLiteral("config.json"),
                     QJsonDocument(cleanCfg).toJson(QJsonDocument::Indented)});

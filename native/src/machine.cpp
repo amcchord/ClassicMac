@@ -706,16 +706,34 @@ Machine duplicateMachine(const Machine &source, const QString &newName,
   QJsonObject next = source.config;
   next["id"] = QUuid::createUuid().toString(QUuid::WithoutBraces);
   next["name"] = cleanName;
+  const QString dstCanon = QFileInfo(dstRoot).canonicalFilePath();
+  const QString dstPrefix = dstCanon.isEmpty() ? dstRoot : dstCanon;
   for (auto key : {"cdImagePath", "floppyImagePath"}) {
     const QString path = next[key].toString();
     if (!path.isEmpty()) {
       const QString canon = QFileInfo(path).canonicalFilePath();
       if (!canon.isEmpty() && canon.startsWith(srcRoot + QLatin1Char('/'))) {
         const QString rel = canon.mid(srcRoot.size() + 1);
-        if (QFileInfo(dstRoot + QLatin1Char('/') + rel).isFile())
-          next[key] = dstRoot + QLatin1Char('/') + rel;
+        if (QFileInfo(dstPrefix + QLatin1Char('/') + rel).isFile())
+          next[key] = dstPrefix + QLatin1Char('/') + rel;
       }
     }
+  }
+  if (next.contains("extraDiskPaths") && next["extraDiskPaths"].isArray()) {
+    QJsonArray remapped;
+    for (const auto &entry : next["extraDiskPaths"].toArray()) {
+      QString path = entry.toString();
+      if (!path.isEmpty()) {
+        const QString canon = QFileInfo(path).canonicalFilePath();
+        if (!canon.isEmpty() && canon.startsWith(srcRoot + QLatin1Char('/'))) {
+          const QString rel = canon.mid(srcRoot.size() + 1);
+          if (QFileInfo(dstPrefix + QLatin1Char('/') + rel).isFile())
+            path = dstPrefix + QLatin1Char('/') + rel;
+        }
+      }
+      remapped.append(path);
+    }
+    next["extraDiskPaths"] = remapped;
   }
   next = validate(next);
   writeJSON(dstRoot + QStringLiteral("/config.json"), next);
