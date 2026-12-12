@@ -1268,11 +1268,393 @@ QString downloadAndExtractGame(const GameEntry &entry, std::atomic_bool &cancel,
   return destIso;
 }
 
+namespace {
+
+struct CueTrackEntry {
+  int trackNumber = 0;
+  QString mode;
+  bool isAudio = false;
+  int sectorSize = 2352;
+  QString filePath;
+  int pregapFrames = 0;
+  int index00Frames = -1;
+  int index01Frames = 0;
+  bool hasIndex01 = false;
+};
+
+int parseCueMsfFrames(const QString &token, bool *ok = nullptr) {
+  const QStringList parts = token.split(':');
+  if (parts.size() != 3) {
+    if (ok) *ok = false;
+    return 0;
+  }
+  bool okM = false, okS = false, okF = false;
+  const int mm = parts[0].toInt(&okM);
+  const int ss = parts[1].toInt(&okS);
+  const int ff = parts[2].toInt(&okF);
+  if (!okM || !okS || !okF || mm < 0 || ss < 0 || ss >= 60 || ff < 0 || ff >= 75) {
+    if (ok) *ok = false;
+    return 0;
+  }
+  if (ok) *ok = true;
+  return (mm * 60 + ss) * 75 + ff;
+}
+
+QString formatCueMsfFrames(int totalFrames) {
+  const int clamped = std::max(0, totalFrames);
+  const int mm = clamped / (60 * 75);
+  const int rem = clamped % (60 * 75);
+  const int ss = rem / 75;
+  const int ff = rem % 75;
+  return QString("%1:%2:%3")
+      .arg(mm, 2, 10, QLatin1Char('0'))
+      .arg(ss, 2, 10, QLatin1Char('0'))
+      .arg(ff, 2, 10, QLatin1Char('0'));
+}
+
+QString extractCueFileToken(const QString &trimmedLine) {
+  const qsizetype q1 = trimmedLine.indexOf('"');
+  if (q1 >= 0) {
+    const qsizetype q2 = trimmedLine.indexOf('"', q1 + 1);
+    if (q2 > q1) {
+      return trimmedLine.mid(q1 + 1, q2 - q1 - 1);
+    }
+  }
+  const QStringList parts = trimmedLine.split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
+  return parts.size() >= 2 ? parts[1] : QString();
+}
+
+QList<CueTrackEntry> parseCueFile(const QString &cuePath, QString *errorOut = nullptr) {
+  QFile f(cuePath);
+  if (!f.open(QFile::ReadOnly)) {
+    if (errorOut) *errorOut = "Could not open .cue file.";
+    return {};
+  }
+  const QString text = QString::fromUtf8(f.readAll());
+  const QDir baseDir = QFileInfo(cuePath).absoluteDir();
+  QString currentFile;
+  QList<CueTrackEntry> tracks;
+
+  for (const QString &rawLine : text.split(QRegularExpression("\\r?\\n"))) {
+    const QString trimmed = rawLine.trimmed();
+    if (trimmed.isEmpty()) continue;
+    const QString upper = trimmed.toUpper();
+
+    if (upper.startsWith("FILE ")) {
+      const QString name = extractCueFileToken(trimmed);
+      if (name.isEmpty()) continue;
+      const QString candidate = baseDir.filePath(name);
+      if (!QFileInfo::exists(candidate)) {
+        if (errorOut) {
+          *errorOut = QString("Could not locate track file '%1' referenced by .cue.").arg(name);
+        }
+        return {};
+      }
+      currentFile = candidate;
+      continue;
+    }
+
+    if (upper.startsWith("TRACK ")) {
+      const QStringList parts = trimmed.split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
+      if (parts.size() < 3) continue;
+      bool okNum = false;
+      const int num = parts[1].toInt(&okNum);
+      if (!okNum) continue;
+      if (currentFile.isEmpty()) {
+        if (errorOut) *errorOut = "Track appeared before FILE in .cue.";
+        return {};
+      }
+      CueTrackEntry entry;
+      entry.trackNumber = num;
+      entry.mode = parts[2].toUpper();
+      entry.isAudio = (entry.mode == "AUDIO");
+      if (entry.mode.endsWith("/2048")) {
+        entry.sectorSize = 2048;
+      } else if (entry.mode.endsWith("/2352") || entry.isAudio) {
+        entry.sectorSize = 2352;
+      } else {
+        if (errorOut) *errorOut = QString("Unsupported CUE track mode %1.").arg(entry.mode);
+        return {};
+      }
+      entry.filePath = currentFile;
+      tracks.append(entry);
+      continue;
+    }
+
+    if (tracks.isEmpty()) continue;
+    CueTrackEntry &last = tracks.last();
+
+    if (upper.startsWith("PREGAP ")) {
+      const QStringList parts = trimmed.split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
+      bool okMsf = false;
+      if (parts.size() >= 2) {
+        const int frames = parseCueMsfFrames(parts[1], &okMsf);
+        if (okMsf) last.pregapFrames += frames;
+      }
+    } else if (upper.startsWith("INDEX ")) {
+      const QStringList parts = trimmed.split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
+      bool okIdx = false, okMsf = false;
+      if (parts.size() >= 3) {
+        const int idxNum = parts[1].toInt(&okIdx);
+        const int frames = parseCueMsfFrames(parts[2], &okMsf);
+        if (okIdx && okMsf) {
+          if (idxNum == 0) {
+            last.index00Frames = frames;
+            if (!last.hasIndex01) last.index01Frames = frames;
+          } else if (idxNum == 1) {
+            last.index01Frames = frames;
+            last.hasIndex01 = true;
+          }
+        }
+      }
+    }
+  }
+
+  if (tracks.isEmpty() && errorOut && errorOut->isEmpty()) {
+    *errorOut = "No tracks found in .cue file.";
+  }
+  return tracks;
+}
+
+QString findMultiTrackCue(const QString &sourcePath, QList<CueTrackEntry> *tracksOut) {
+  const QFileInfo fi(sourcePath);
+  const QString ext = fi.suffix().toLower();
+  QStringList candidates;
+  if (ext == "cue") {
+    candidates << sourcePath;
+  } else if (ext == "bin" || ext == "img" || ext == "iso") {
+    candidates << fi.absoluteDir().filePath(fi.completeBaseName() + ".cue");
+    candidates << (sourcePath + ".cue");
+  }
+  for (const QString &cand : candidates) {
+    if (!QFileInfo::exists(cand)) continue;
+    QString err;
+    const QList<CueTrackEntry> parsed = parseCueFile(cand, &err);
+    if (!parsed.isEmpty()) {
+      bool hasAudio = false;
+      for (const CueTrackEntry &t : parsed) {
+        if (t.isAudio) { hasAudio = true; break; }
+      }
+      if (parsed.size() > 1 || hasAudio) {
+        if (tracksOut) *tracksOut = parsed;
+        return cand;
+      }
+    }
+  }
+  return {};
+}
+
+void removeCueSidecars(const QString &destIsoPath) {
+  QFile::remove(destIsoPath + ".cue");
+  QFile::remove(destIsoPath + ".cdda");
+}
+
+void convertMultiTrackCueToIso(const QList<CueTrackEntry> &tracks,
+                               const QString &destIsoPath,
+                               std::atomic_bool &cancel,
+                               const Library::Progress &progress) {
+  qsizetype dataIdx = -1;
+  for (qsizetype i = 0; i < tracks.size(); ++i) {
+    if (!tracks[i].isAudio) {
+      dataIdx = i;
+      break;
+    }
+  }
+  if (dataIdx < 0) fail("No data track found in .cue file.");
+
+  QHash<QString, qint64> fileSizes;
+  qint64 totalBytes = 0;
+  for (const CueTrackEntry &t : tracks) {
+    if (!fileSizes.contains(t.filePath)) {
+      const qint64 sz = QFileInfo(t.filePath).size();
+      fileSizes.insert(t.filePath, sz);
+      totalBytes += sz;
+    }
+  }
+  qint64 processedBytes = 0;
+  if (progress) progress("Converting disc", 0, totalBytes);
+
+  const CueTrackEntry &dataTrack = tracks[dataIdx];
+  const qint64 dataFileBytes = fileSizes.value(dataTrack.filePath);
+  if (dataFileBytes < dataTrack.sectorSize || (dataFileBytes % dataTrack.sectorSize) != 0) {
+    fail("Unsupported data track sector alignment in .cue file.");
+  }
+  const int dataFileTotalSectors = static_cast<int>(dataFileBytes / dataTrack.sectorSize);
+  const int dataStartSector = dataTrack.index01Frames;
+  int dataEndSector = dataFileTotalSectors;
+  if (dataIdx + 1 < tracks.size() && tracks[dataIdx + 1].filePath == dataTrack.filePath) {
+    const CueTrackEntry &next = tracks[dataIdx + 1];
+    const int boundary = next.index00Frames >= 0 ? next.index00Frames : next.index01Frames;
+    dataEndSector = std::min(dataFileTotalSectors, boundary);
+  }
+  if (dataEndSector <= dataStartSector) {
+    fail("Data track is empty in .cue file.");
+  }
+
+  const QFileInfo destInfo(destIsoPath);
+  const QString isoTmp = destInfo.absoluteDir().filePath(
+      QString(".%1.tmp.%2").arg(destInfo.fileName(), QUuid::createUuid().toString(QUuid::WithoutBraces)));
+  const QString cddaPath = destIsoPath + ".cdda";
+  const QString cddaTmp = destInfo.absoluteDir().filePath(
+      QString(".%1.tmp.%2").arg(QFileInfo(cddaPath).fileName(), QUuid::createUuid().toString(QUuid::WithoutBraces)));
+
+  auto cleanup = [&]() {
+    QFile::remove(isoTmp);
+    QFile::remove(cddaTmp);
+  };
+
+  try {
+    QFile dataIn(dataTrack.filePath);
+    if (!dataIn.open(QFile::ReadOnly) ||
+        !dataIn.seek(static_cast<qint64>(dataStartSector) * dataTrack.sectorSize)) {
+      fail("Could not open data track for reading.");
+    }
+    QFile isoOut(isoTmp);
+    if (!isoOut.open(QFile::WriteOnly | QFile::Truncate)) {
+      fail("Could not create temporary ISO output.");
+    }
+
+    int remaining = dataEndSector - dataStartSector;
+    int payloadOffset = (dataTrack.sectorSize == 2048) ? 0 : -1;
+    QByteArray inBuf;
+    QByteArray outBuf;
+    while (remaining > 0) {
+      if (cancel) fail("Conversion canceled.");
+      const int batch = std::min(256, remaining);
+      inBuf.resize(batch * dataTrack.sectorSize);
+      const qint64 got = dataIn.read(inBuf.data(), inBuf.size());
+      if (got != inBuf.size()) fail("Unexpected EOF reading data track.");
+
+      if (dataTrack.sectorSize == 2048) {
+        if (isoOut.write(inBuf) != inBuf.size()) fail("Failed writing ISO track.");
+      } else {
+        if (payloadOffset < 0) {
+          const quint8 modeByte = static_cast<quint8>(inBuf.at(15));
+          payloadOffset = (modeByte == 2 || dataTrack.mode.contains("MODE2")) ? 24 : 16;
+        }
+        outBuf.resize(batch * 2048);
+        for (int i = 0; i < batch; ++i) {
+          std::memcpy(outBuf.data() + i * 2048,
+                      inBuf.constData() + i * 2352 + payloadOffset, 2048);
+        }
+        if (isoOut.write(outBuf) != outBuf.size()) fail("Failed writing ISO track.");
+      }
+      remaining -= batch;
+      processedBytes += got;
+      if (progress) progress("Converting disc", std::min(processedBytes, totalBytes), totalBytes);
+    }
+    isoOut.flush();
+    isoOut.close();
+
+    QStringList cueLines;
+    cueLines << QString("FILE \"%1\" BINARY").arg(destInfo.fileName())
+             << QString("  TRACK %1 MODE1/2048").arg(dataTrack.trackNumber, 2, 10, QLatin1Char('0'))
+             << "    INDEX 01 00:00:00";
+
+    bool hasAudio = false;
+    for (const CueTrackEntry &t : tracks) {
+      if (t.isAudio) { hasAudio = true; break; }
+    }
+
+    if (hasAudio) {
+      cueLines << QString("FILE \"%1\" BINARY").arg(QFileInfo(cddaPath).fileName());
+      QFile cddaOut(cddaTmp);
+      if (!cddaOut.open(QFile::WriteOnly | QFile::Truncate)) {
+        fail("Could not create temporary CD-DA output.");
+      }
+      int cddaCursor = 0;
+      for (qsizetype i = 0; i < tracks.size(); ++i) {
+        const CueTrackEntry &t = tracks[i];
+        if (!t.isAudio) continue;
+        const qint64 fBytes = fileSizes.value(t.filePath);
+        if ((fBytes % 2352) != 0) {
+          fail(QString("Audio track %1 is not 2352-byte sector aligned.").arg(t.trackNumber));
+        }
+        const int fTotal = static_cast<int>(fBytes / 2352);
+        const int startSec = t.index00Frames >= 0 ? t.index00Frames : t.index01Frames;
+        int endSec = fTotal;
+        if (i + 1 < tracks.size() && tracks[i + 1].filePath == t.filePath) {
+          const CueTrackEntry &next = tracks[i + 1];
+          const int boundary = next.index00Frames >= 0 ? next.index00Frames : next.index01Frames;
+          endSec = std::min(fTotal, boundary);
+        }
+        const int sectorCount = std::max(0, endSec - startSec);
+
+        cueLines << QString("  TRACK %1 AUDIO").arg(t.trackNumber, 2, 10, QLatin1Char('0'));
+        if (t.pregapFrames > 0) {
+          cueLines << QString("    PREGAP %1").arg(formatCueMsfFrames(t.pregapFrames));
+        }
+        if (t.index00Frames >= 0 && t.index00Frames < t.index01Frames) {
+          cueLines << QString("    INDEX 00 %1").arg(formatCueMsfFrames(cddaCursor));
+          cueLines << QString("    INDEX 01 %1").arg(
+              formatCueMsfFrames(cddaCursor + (t.index01Frames - t.index00Frames)));
+        } else {
+          cueLines << QString("    INDEX 01 %1").arg(formatCueMsfFrames(cddaCursor));
+        }
+
+        if (sectorCount > 0) {
+          QFile aIn(t.filePath);
+          if (!aIn.open(QFile::ReadOnly) || !aIn.seek(static_cast<qint64>(startSec) * 2352)) {
+            fail(QString("Could not open audio track %1.").arg(t.trackNumber));
+          }
+          int left = sectorCount;
+          while (left > 0) {
+            if (cancel) fail("Conversion canceled.");
+            const int batch = std::min(256, left);
+            inBuf.resize(batch * 2352);
+            const qint64 got = aIn.read(inBuf.data(), inBuf.size());
+            if (got != inBuf.size()) fail("Unexpected EOF reading audio track.");
+            if (cddaOut.write(inBuf) != inBuf.size()) fail("Failed writing CD-DA audio track.");
+            left -= batch;
+            processedBytes += got;
+            if (progress) progress("Converting disc", std::min(processedBytes, totalBytes), totalBytes);
+          }
+          cddaCursor += sectorCount;
+        }
+      }
+      cddaOut.flush();
+      cddaOut.close();
+    }
+
+    QFile::remove(destIsoPath);
+    if (!QFile::rename(isoTmp, destIsoPath)) {
+      fail("Could not move converted ISO into place.");
+    }
+    if (hasAudio) {
+      QFile::remove(cddaPath);
+      if (!QFile::rename(cddaTmp, cddaPath)) {
+        fail("Could not move CD-DA sidecar into place.");
+      }
+      QSaveFile cueOut(destIsoPath + ".cue");
+      if (!cueOut.open(QFile::WriteOnly | QFile::Truncate) ||
+          cueOut.write((cueLines.join("\n") + "\n").toUtf8()) < 0 ||
+          !cueOut.commit()) {
+        fail("Could not write sidecar .cue file.");
+      }
+    } else {
+      removeCueSidecars(destIsoPath);
+    }
+    if (progress) progress("Converting disc", totalBytes, totalBytes);
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+}
+
+} // namespace
+
 QString convertLocalDisc(const QString &sourcePath, const QString &destIsoPath,
                          std::atomic_bool &cancel,
                          const Library::Progress &progress) {
   if (!QDir().mkpath(QFileInfo(destIsoPath).absolutePath()))
     fail("Could not create Media directory.");
+  QList<CueTrackEntry> multiTracks;
+  const QString multiCue = findMultiTrackCue(sourcePath, &multiTracks);
+  if (!multiCue.isEmpty()) {
+    convertMultiTrackCueToIso(multiTracks, destIsoPath, cancel, progress);
+    return destIsoPath;
+  }
+  removeCueSidecars(destIsoPath);
   BridgeCtx bridge{&cancel, progress, QStringLiteral("Converting disc")};
   char errBuf[512] = {0};
   const QByteArray srcUtf8 = sourcePath.toUtf8();

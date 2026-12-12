@@ -1,0 +1,100 @@
+diff --git a/hw/display/ati.c b/hw/display/ati.c
+index 2a7ce19..bbc3181 100644
+--- a/hw/display/ati.c
++++ b/hw/display/ati.c
+@@ -1609,6 +1609,7 @@ static const Property ati_vga_properties[] = {
+     DEFINE_PROP_STRING("model", ATIVGAState, model),
+     DEFINE_PROP_BOOL("x-wait-until-idle", ATIVGAState, wait_until_idle, true),
+     DEFINE_PROP_BOOL("x-2d-sync-range", ATIVGAState, sync2d_range, true),
++    DEFINE_PROP_BOOL("x-track-retire", ATIVGAState, track_retire, true),
+     DEFINE_PROP_UINT16("x-device-id", ATIVGAState, dev_id,
+                        PCI_DEVICE_ID_ATI_RAGE128_PF),
+     DEFINE_PROP_BOOL("guest_hwcursor", ATIVGAState, cursor_guest_mode, false),
+diff --git a/hw/display/ati_3d.c b/hw/display/ati_3d.c
+index e4489ac..bdcbc0a 100644
+--- a/hw/display/ati_3d.c
++++ b/hw/display/ati_3d.c
+@@ -167,6 +167,7 @@ struct ATI3DState {
+     uint64_t draws, verts, syncs, readbacks, uploads, texuploads, texhits;
+     uint64_t tex_evictions;
+     uint64_t zclears, upload_skips, flips, vblank_waits, readbacks_joined;
++    uint64_t retired;           /* RetroBoot: tracks overlapped by a new one */
+     uint64_t gl_fills;          /* RetroBoot: 2D fills done as GL clears */
+     uint64_t rb_why[ATI_SYNC_N];      /* readbacks by cause: 2D, status read, vblank */
+     uint64_t vb_fetch, vb_idx;        /* vertices fetched and decoded / drawn, 3D_RNDR_GEN_INDX_PRIM */
+@@ -660,6 +661,39 @@ void ati_3d_sync_range(ATIVGAState *s, uint64_t mc, uint64_t len)
+     scanout_read_async(s, mc, len);
+ }
+ 
++/*
++ * RetroBoot: a target that is (re)defined over VRAM other targets cover
++ * means their memory was handed out again (Bugdom's level allocates its
++ * 640x358 back buffer inside the 640x480 one its menus used).  Bring back
++ * what GL still owns there, then forget them: a stale target made a 2D fill
++ * of the new one meet two targets, so it was not done as a GL clear but in
++ * VRAM, after a readback of the target it was about to clear and before an
++ * upload of the result (one readback and one upload per Bugdom frame).
++ * Two live targets over the same bytes cannot both be right anyway.
++ */
++static void track_retire_overlaps(ATIVGAState *s, ATITrack *keep,
++                                  const ATIImage *img)
++{
++    ATI3DState *t = s->r3d;
++    uint64_t a = img->mc, b = a + (uint64_t)img->pitch * img->h;
++
++    if (!s->track_retire) {
++        return;
++    }
++    for (int i = 0; i < MAX_TRACK; i++) {
++        ATITrack *k = &t->track[i];
++        uint64_t ka = k->img.mc, kb = ka + (uint64_t)k->img.pitch * k->img.h;
++
++        if (k == keep || !k->img.w || !(a < kb && ka < b)) {
++            continue;
++        }
++        track_readback(s, k);           /* GL's newer pixels into VRAM */
++        track_drop_pending(s, k);
++        memset(k, 0, sizeof(*k));
++        t->retired++;
++    }
++}
++
+ static ATITrack *track_acquire(ATIVGAState *s, const ATIImage *img)
+ {
+     ATI3DState *t = s->r3d;
+@@ -698,6 +732,7 @@ static ATITrack *track_acquire(ATIVGAState *s, const ATIImage *img)
+         }
+         track_readback(s, k);
+     }
++    track_retire_overlaps(s, k, img);
+     k->img = *img;
+     /* the colour buffer's current contents become the GL target's */
+     buf = g_malloc(len);
+@@ -1817,13 +1852,13 @@ const char *ati_3d_stats(ATIVGAState *s)
+              " rb_2d=%" PRIu64 " rb_status=%" PRIu64 " rb_scanout=%" PRIu64
+              " flips=%" PRIu64 " joined=%" PRIu64 " flip_waits=%" PRIu64
+              " vb_fetch=%" PRIu64 " vb_idx=%" PRIu64 " gl_fills=%" PRIu64
+-             " gl=%s",
++             " tracks_retired=%" PRIu64 " gl=%s",
+              t->draws, t->verts, t->readbacks, t->uploads, t->texuploads,
+              t->texhits, t->tex_live, t->tex_evictions,
+              t->zclears, t->upload_skips, t->rb_why[ATI_SYNC_2D],
+              t->rb_why[ATI_SYNC_STATUS], t->rb_why[ATI_SYNC_VBLANK], t->flips,
+              t->readbacks_joined, t->vblank_waits, t->vb_fetch, t->vb_idx,
+-             t->gl_fills,
++             t->gl_fills, t->retired,
+              t->r ? "on" : "off");
+     return t->stats;
+ }
+diff --git a/hw/display/ati_int.h b/hw/display/ati_int.h
+index 232692b..127fd6c 100644
+--- a/hw/display/ati_int.h
++++ b/hw/display/ati_int.h
+@@ -149,6 +149,7 @@ struct ATIVGAState {
+     /* RetroBoot: a 2D blit reads back only the 3D targets it touches
+      * (x-2d-sync-range; off = every target, as before) */
+     bool sync2d_range;
++    bool track_retire;
+     /*
+      * RetroBoot: backing store for every MMIO register that has no explicit
+      * handler, so drivers read back what they wrote (R100 has many such

@@ -57,6 +57,10 @@ SE_CNTL = 0x1c4c
 SE_COORD_FMT = 0x1c50
 PP_TXFILTER_0 = 0x1c54
 PP_TXFORMAT_0 = 0x1c58
+# PP_TXFORMAT ALPHA_IN_MAP: the map has alpha. X.org's R100 format table sets
+# it for ARGB8888 and leaves it clear for x8r8g8b8; with it clear, texel alpha
+# reads 1 (ati-vga,x-tex-alpha).
+TXFORMAT_ALPHA_IN_MAP = 1 << 6
 PP_TXOFFSET_0 = 0x1c5c
 PP_TXCBLEND_0 = 0x1c60
 PP_TXABLEND_0 = 0x1c64
@@ -202,12 +206,12 @@ class RadeonCard:
             (SE_COORD_FMT, 1 | 2),          # pre-projected XY/Z, raw ST
             (PP_CNTL, (1 << 4) | (1 << 12)),
             (PP_TXFILTER_0, 0),             # NEAREST, 1 level, REPEAT
-            (PP_TXFORMAT_0, 6 | (2 << 8) | (2 << 12)),  # 4x4 ARGB8888
+            (PP_TXFORMAT_0, 6 | TXFORMAT_ALPHA_IN_MAP | (2 << 8) | (2 << 12)),  # 4x4 ARGB8888
             (PP_TXCBLEND_0, 10 | (4 << 5)),  # T0.rgb * dif.rgb
             (PP_TXABLEND_0, 5 | (2 << 4)),   # T0.a * dif.a
             # Stage 1 pre-configured for dual-texture modulate (cur * T1)
             (PP_TXFILTER_0 + PP_TEX_STRIDE, 0),
-            (PP_TXFORMAT_0 + PP_TEX_STRIDE, 6 | (2 << 8) | (2 << 12)),
+            (PP_TXFORMAT_0 + PP_TEX_STRIDE, 6 | TXFORMAT_ALPHA_IN_MAP | (2 << 8) | (2 << 12)),
             (PP_TXCBLEND_0 + PP_TEX_STRIDE, 2 | (12 << 5)),
             (PP_TXABLEND_0 + PP_TEX_STRIDE, 1 | (6 << 4)),
         ):
@@ -437,8 +441,8 @@ def run_tests(qemu: str, support: str, gl_optional: bool) -> int:
         col_k1 = (0xf0, 0x20, 0x60, 0xff)
         px_k1 = struct.pack("<I", argb32(*col_k1))
         card.write(VRAM_BASE + KEY_OVERLAP_MC, px_k1 * (2048 // 4))
-        fmt_16x16_swp0 = 6 | (4 << 8) | (4 << 12) | (0 << 26)
-        fmt_16x16_swp1 = 6 | (4 << 8) | (4 << 12) | (1 << 26)
+        fmt_16x16_swp0 = 6 | TXFORMAT_ALPHA_IN_MAP | (4 << 8) | (4 << 12) | (0 << 26)
+        fmt_16x16_swp1 = 6 | TXFORMAT_ALPHA_IN_MAP | (4 << 8) | (4 << 12) | (1 << 26)
         filt_1lvl = 0
         filt_5lvl = 4 << 16  # maxl=4 -> levels=5
         # With 16-bit byte swap on little-endian ARGB bytes [B,G,R,A] -> [G,B,A,R]:

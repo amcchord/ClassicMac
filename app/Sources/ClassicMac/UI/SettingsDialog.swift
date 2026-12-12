@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 import PlatinumKit
 
 /// A Mac's settings, in the shape of the Finder's Get Info window: a "Show:"
@@ -81,7 +82,7 @@ struct SettingsDialog: View {
         if config.machineFamily.supportsNetworking {
             options.append((Pane.network, "Network"))
         }
-        options.append((Pane.sharing, "Sharing"))
+        options.append((Pane.sharing, "Sharing & Storage"))
         options.append((Pane.printing, "Printing"))
         return options
     }
@@ -1106,52 +1107,137 @@ struct SettingsDialog: View {
         }
     }
 
-    // MARK: Sharing
+    // MARK: Sharing & Storage
 
     @ViewBuilder
     private var sharingPane: some View {
-        if !config.machineFamily.supportsSharedFolder {
-            let message = config.machineFamily == .powerMacOSX
-                ? "Shared folders are unavailable for Mac OS X."
-                : (pippin ? "Shared folders are unavailable for Apple Pippin."
-                          : "Shared folders are unavailable for Copland.")
+        if !config.machineFamily.supportsSharedFolder && !config.machineFamily.supportsExtraDisks {
+            let message = pippin
+                ? "Shared folders and additional hard drives are unavailable for Apple Pippin."
+                : "Shared folders and additional hard drives are unavailable for Copland."
             Text(message).platinumText(.body)
         } else {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Share a folder from this computer. It appears on the classic Mac's desktop as a disk.")
-                    .platinumText(.body)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 10) {
-                    PlatinumIcon("folder", size: 32)
-                    VStack(alignment: .leading, spacing: 2) {
-                        if let path = config.sharedFolderPath, !path.isEmpty {
-                            Text(URL(fileURLWithPath: path).lastPathComponent).platinumText(.emphasis)
-                            Text(path).platinumText(.detail).lineLimit(1).truncationMode(.middle)
-                        } else {
-                            Text("No folder shared").platinumText(.emphasis)
+                PlatinumGroupBox("Shared Folder") {
+                    if !config.machineFamily.supportsSharedFolder {
+                        Text("Shared folders are unavailable for Mac OS X on Power Mac G4. Use HTTP, FTP, SMB, or disc images instead.")
+                            .platinumText(.detail)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Share a folder from this computer. It appears on the classic Mac's desktop as a disk.")
+                                .platinumText(.small)
+                                .fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: 10) {
+                                PlatinumIcon("folder", size: 32)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    if let path = config.sharedFolderPath, !path.isEmpty {
+                                        Text(URL(fileURLWithPath: path).lastPathComponent).platinumText(.emphasis)
+                                        Text(path).platinumText(.detail).lineLimit(1).truncationMode(.middle)
+                                    } else {
+                                        Text("No folder shared").platinumText(.emphasis)
+                                    }
+                                }
+                                Spacer()
+                            }
+                            HStack(spacing: Platinum.buttonGap) {
+                                PlatinumButton(config.hasSharedFolder ? "Choose Another…" : "Choose Folder…", action: chooseFolder)
+                                if config.hasSharedFolder {
+                                    PlatinumButton("Stop Sharing") { config.sharedFolderPath = nil }
+                                }
+                            }
+                            if config.hasSharedFolder {
+                                Text("Appears as the disk \u{201C}\(config.sharedVolumeName)\u{201D}." +
+                                     (config.bootFromCD && config.cdImagePath?.isEmpty == false
+                                      ? " Sharing is off while the Mac starts up from a CD." : ""))
+                                    .platinumText(.detail)
+                            }
+                            if config.machineFamily == .powerMacG5 {
+                                Text("Exposed over PCI-X (virtio-9p). Mac OS X guests require the osx9p VirtIO 9P kernel extension installed to mount shared folders.")
+                                    .platinumText(.detail)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                     }
-                    Spacer()
                 }
-                HStack(spacing: Platinum.buttonGap) {
-                    PlatinumButton(config.hasSharedFolder ? "Choose Another…" : "Choose Folder…", action: chooseFolder)
-                    if config.hasSharedFolder {
-                        PlatinumButton("Stop Sharing") { config.sharedFolderPath = nil }
+
+                if config.machineFamily.supportsExtraDisks {
+                    PlatinumGroupBox("Additional Hard Drives") {
+                        VStack(alignment: .leading, spacing: 7) {
+                            let extraPaths = config.effectiveExtraDiskPaths
+                            if extraPaths.isEmpty {
+                                Text("Attach up to \(VMConfig.maxExtraDisks) extra hard drive images (.img, .dsk, .raw, or .qcow2) alongside the startup disk.")
+                                    .platinumText(.detail)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } else {
+                                ForEach(Array(extraPaths.enumerated()), id: \.offset) { index, path in
+                                    let exists = FileManager.default.isReadableFile(atPath: path)
+                                    let fmt = VMConfig.diskFormat(for: path).uppercased()
+                                    HStack(spacing: 8) {
+                                        PlatinumIcon("disk", size: 16, dimmed: !exists)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(URL(fileURLWithPath: path).lastPathComponent)
+                                                .platinumText(exists ? .emphasis : .disabled)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                                .help(path)
+                                            Text("Drive \(index + 2) · \(fmt)" + (exists ? "" : " · Missing"))
+                                                .platinumText(.detail)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer(minLength: 6)
+                                        PlatinumButton("Remove", minWidth: 64) {
+                                            removeExtraDisk(at: index)
+                                        }
+                                    }
+                                }
+                            }
+                            HStack(spacing: Platinum.buttonGap) {
+                                PlatinumButton("Add Disk Image…", minWidth: 112, action: addExtraDisk)
+                                    .disabled(extraPaths.count >= VMConfig.maxExtraDisks)
+                                Spacer()
+                                Text("\(extraPaths.count)/\(VMConfig.maxExtraDisks) attached")
+                                    .platinumText(.detail)
+                            }
+                        }
                     }
-                }
-                if config.hasSharedFolder {
-                    Text("Appears as the disk \u{201C}\(config.sharedVolumeName)\u{201D}." +
-                         (config.bootFromCD && config.cdImagePath?.isEmpty == false
-                          ? " Sharing is off while the Mac starts up from a CD." : ""))
-                        .platinumText(.detail)
-                }
-                if config.machineFamily == .powerMacG5 {
-                    Text("Exposed over PCI-X (virtio-9p). Mac OS X guests require the osx9p VirtIO 9P kernel extension installed to mount shared folders.")
-                        .platinumText(.detail)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
+    }
+
+    private func addExtraDisk() {
+        guard config.effectiveExtraDiskPaths.count < VMConfig.maxExtraDisks else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = ["img", "dsk", "raw", "qcow2"].compactMap { UTType(filenameExtension: $0) }
+        panel.message = "Choose an additional hard drive image (.img, .dsk, .raw, or .qcow2)"
+        panel.prompt = "Add"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let path = url.path
+        do {
+            try VMConfig.validateExtraDiskPath(
+                path,
+                existingPaths: config.effectiveExtraDiskPaths,
+                bootDiskURL: config.diskImageURL
+            )
+            var list = config.effectiveExtraDiskPaths
+            list.append(path)
+            config.extraDiskPaths = list
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+            NSSound.beep()
+        }
+    }
+
+    private func removeExtraDisk(at index: Int) {
+        var list = config.effectiveExtraDiskPaths
+        guard list.indices.contains(index) else { return }
+        list.remove(at: index)
+        config.extraDiskPaths = list.isEmpty ? nil : list
+        errorMessage = nil
     }
 
     private func chooseFolder() {

@@ -1,0 +1,82 @@
+diff --git a/target/ppc/int_helper.c b/target/ppc/int_helper.c
+index 20bfc7e..5cd4fbc 100644
+--- a/target/ppc/int_helper.c
++++ b/target/ppc/int_helper.c
+@@ -543,7 +543,9 @@ VARITHFP(maxfp, float32_max, fv_max, false)
+ #undef VARITHFP
+ 
+ #if FV_SIMD
+-#define FV4_MADD(r, a, c, b, nmsub) fv4_madd(r, a, c, b, nmsub)
++#define FV4_MADD(r, a, c, b, nmsub) \
++    (fv_have_fma() ? fv4_madd_fma(r, a, c, b, nmsub) \
++                   : fv4_madd(r, a, c, b, nmsub))
+ #else
+ #define FV4_MADD(r, a, c, b, nmsub) false
+ #endif
+diff --git a/target/ppc/vmx_fast.c.inc b/target/ppc/vmx_fast.c.inc
+index bbdf90b..7589fe7 100644
+--- a/target/ppc/vmx_fast.c.inc
++++ b/target/ppc/vmx_fast.c.inc
+@@ -208,6 +208,7 @@ static inline bool fv_cvt(uint32_t b, uint32_t uim, int64_t *j)
+ #if defined(__x86_64__) || (defined(__i386__) && defined(__SSE2__))
+ #include <emmintrin.h>
+ #include <tmmintrin.h>
++#include <immintrin.h>
+ #include <cpuid.h>
+ #define FV_SIMD 1
+ 
+@@ -326,6 +327,54 @@ static inline bool fv4_madd(ppc_avr_t *r, const ppc_avr_t *a,
+     return true;
+ }
+ 
++/*
++ * RetroBoot: vmaddfp and vnmsubfp with the host's fused multiply-add (FMA3,
++ * on every x86-64 host since Haswell and Piledriver).  A fused single-
++ * precision a * c + b is rounded once, to nearest-even, as vmaddfp is: for
++ * normal-or-zero operands and a result that is normal and above FLT_MIN,
++ * where neither NJ nor tininess can apply, it is the bit pattern softfloat
++ * gives, with no double rounding to rule out.  Any other lane (a zero
++ * result among them: its sign and whether it is exact are decided there)
++ * sends the whole vector to fv4_madd, as before.
++ */
++static bool fv_have_fma(void)
++{
++    static int have = -1;
++
++    if (unlikely(have < 0)) {
++        /* FMA3 and the OS saving AVX state (checked by libgcc) */
++        have = __builtin_cpu_supports("fma");
++    }
++    return have;
++}
++
++static bool __attribute__((target("fma")))
++fv4_madd_fma(ppc_avr_t *r, const ppc_avr_t *a, const ppc_avr_t *c,
++             const ppc_avr_t *b, bool nmsub)
++{
++    __m128i ia = fv4_load(a), ic = fv4_load(c), ib = fv4_load(b);
++    __m128 fa = _mm_castsi128_ps(ia), fc = _mm_castsi128_ps(ic);
++    __m128 fb = _mm_castsi128_ps(ib);
++    /* vnmsubfp is -(a * c - b) */
++    __m128i y = _mm_castps_si128(nmsub ? _mm_fmsub_ps(fa, fc, fb)
++                                       : _mm_fmadd_ps(fa, fc, fb));
++    __m128i ay = _mm_and_si128(y, _mm_set1_epi32(0x7fffffff));
++    __m128i ok = _mm_and_si128(_mm_and_si128(fv4_nz(ia), fv4_nz(ic)),
++                               fv4_nz(ib));
++
++    /* normal, above FLT_MIN, finite (zero excluded, unlike fv4_res) */
++    ok = _mm_and_si128(ok, _mm_cmpgt_epi32(ay, _mm_set1_epi32(0x00800000)));
++    ok = _mm_and_si128(ok, _mm_cmplt_epi32(ay, _mm_set1_epi32(0x7f800000)));
++    if (!fv4_all(ok)) {
++        return fv4_madd(r, a, c, b, nmsub);
++    }
++    if (nmsub) {
++        y = _mm_xor_si128(y, _mm_set1_epi32(0x80000000));
++    }
++    _mm_storeu_si128((__m128i *)r, y);
++    return true;
++}
++
+ /* vmaxfp, vminfp: fv_max, fv_min (equal operands: max(+0,-0) = +0) */
+ static inline bool fv4_maxmin(ppc_avr_t *r, const ppc_avr_t *a,
+                               const ppc_avr_t *b, bool max)

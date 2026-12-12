@@ -1,7 +1,461 @@
-diff --git a/hw/scsi/scsi-disk.c b/hw/scsi/scsi-disk.c
---- a/hw/scsi/scsi-disk.c
-+++ b/hw/scsi/scsi-disk.c
-@@ -1139,6 +1139,7 @@ static int mode_sense_page(SCSIDiskState *s, int page, uint8_t **p_outbuf,
+--- a/hw/scsi/scsi-disk.c	2026-12-11 21:35:01
++++ b/hw/scsi/scsi-disk.c	2026-12-11 21:35:01
+@@ -37,6 +37,7 @@
+ #include "system/block-backend.h"
+ #include "system/blockdev.h"
+ #include "hw/block/block.h"
++#include "block/block_int.h"
+ #include "hw/core/qdev-properties.h"
+ #include "hw/core/qdev-properties-system.h"
+ #include "system/dma.h"
+@@ -45,6 +46,29 @@
+ #include "trace.h"
+ #include "qom/object.h"
+ 
++#define SCSI_CD_READ_SUB_CHANNEL        0x42
++#define SCSI_CD_READ_HEADER             0x44
++#define SCSI_CD_PLAY_AUDIO_10           0x45
++#define SCSI_CD_PLAY_AUDIO_MSF          0x47
++#define SCSI_CD_PLAY_AUDIO_TRACK_INDEX  0x48
++#define SCSI_CD_PAUSE_RESUME            0x4b
++#define SCSI_CD_STOP_PLAY_SCAN          0x4e
++#define SCSI_CD_PLAY_AUDIO_12           0xa5
++
++#define SCSI_CD_AUDIO_STATUS_PLAYING    0x11
++#define SCSI_CD_AUDIO_STATUS_PAUSED     0x12
++#define SCSI_CD_AUDIO_STATUS_COMPLETED  0x13
++#define SCSI_CD_AUDIO_STATUS_NONE       0x15
++
++typedef struct SCSICDCueTrack {
++    uint8_t track_no;
++    uint8_t adr_ctrl;
++    bool is_audio;
++    uint32_t sector_size;
++    uint32_t start_lba;
++    uint32_t length_sectors;
++} SCSICDCueTrack;
++
+ #ifdef __linux
+ #include <scsi/sg.h>
+ #endif
+@@ -112,6 +136,16 @@
+     char *product;
+     char *device_id;
+     char *loadparm;     /* only for s390x */
++    char *cue_path;
++    SCSICDCueTrack *cue_tracks;
++    int cue_tracks_count;
++    uint32_t cue_leadout_lba;
++    uint8_t audio_ctl[14];
++    uint8_t audio_status;
++    uint32_t play_start_lba;
++    uint32_t play_end_lba;
++    uint32_t play_paused_lba;
++    int64_t play_start_ns;
+     bool tray_open;
+     bool tray_locked;
+     /*
+@@ -1125,8 +1159,399 @@
+     memset(outbuf, 0, 8);
+     outbuf[5] = 1; /* CD-ROM */
+     return 8;
++}
++
++static void scsi_cd_reset_audio_ctl(SCSIDiskState *s)
++{
++    memset(s->audio_ctl, 0, sizeof(s->audio_ctl));
++    s->audio_ctl[0] = 0x04; /* SOTC=0, Immed=1 */
++    s->audio_ctl[6] = 0x01; /* Output port 0 -> channel 0 */
++    s->audio_ctl[7] = 0xff; /* Output port 0 volume */
++    s->audio_ctl[8] = 0x02; /* Output port 1 -> channel 1 */
++    s->audio_ctl[9] = 0xff; /* Output port 1 volume */
++}
++
++static void scsi_cd_clear_cue(SCSIDiskState *s)
++{
++    g_free(s->cue_tracks);
++    s->cue_tracks = NULL;
++    s->cue_tracks_count = 0;
++    s->cue_leadout_lba = 0;
++    s->audio_status = SCSI_CD_AUDIO_STATUS_NONE;
++    s->play_start_lba = 0;
++    s->play_end_lba = 0;
++    s->play_paused_lba = 0;
++    s->play_start_ns = 0;
++}
++
++static void scsi_cd_lba_to_msf(uint32_t lba, uint8_t *m, uint8_t *sec, uint8_t *f)
++{
++    uint32_t rb = lba + 150;
++    *m = (uint8_t)(rb / (60 * 75));
++    rb %= (60 * 75);
++    *sec = (uint8_t)(rb / 75);
++    *f = (uint8_t)(rb % 75);
++}
++
++static void scsi_cd_rel_to_msf(uint32_t rel, uint8_t *m, uint8_t *sec, uint8_t *f)
++{
++    *m = (uint8_t)(rel / (60 * 75));
++    rel %= (60 * 75);
++    *sec = (uint8_t)(rel / 75);
++    *f = (uint8_t)(rel % 75);
++}
++
++static int64_t scsi_cd_msf_to_lba(uint8_t m, uint8_t sec, uint8_t f)
++{
++    if (sec >= 60 || f >= 75) {
++        return -1;
++    }
++    return ((int64_t)m * 60 + sec) * 75 + f - 150;
++}
++
++static bool scsi_cd_parse_msf_str(const char *str, uint32_t *frames)
++{
++    unsigned int mm, ss, ff;
++    if (sscanf(str, "%u:%u:%u", &mm, &ss, &ff) != 3) {
++        return false;
++    }
++    if (ss >= 60 || ff >= 75) {
++        return false;
++    }
++    *frames = (mm * 60 + ss) * 75 + ff;
++    return true;
++}
++
++static char *scsi_cd_extract_cue_file(const char *line, const char *cue_dir)
++{
++    const char *q1 = strchr(line, '"');
++    g_autofree char *name = NULL;
++    if (q1) {
++        const char *q2 = strchr(q1 + 1, '"');
++        if (!q2 || q2 <= q1 + 1) {
++            return NULL;
++        }
++        name = g_strndup(q1 + 1, (gsize)(q2 - (q1 + 1)));
++    } else {
++        g_auto(GStrv) parts = g_strsplit_set(line, " \t", 3);
++        if (!parts[0] || !parts[1] || !*parts[1]) {
++            return NULL;
++        }
++        name = g_strdup(parts[1]);
++    }
++    if (g_path_is_absolute(name)) {
++        return g_strdup(name);
++    }
++    return g_build_filename(cue_dir, name, NULL);
++}
++
++static bool scsi_cd_parse_cue_file(SCSIDiskState *s, const char *path)
++{
++    g_autofree char *contents = NULL;
++    gsize length = 0;
++    if (!g_file_get_contents(path, &contents, &length, NULL) || length == 0) {
++        return false;
++    }
++
++    g_autofree char *cue_dir = g_path_get_dirname(path);
++    g_auto(GStrv) lines = g_strsplit(contents, "\n", -1);
++    g_autoptr(GArray) arr = g_array_new(FALSE, TRUE, sizeof(SCSICDCueTrack));
++    g_autofree char *cur_file = NULL;
++    uint32_t next_file_base = 0;
++    uint32_t cur_file_base = 0;
++    uint32_t cur_file_pregap = 0;
++    uint32_t cur_file_ssz = 0;
++    bool cur_has_idx01 = false;
++    uint64_t nb_sectors = 0;
++
++    for (int i = 0; lines[i]; i++) {
++        char *line = g_strstrip(lines[i]);
++        if (!*line) {
++            continue;
++        }
++        if (g_ascii_strncasecmp(line, "FILE ", 5) == 0 ||
++            g_ascii_strncasecmp(line, "FILE\t", 5) == 0) {
++            if (cur_file) {
++                struct stat st;
++                uint64_t fbytes = 0;
++                uint32_t ssz = cur_file_ssz ? cur_file_ssz : 2352;
++                if (stat(cur_file, &st) == 0 && S_ISREG(st.st_mode)) {
++                    fbytes = (uint64_t)st.st_size;
++                } else if (next_file_base == 0 && s->qdev.conf.blk &&
++                           blk_is_available(s->qdev.conf.blk)) {
++                    blk_get_geometry(s->qdev.conf.blk, &nb_sectors);
++                    fbytes = nb_sectors * BDRV_SECTOR_SIZE;
++                    ssz = 2048;
++                }
++                next_file_base = cur_file_base + cur_file_pregap +
++                                 (uint32_t)(fbytes / ssz);
++            }
++            g_free(cur_file);
++            cur_file = scsi_cd_extract_cue_file(line, cue_dir);
++            cur_file_base = next_file_base;
++            cur_file_pregap = 0;
++            cur_file_ssz = 0;
++            continue;
++        }
++
++        if (g_ascii_strncasecmp(line, "TRACK ", 6) == 0 ||
++            g_ascii_strncasecmp(line, "TRACK\t", 6) == 0) {
++            g_auto(GStrv) parts = g_strsplit_set(line, " \t", 4);
++            unsigned long tno = 0;
++            const char *mode = NULL;
++            if (!parts[1] || !parts[2] || !cur_file) {
++                continue;
++            }
++            tno = strtoul(parts[1], NULL, 10);
++            mode = g_strstrip(parts[2]);
++            if (tno < 1 || tno > 99) {
++                continue;
++            }
++            SCSICDCueTrack trk = {
++                .track_no = (uint8_t)tno,
++                .is_audio = (g_ascii_strcasecmp(mode, "AUDIO") == 0),
++                .sector_size = g_str_has_suffix(mode, "/2048") ? 2048 : 2352,
++                .start_lba = cur_file_base + cur_file_pregap,
++            };
++            trk.adr_ctrl = trk.is_audio ? 0x10 : 0x14;
++            if (!cur_file_ssz) {
++                cur_file_ssz = trk.sector_size;
++            }
++            cur_has_idx01 = false;
++            g_array_append_val(arr, trk);
++            continue;
++        }
++
++        if (arr->len == 0) {
++            continue;
++        }
++        SCSICDCueTrack *last = &g_array_index(arr, SCSICDCueTrack, arr->len - 1);
++
++        if (g_ascii_strncasecmp(line, "FLAGS ", 6) == 0) {
++            if (last->is_audio) {
++                if (strstr(line, "PRE") || strstr(line, "pre")) {
++                    last->adr_ctrl |= 0x01;
++                }
++                if (strstr(line, "4CH") || strstr(line, "4ch")) {
++                    last->adr_ctrl |= 0x08;
++                }
++            }
++            if (strstr(line, "DCP") || strstr(line, "dcp")) {
++                last->adr_ctrl |= 0x02;
++            }
++        } else if (g_ascii_strncasecmp(line, "PREGAP ", 7) == 0) {
++            uint32_t frames = 0;
++            const char *tok = g_strstrip(line + 7);
++            if (scsi_cd_parse_msf_str(tok, &frames)) {
++                cur_file_pregap += frames;
++                if (!cur_has_idx01) {
++                    last->start_lba = cur_file_base + cur_file_pregap;
++                }
++            }
++        } else if (g_ascii_strncasecmp(line, "INDEX ", 6) == 0) {
++            g_auto(GStrv) parts = g_strsplit_set(line, " \t", 4);
++            if (parts[1] && parts[2]) {
++                int idx = atoi(parts[1]);
++                uint32_t frames = 0;
++                if (scsi_cd_parse_msf_str(g_strstrip(parts[2]), &frames)) {
++                    if (idx == 1) {
++                        last->start_lba = cur_file_base + cur_file_pregap + frames;
++                        cur_has_idx01 = true;
++                    } else if (idx == 0 && !cur_has_idx01) {
++                        last->start_lba = cur_file_base + cur_file_pregap + frames;
++                    }
++                }
++            }
++        }
++    }
++
++    if (arr->len == 0) {
++        return false;
++    }
++
++    uint32_t leadout = 0;
++    if (cur_file) {
++        struct stat st;
++        uint64_t fbytes = 0;
++        uint32_t ssz = cur_file_ssz ? cur_file_ssz : 2352;
++        if (stat(cur_file, &st) == 0 && S_ISREG(st.st_mode)) {
++            fbytes = (uint64_t)st.st_size;
++        } else if (next_file_base == 0 && s->qdev.conf.blk &&
++                   blk_is_available(s->qdev.conf.blk)) {
++            blk_get_geometry(s->qdev.conf.blk, &nb_sectors);
++            fbytes = nb_sectors * BDRV_SECTOR_SIZE;
++            ssz = 2048;
++        }
++        leadout = cur_file_base + cur_file_pregap + (uint32_t)(fbytes / ssz);
++    }
++    SCSICDCueTrack *last_trk = &g_array_index(arr, SCSICDCueTrack, arr->len - 1);
++    if (leadout <= last_trk->start_lba) {
++        if (s->qdev.conf.blk && blk_is_available(s->qdev.conf.blk) && arr->len == 1) {
++            blk_get_geometry(s->qdev.conf.blk, &nb_sectors);
++            nb_sectors /= MAX(1U, s->qdev.blocksize / BDRV_SECTOR_SIZE);
++            leadout = (uint32_t)nb_sectors;
++        }
++        if (leadout <= last_trk->start_lba) {
++            leadout = last_trk->start_lba + 150;
++        }
++    }
++
++    s->cue_tracks_count = (int)arr->len;
++    s->cue_tracks = (SCSICDCueTrack *)g_array_free(arr, FALSE);
++    arr = NULL;
++    s->cue_leadout_lba = leadout;
++
++    for (int i = 0; i < s->cue_tracks_count; i++) {
++        uint32_t next_lba = (i + 1 < s->cue_tracks_count)
++                            ? s->cue_tracks[i + 1].start_lba
++                            : leadout;
++        s->cue_tracks[i].length_sectors =
++            (next_lba > s->cue_tracks[i].start_lba)
++            ? (next_lba - s->cue_tracks[i].start_lba)
++            : 0;
++    }
++    return true;
+ }
+ 
++static void scsi_cd_load_cue(SCSIDiskState *s)
++{
++    scsi_cd_clear_cue(s);
++    if (s->cue_path && *s->cue_path) {
++        scsi_cd_parse_cue_file(s, s->cue_path);
++        return;
++    }
++    if (!s->qdev.conf.blk) {
++        return;
++    }
++    BlockDriverState *bs = blk_bs(s->qdev.conf.blk);
++    const char *fname = NULL;
++    while (bs) {
++        if (bs->exact_filename[0]) {
++            fname = bs->exact_filename;
++            break;
++        }
++        if (bs->filename[0] && strncmp(bs->filename, "json:", 5) != 0) {
++            fname = bs->filename;
++            break;
++        }
++        bs = bs->file ? bs->file->bs : NULL;
++    }
++    if (!fname || !fname[0]) {
++        return;
++    }
++    g_autofree char *appended = g_strdup_printf("%s.cue", fname);
++    if (g_file_test(appended, G_FILE_TEST_IS_REGULAR) &&
++        scsi_cd_parse_cue_file(s, appended)) {
++        return;
++    }
++    const char *slash = strrchr(fname, '/');
++    const char *dot = strrchr(fname, '.');
++    if (dot && (!slash || dot > slash)) {
++        g_autofree char *stem = g_strndup(fname, (gsize)(dot - fname));
++        g_autofree char *sibling = g_strdup_printf("%s.cue", stem);
++        if (g_file_test(sibling, G_FILE_TEST_IS_REGULAR)) {
++            scsi_cd_parse_cue_file(s, sibling);
++        }
++    }
++}
++
++static uint32_t scsi_cd_total_leadout(SCSIDiskState *s)
++{
++    if (s->cue_tracks_count > 0) {
++        return s->cue_leadout_lba;
++    }
++    uint64_t nb_sectors = 0;
++    if (s->qdev.conf.blk && blk_is_available(s->qdev.conf.blk)) {
++        blk_get_geometry(s->qdev.conf.blk, &nb_sectors);
++        nb_sectors /= MAX(1U, s->qdev.blocksize / BDRV_SECTOR_SIZE);
++    }
++    return (uint32_t)nb_sectors;
++}
++
++static const SCSICDCueTrack *scsi_cd_find_track_by_lba(SCSIDiskState *s,
++                                                       uint32_t lba,
++                                                       SCSICDCueTrack *fallback)
++{
++    if (s->cue_tracks_count <= 0) {
++        fallback->track_no = 1;
++        fallback->adr_ctrl = 0x14;
++        fallback->is_audio = false;
++        fallback->sector_size = 2048;
++        fallback->start_lba = 0;
++        fallback->length_sectors = scsi_cd_total_leadout(s);
++        return fallback;
++    }
++    const SCSICDCueTrack *best = &s->cue_tracks[0];
++    for (int i = 0; i < s->cue_tracks_count; i++) {
++        if (s->cue_tracks[i].start_lba <= lba) {
++            best = &s->cue_tracks[i];
++        } else {
++            break;
++        }
++    }
++    return best;
++}
++
++static const SCSICDCueTrack *scsi_cd_find_track_by_num(SCSIDiskState *s,
++                                                       uint8_t track_no,
++                                                       SCSICDCueTrack *fallback)
++{
++    if (s->cue_tracks_count <= 0) {
++        if (track_no == 1) {
++            return scsi_cd_find_track_by_lba(s, 0, fallback);
++        }
++        return NULL;
++    }
++    for (int i = 0; i < s->cue_tracks_count; i++) {
++        if (s->cue_tracks[i].track_no == track_no) {
++            return &s->cue_tracks[i];
++        }
++    }
++    return NULL;
++}
++
++static uint32_t scsi_cd_current_play_lba(SCSIDiskState *s)
++{
++    if (s->audio_status == SCSI_CD_AUDIO_STATUS_PLAYING) {
++        int64_t elapsed_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->play_start_ns;
++        if (elapsed_ns < 0) {
++            elapsed_ns = 0;
++        }
++        uint64_t delta_sec = (uint64_t)muldiv64((uint64_t)elapsed_ns, 75,
++                                               NANOSECONDS_PER_SECOND);
++        uint64_t cur = (uint64_t)s->play_start_lba + delta_sec;
++        if (cur >= s->play_end_lba) {
++            s->audio_status = SCSI_CD_AUDIO_STATUS_COMPLETED;
++            s->play_paused_lba = s->play_end_lba;
++            return s->play_end_lba;
++        }
++        return (uint32_t)cur;
++    }
++    if (s->audio_status == SCSI_CD_AUDIO_STATUS_PAUSED ||
++        s->audio_status == SCSI_CD_AUDIO_STATUS_COMPLETED) {
++        return s->play_paused_lba;
++    }
++    return 0;
++}
++
++static int scsi_cd_start_audio_play(SCSIDiskState *s, uint32_t start_lba,
++                                    uint32_t end_lba)
++{
++    uint32_t leadout = scsi_cd_total_leadout(s);
++    if (start_lba > leadout || end_lba > leadout || end_lba < start_lba) {
++        return -1;
++    }
++    if (end_lba == start_lba) {
++        return 0;
++    }
++    s->play_start_lba = start_lba;
++    s->play_end_lba = end_lba;
++    s->play_paused_lba = start_lba;
++    s->play_start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    s->audio_status = SCSI_CD_AUDIO_STATUS_PLAYING;
++    return 0;
++}
++
+ static int mode_sense_page(SCSIDiskState *s, int page, uint8_t **p_outbuf,
+                            int page_control)
+ {
+@@ -1139,6 +1564,7 @@
          [MODE_PAGE_AUDIO_CTL]              = (1 << TYPE_ROM),
          [MODE_PAGE_CAPABILITIES]           = (1 << TYPE_ROM),
          [MODE_PAGE_APPLE_VENDOR]           = (1 << TYPE_DISK) | (1 << TYPE_ROM),
@@ -9,7 +463,24 @@ diff --git a/hw/scsi/scsi-disk.c b/hw/scsi/scsi-disk.c
      };
  
      uint8_t *p = *p_outbuf + 2;
-@@ -1301,6 +1302,20 @@ static int mode_sense_page(SCSIDiskState *s, int page, uint8_t **p_outbuf,
+@@ -1254,6 +1680,16 @@
+ 
+     case MODE_PAGE_AUDIO_CTL:
+         length = 14;
++        if (page_control == 1) {
++            memset(p, 0, length);
++            p[0] = 0x06;
++            p[6] = 0x0f;
++            p[7] = 0xff;
++            p[8] = 0x0f;
++            p[9] = 0xff;
++        } else {
++            memcpy(p, s->audio_ctl, length);
++        }
+         break;
+ 
+     case MODE_PAGE_CAPABILITIES:
+@@ -1301,6 +1737,20 @@
              return -1;
          }
  
@@ -30,7 +501,121 @@ diff --git a/hw/scsi/scsi-disk.c b/hw/scsi/scsi-disk.c
      case MODE_PAGE_VENDOR_SPECIFIC:
          if (s->qdev.type == TYPE_DISK && (s->quirks &
              (1 << SCSI_DISK_QUIRK_MODE_PAGE_VENDOR_SPECIFIC_APPLE))) {
-@@ -1453,6 +1468,9 @@ static int scsi_disk_emulate_read_toc(SCSIRequest *req, uint8_t *outbuf)
+@@ -1444,7 +1894,113 @@
+     }
+     return buflen;
+ }
++
++static int scsi_cd_emulate_cue_read_toc(SCSIDiskState *s, uint8_t *outbuf,
++                                        int msf, int format, int start_track)
++{
++    int n = s->cue_tracks_count;
++    uint8_t first_trk = s->cue_tracks[0].track_no;
++    uint8_t last_trk = s->cue_tracks[n - 1].track_no;
++    uint8_t *q = outbuf + 4;
++    int len;
+ 
++    switch (format) {
++    case 0: {
++        if (start_track > last_trk && start_track != 0xAA) {
++            return -1;
++        }
++        outbuf[2] = first_trk;
++        outbuf[3] = last_trk;
++        for (int i = 0; i < n; i++) {
++            const SCSICDCueTrack *t = &s->cue_tracks[i];
++            if (start_track != 0 && t->track_no < start_track) {
++                continue;
++            }
++            *q++ = 0;
++            *q++ = t->adr_ctrl;
++            *q++ = t->track_no;
++            *q++ = 0;
++            if (msf) {
++                *q++ = 0;
++                scsi_cd_lba_to_msf(t->start_lba, q, q + 1, q + 2);
++                q += 3;
++            } else {
++                stl_be_p(q, t->start_lba);
++                q += 4;
++            }
++        }
++        /* Lead-out track 0xAA */
++        *q++ = 0;
++        *q++ = s->cue_tracks[n - 1].adr_ctrl;
++        *q++ = 0xAA;
++        *q++ = 0;
++        if (msf) {
++            *q++ = 0;
++            scsi_cd_lba_to_msf(s->cue_leadout_lba, q, q + 1, q + 2);
++            q += 3;
++        } else {
++            stl_be_p(q, s->cue_leadout_lba);
++            q += 4;
++        }
++        len = (int)(q - outbuf);
++        stw_be_p(outbuf, len - 2);
++        return len;
++    }
++    case 1:
++        memset(outbuf, 0, 12);
++        outbuf[1] = 0x0a;
++        outbuf[2] = 0x01;
++        outbuf[3] = 0x01;
++        outbuf[5] = s->cue_tracks[0].adr_ctrl;
++        outbuf[6] = first_trk;
++        if (msf) {
++            outbuf[8] = 0;
++            scsi_cd_lba_to_msf(s->cue_tracks[0].start_lba,
++                               &outbuf[9], &outbuf[10], &outbuf[11]);
++        } else {
++            stl_be_p(&outbuf[8], s->cue_tracks[0].start_lba);
++        }
++        return 12;
++    case 2: {
++        if (start_track > 1) {
++            return -1;
++        }
++        outbuf[2] = 0x01;
++        outbuf[3] = 0x01;
++        /* Point A0: first track in session */
++        memset(q, 0, 11);
++        q[0] = 1; q[1] = s->cue_tracks[0].adr_ctrl; q[3] = 0xA0;
++        q[8] = first_trk; q[9] = 0x00;
++        q += 11;
++        /* Point A1: last track in session */
++        memset(q, 0, 11);
++        q[0] = 1; q[1] = s->cue_tracks[n - 1].adr_ctrl; q[3] = 0xA1;
++        q[8] = last_trk;
++        q += 11;
++        /* Point A2: lead-out MSF */
++        memset(q, 0, 11);
++        q[0] = 1; q[1] = s->cue_tracks[n - 1].adr_ctrl; q[3] = 0xA2;
++        scsi_cd_lba_to_msf(s->cue_leadout_lba, q + 8, q + 9, q + 10);
++        q += 11;
++        /* Track descriptors 1..N */
++        for (int i = 0; i < n; i++) {
++            const SCSICDCueTrack *t = &s->cue_tracks[i];
++            memset(q, 0, 11);
++            q[0] = 1;
++            q[1] = t->adr_ctrl;
++            q[3] = t->track_no;
++            scsi_cd_lba_to_msf(t->start_lba, q + 8, q + 9, q + 10);
++            q += 11;
++        }
++        len = (int)(q - outbuf);
++        stw_be_p(outbuf, len - 2);
++        return len;
++    }
++    default:
++        return -1;
++    }
++}
++
+ static int scsi_disk_emulate_read_toc(SCSIRequest *req, uint8_t *outbuf)
+ {
+     SCSIDiskState *s = DO_UPCAST(SCSIDiskState, qdev, req->dev);
+@@ -1453,9 +2009,15 @@
  
      msf = req->cmd.buf[1] & 2;
      format = req->cmd.buf[2] & 0xf;
@@ -38,9 +623,16 @@ diff --git a/hw/scsi/scsi-disk.c b/hw/scsi/scsi-disk.c
 +        format = (req->cmd.buf[9] >> 6) & 0x3;
 +    }
      start_track = req->cmd.buf[6];
-     blk_get_geometry(s->qdev.conf.blk, &nb_sectors);
+-    blk_get_geometry(s->qdev.conf.blk, &nb_sectors);
      trace_scsi_disk_emulate_read_toc(start_track, format, msf >> 1);
-@@ -1468,6 +1486,15 @@ static int scsi_disk_emulate_read_toc(SCSIRequest *req, uint8_t *outbuf)
++    if (s->cue_tracks_count > 0) {
++        return scsi_cd_emulate_cue_read_toc(s, outbuf, msf, format, start_track);
++    }
++    blk_get_geometry(s->qdev.conf.blk, &nb_sectors);
+     nb_sectors /= s->qdev.blocksize / BDRV_SECTOR_SIZE;
+     switch (format) {
+     case 0:
+@@ -1468,6 +2030,15 @@
          outbuf[1] = 0x0a;
          outbuf[2] = 0x01;
          outbuf[3] = 0x01;
@@ -56,20 +648,217 @@ diff --git a/hw/scsi/scsi-disk.c b/hw/scsi/scsi-disk.c
          break;
      case 2:
          toclen = cdrom_read_toc_raw(nb_sectors, outbuf, msf, start_track);
-@@ -1698,6 +1725,12 @@ static void scsi_disk_emulate_mode_select(SCSIDiskReq *r, uint8_t *inbuf)
+@@ -1476,6 +2047,65 @@
+         return -1;
+     }
+     return toclen;
++}
++
++static int scsi_cd_emulate_read_sub_channel(SCSIDiskState *s, SCSIRequest *req,
++                                            uint8_t *outbuf)
++{
++    bool msf = (req->cmd.buf[1] & 2) != 0;
++    bool subq = (req->cmd.buf[2] & 0x40) != 0;
++    uint8_t fmt = req->cmd.buf[3];
++    uint32_t cur_lba = scsi_cd_current_play_lba(s);
++
++    outbuf[0] = 0;
++    outbuf[1] = s->audio_status;
++    if (!subq) {
++        stw_be_p(&outbuf[2], 0);
++        return 4;
++    }
++    if (fmt != 0x00 && fmt != 0x01) {
++        return -1;
++    }
++
++    SCSICDCueTrack fb;
++    const SCSICDCueTrack *trk = scsi_cd_find_track_by_lba(s, cur_lba, &fb);
++    uint32_t rel_lba = cur_lba >= trk->start_lba ? cur_lba - trk->start_lba : 0;
++
++    stw_be_p(&outbuf[2], 12);
++    outbuf[4] = 0x01;
++    outbuf[5] = trk->adr_ctrl;
++    outbuf[6] = trk->track_no;
++    outbuf[7] = 0x01;
++    if (msf) {
++        outbuf[8] = 0;
++        scsi_cd_lba_to_msf(cur_lba, &outbuf[9], &outbuf[10], &outbuf[11]);
++        outbuf[12] = 0;
++        scsi_cd_rel_to_msf(rel_lba, &outbuf[13], &outbuf[14], &outbuf[15]);
++    } else {
++        stl_be_p(&outbuf[8], cur_lba);
++        stl_be_p(&outbuf[12], rel_lba);
++    }
++    return 16;
++}
++
++static int scsi_cd_emulate_read_header(SCSIDiskState *s, SCSIRequest *req,
++                                       uint8_t *outbuf)
++{
++    bool msf = (req->cmd.buf[1] & 2) != 0;
++    uint32_t lba = ldl_be_p(&req->cmd.buf[2]);
++    if (lba >= scsi_cd_total_leadout(s)) {
++        return -1;
++    }
++    SCSICDCueTrack fb;
++    const SCSICDCueTrack *trk = scsi_cd_find_track_by_lba(s, lba, &fb);
++    outbuf[0] = trk->is_audio ? 0x00 : 0x01;
++    if (msf) {
++        outbuf[4] = 0;
++        scsi_cd_lba_to_msf(lba, &outbuf[5], &outbuf[6], &outbuf[7]);
++    } else {
++        stl_be_p(&outbuf[4], lba);
++    }
++    return 8;
+ }
+ 
+ static int scsi_disk_emulate_start_stop(SCSIDiskReq *r)
+@@ -1581,6 +2211,9 @@
+     case MODE_PAGE_CACHING:
+         blk_set_enable_write_cache(s->qdev.conf.blk, (p[0] & 4) != 0);
+         break;
++    case MODE_PAGE_AUDIO_CTL:
++        memcpy(s->audio_ctl, p, sizeof(s->audio_ctl));
++        break;
+ 
+     default:
+         break;
+@@ -1697,6 +2330,15 @@
+ 
      len -= bd_len;
      p += bd_len;
- 
++
 +    if (s->qdev.type == TYPE_ROM &&
 +        (s->quirks & (1 << SCSI_DISK_QUIRK_MODE_PAGE_VENDOR_SPECIFIC_APPLE))) {
++        if (len >= 2 + (int)sizeof(s->audio_ctl) && (p[0] & 0x3f) == MODE_PAGE_AUDIO_CTL) {
++            memcpy(s->audio_ctl, p + 2, sizeof(s->audio_ctl));
++        }
 +        scsi_req_complete(&r->req, GOOD);
 +        return;
 +    }
-+
+ 
      /* Ensure no change is made if there is an error!  */
      for (pass = 0; pass < 2; pass++) {
-         if (mode_select_pages(r, p, len, pass == 1) < 0) {
-@@ -2270,6 +2303,11 @@ static int32_t scsi_disk_emulate_command(SCSIRequest *req, uint8_t *buf)
+@@ -2241,7 +2883,11 @@
+         return 0;
+     case SEEK_10:
+         trace_scsi_disk_emulate_command_SEEK_10(r->req.cmd.lba);
+-        if (r->req.cmd.lba > s->qdev.max_lba) {
++        if (s->qdev.type == TYPE_ROM && s->cue_tracks_count > 0) {
++            if (r->req.cmd.lba >= s->cue_leadout_lba) {
++                goto illegal_lba;
++            }
++        } else if (r->req.cmd.lba > s->qdev.max_lba) {
+             goto illegal_lba;
+         }
+         break;
+@@ -2252,8 +2898,104 @@
+         trace_scsi_disk_emulate_command_MODE_SELECT_10(r->req.cmd.xfer);
+         break;
+     case UNMAP:
++        if (s->qdev.type == TYPE_ROM) {
++            buflen = scsi_cd_emulate_read_sub_channel(s, req, outbuf);
++            if (buflen < 0) {
++                goto illegal_request;
++            }
++            break;
++        }
+         trace_scsi_disk_emulate_command_UNMAP(r->req.cmd.xfer);
++        break;
++    case REPORT_DENSITY_SUPPORT: /* SCSI_CD_READ_HEADER */
++        if (s->qdev.type != TYPE_ROM) {
++            goto illegal_request;
++        }
++        buflen = scsi_cd_emulate_read_header(s, req, outbuf);
++        if (buflen < 0) {
++            goto illegal_lba;
++        }
++        break;
++    case SCSI_CD_PLAY_AUDIO_10:
++        if (s->qdev.type != TYPE_ROM) {
++            goto illegal_request;
++        } else {
++            uint32_t start = ldl_be_p(&buf[2]);
++            uint32_t plen = lduw_be_p(&buf[7]);
++            if (scsi_cd_start_audio_play(s, start, start + plen) < 0) {
++                goto illegal_lba;
++            }
++        }
++        break;
++    case SCSI_CD_PLAY_AUDIO_12:
++        if (s->qdev.type != TYPE_ROM) {
++            goto illegal_request;
++        } else {
++            uint32_t start = ldl_be_p(&buf[2]);
++            uint32_t plen = ldl_be_p(&buf[6]);
++            if (scsi_cd_start_audio_play(s, start, start + plen) < 0) {
++                goto illegal_lba;
++            }
++        }
++        break;
++    case SCSI_CD_PLAY_AUDIO_MSF:
++        if (s->qdev.type != TYPE_ROM) {
++            goto illegal_request;
++        } else {
++            int64_t slba = (buf[3] == 0xff && buf[4] == 0xff && buf[5] == 0xff)
++                           ? (int64_t)scsi_cd_current_play_lba(s)
++                           : scsi_cd_msf_to_lba(buf[3], buf[4], buf[5]);
++            int64_t elba = scsi_cd_msf_to_lba(buf[6], buf[7], buf[8]);
++            if (slba < 0 || elba < 0 || elba < slba ||
++                scsi_cd_start_audio_play(s, (uint32_t)slba, (uint32_t)elba) < 0) {
++                goto illegal_lba;
++            }
++        }
++        break;
++    case SANITIZE: /* SCSI_CD_PLAY_AUDIO_TRACK_INDEX */
++        if (s->qdev.type != TYPE_ROM) {
++            goto illegal_request;
++        } else {
++            SCSICDCueTrack fb1, fb2;
++            const SCSICDCueTrack *t1 = scsi_cd_find_track_by_num(s, buf[4], &fb1);
++            const SCSICDCueTrack *t2 = scsi_cd_find_track_by_num(s, buf[7], &fb2);
++            uint32_t leadout = scsi_cd_total_leadout(s);
++            if (!t1 || !t2 || t2->start_lba < t1->start_lba) {
++                goto illegal_lba;
++            }
++            uint32_t end_lba = t2->start_lba + t2->length_sectors;
++            if (end_lba > leadout) {
++                end_lba = leadout;
++            }
++            if (scsi_cd_start_audio_play(s, t1->start_lba, end_lba) < 0) {
++                goto illegal_lba;
++            }
++        }
+         break;
++    case SCSI_CD_PAUSE_RESUME:
++        if (s->qdev.type != TYPE_ROM) {
++            goto illegal_request;
++        }
++        if (buf[8] & 1) {
++            if (s->audio_status == SCSI_CD_AUDIO_STATUS_PAUSED) {
++                s->play_start_lba = s->play_paused_lba;
++                s->play_start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++                s->audio_status = SCSI_CD_AUDIO_STATUS_PLAYING;
++            }
++        } else {
++            if (s->audio_status == SCSI_CD_AUDIO_STATUS_PLAYING) {
++                s->play_paused_lba = scsi_cd_current_play_lba(s);
++                s->audio_status = SCSI_CD_AUDIO_STATUS_PAUSED;
++            }
++        }
++        break;
++    case SCSI_CD_STOP_PLAY_SCAN:
++        if (s->qdev.type != TYPE_ROM) {
++            goto illegal_request;
++        }
++        s->audio_status = SCSI_CD_AUDIO_STATUS_NONE;
++        s->play_paused_lba = 0;
++        break;
+     case VERIFY_10:
+     case VERIFY_12:
+     case VERIFY_16:
+@@ -2270,6 +3012,11 @@
      case FORMAT_UNIT:
          trace_scsi_disk_emulate_command_FORMAT_UNIT(r->req.cmd.xfer);
          break;
@@ -81,11 +870,95 @@ diff --git a/hw/scsi/scsi-disk.c b/hw/scsi/scsi-disk.c
      default:
          trace_scsi_disk_emulate_command_UNKNOWN(buf[0],
                                                  scsi_command_name(buf[0]));
-@@ -2684,6 +2722,7 @@ static const SCSIReqOps *const scsi_disk_reqops_dispatch[256] = {
+@@ -2457,6 +3204,11 @@
+     scsi_device_set_ua(&s->qdev, SENSE_CODE(UNIT_ATTENTION_NO_MEDIUM));
+     s->media_event = true;
+     s->eject_request = false;
++    if (load) {
++        scsi_cd_load_cue(s);
++    } else {
++        scsi_cd_clear_cue(s);
++    }
+ }
+ 
+ static void scsi_cd_eject_request_cb(void *opaque, bool force)
+@@ -2650,9 +3402,47 @@
+         s->product = g_strdup("QEMU CD-ROM");
+     }
+     scsi_realize(&s->qdev, errp);
++    scsi_cd_reset_audio_ctl(s);
++    scsi_cd_load_cue(s);
+ }
+ 
++static void scsi_cd_unrealize(SCSIDevice *dev)
++{
++    SCSIDiskState *s = DO_UPCAST(SCSIDiskState, qdev, dev);
++    scsi_cd_clear_cue(s);
++    scsi_unrealize(dev);
++}
+ 
++static int scsi_cd_parse_cdb(SCSIDevice *d, SCSICommand *cmd,
++                             uint8_t *buf, size_t buf_len,
++                             void *hba_private)
++{
++    int ret = scsi_req_parse_cdb(d, cmd, buf, buf_len);
++    if (ret != 0) {
++        return ret;
++    }
++    switch (buf[0]) {
++    case SCSI_CD_READ_SUB_CHANNEL:
++    case SCSI_CD_READ_HEADER:
++        cmd->xfer = lduw_be_p(&buf[7]);
++        cmd->mode = cmd->xfer ? SCSI_XFER_FROM_DEV : SCSI_XFER_NONE;
++        break;
++    case SCSI_CD_PLAY_AUDIO_10:
++    case SCSI_CD_PLAY_AUDIO_MSF:
++    case SCSI_CD_PLAY_AUDIO_TRACK_INDEX:
++    case SCSI_CD_PAUSE_RESUME:
++    case SCSI_CD_STOP_PLAY_SCAN:
++    case SCSI_CD_PLAY_AUDIO_12:
++        cmd->xfer = 0;
++        cmd->mode = SCSI_XFER_NONE;
++        break;
++    default:
++        break;
++    }
++    return 0;
++}
++
++
+ static const SCSIReqOps scsi_disk_emulate_reqops = {
+     .size         = sizeof(SCSIDiskReq),
+     .free_req     = scsi_free_request,
+@@ -2684,6 +3474,14 @@
      [ALLOW_MEDIUM_REMOVAL]            = &scsi_disk_emulate_reqops,
      [READ_CAPACITY_10]                = &scsi_disk_emulate_reqops,
      [READ_TOC]                        = &scsi_disk_emulate_reqops,
++    [REPORT_DENSITY_SUPPORT]          = &scsi_disk_emulate_reqops,
++    [SCSI_CD_PLAY_AUDIO_10]           = &scsi_disk_emulate_reqops,
++    [SCSI_CD_PLAY_AUDIO_MSF]          = &scsi_disk_emulate_reqops,
++    [SANITIZE]                        = &scsi_disk_emulate_reqops,
++    [SCSI_CD_PAUSE_RESUME]            = &scsi_disk_emulate_reqops,
++    [SCSI_CD_STOP_PLAY_SCAN]          = &scsi_disk_emulate_reqops,
++    [SCSI_CD_PLAY_AUDIO_12]           = &scsi_disk_emulate_reqops,
 +    [SET_CD_SPEED]                    = &scsi_disk_emulate_reqops,
      [READ_DVD_STRUCTURE]              = &scsi_disk_emulate_reqops,
      [READ_DISC_INFORMATION]           = &scsi_disk_emulate_reqops,
      [GET_CONFIGURATION]               = &scsi_disk_emulate_reqops,
+@@ -3358,6 +4156,7 @@
+                     0),
+     DEFINE_PROP_BIT("quirk_mode_page_truncated", SCSIDiskState, quirks,
+                     SCSI_DISK_QUIRK_MODE_PAGE_TRUNCATED, 0),
++    DEFINE_PROP_STRING("cue", SCSIDiskState, cue_path),
+ };
+ 
+ static void scsi_cd_class_initfn(ObjectClass *klass, const void *data)
+@@ -3366,6 +4165,8 @@
+     SCSIDeviceClass *sc = SCSI_DEVICE_CLASS(klass);
+ 
+     sc->realize      = scsi_cd_realize;
++    sc->unrealize    = scsi_cd_unrealize;
++    sc->parse_cdb    = scsi_cd_parse_cdb;
+     sc->alloc_req    = scsi_new_request;
+     sc->unit_attention_reported = scsi_disk_unit_attention_reported;
+     dc->desc = "virtual SCSI CD-ROM";

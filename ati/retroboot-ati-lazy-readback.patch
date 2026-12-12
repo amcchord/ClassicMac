@@ -1,0 +1,246 @@
+diff --git a/hw/display/ati.c b/hw/display/ati.c
+index 5385de5..e4e83da 100644
+--- a/hw/display/ati.c
++++ b/hw/display/ati.c
+@@ -1611,6 +1611,7 @@ static const Property ati_vga_properties[] = {
+     DEFINE_PROP_BOOL("x-2d-sync-range", ATIVGAState, sync2d_range, true),
+     DEFINE_PROP_BOOL("x-track-retire", ATIVGAState, track_retire, true),
+     DEFINE_PROP_BOOL("x-gl-present", ATIVGAState, gl_present, true),
++    DEFINE_PROP_BOOL("x-lazy-readback", ATIVGAState, lazy_readback, true),
+     DEFINE_PROP_UINT16("x-device-id", ATIVGAState, dev_id,
+                        PCI_DEVICE_ID_ATI_RAGE128_PF),
+     DEFINE_PROP_BOOL("guest_hwcursor", ATIVGAState, cursor_guest_mode, false),
+diff --git a/hw/display/ati_3d.c b/hw/display/ati_3d.c
+index a6fec15..81a54de 100644
+--- a/hw/display/ati_3d.c
++++ b/hw/display/ati_3d.c
+@@ -175,7 +175,15 @@ struct ATI3DState {
+     uint64_t gl_fills;          /* RetroBoot: 2D fills done as GL clears */
+     uint64_t rb_why[ATI_SYNC_N];      /* readbacks by cause: 2D, status read, vblank */
+     uint64_t vb_fetch, vb_idx;        /* vertices fetched and decoded / drawn, 3D_RNDR_GEN_INDX_PRIM */
+-    char stats[768];
++    /* RetroBoot: CPU access traps over GL-owned targets (x-lazy-readback) */
++    MemoryRegion trap_mr[MAX_TRACK];
++    struct ATITrap {
++        ATIVGAState *s;
++        bool on;
++        uint64_t start, end;            /* VRAM offsets, page-rounded */
++    } trap[MAX_TRACK];
++    uint64_t trap_arms, trap_hits, trap_reads;
++    char stats[1280];
+     char gl_info[256];                /* ClassicMac: host GL renderer, "" when off */
+ };
+ 
+@@ -372,6 +380,153 @@ static void track_readback(ATIVGAState *s, ATITrack *k)
+     t->readbacks++;
+ }
+ 
++/*
++ * RetroBoot: lazy readback of 3D output (x-lazy-readback, default on).
++ *
++ * A status read that says the engine is idle (RBBM_STATUS, GUI_STAT,
++ * WAIT_UNTIL) has to make every pixel the engine drew visible to the CPU.
++ * It did so by reading back every GL-owned target synchronously.  UT99
++ * polls status two or three times a frame, so with page flipping off it
++ * waited for the back buffer and the presented frame every frame (2.8 ms,
++ * about 19% of the time), though it never reads them with the CPU.
++ *
++ * Here the status read arms a trap instead: an MMIO region over the VRAM of
++ * each GL-owned target, overlaid on the VRAM region, so the CPU's next read
++ * or write there (through either aperture) first reads back the targets it
++ * meets, exactly as the status read would have, then removes the trap and
++ * completes the access in VRAM.  What the CPU can observe is unchanged: any
++ * access after the idle status sees the engine's output.  The engine's own
++ * views of VRAM (2D engine, display, texture fetch) do not go through the
++ * CPU's address space and keep their own syncs.  A trap left over VRAM that
++ * is current costs nothing until touched, so traps stay armed until a CPU
++ * access hits them; one that no longer matches its target is moved at the
++ * next status read.  Targets outside VRAM (AGP) are read back as before.
++ */
++static void ati_trap_hit(ATIVGAState *s, uint64_t off, unsigned size)
++{
++    ATI3DState *t = s->r3d;
++    bool hit[MAX_TRACK] = { false }, any = false;
++
++    for (int i = 0; i < MAX_TRACK; i++) {
++        struct ATITrap *p = &t->trap[i];
++        if (p->on && off < p->end && off + size > p->start) {
++            hit[i] = any = true;
++            if (t->track[i].gl_owned) {
++                t->trap_reads++;
++                track_readback(s, &t->track[i]);     /* may drop the BQL */
++            }
++        }
++    }
++    if (!any) {
++        /* the rest of an access begun on the old memory map (a device or
++         * monitor read of many words keeps it): VRAM is current */
++        return;
++    }
++    t->trap_hits++;
++    memory_region_transaction_begin();
++    for (int i = 0; i < MAX_TRACK; i++) {
++        if (hit[i] && t->trap[i].on) {
++            memory_region_set_enabled(&t->trap_mr[i], false);
++            t->trap[i].on = false;
++        }
++    }
++    memory_region_transaction_commit();
++    ati_flip_settle(s);
++}
++
++static uint64_t ati_trap_read(void *opaque, hwaddr addr, unsigned size)
++{
++    struct ATITrap *p = opaque;
++    ATIVGAState *s = p->s;
++    uint64_t off = p->start + addr;
++
++    ati_trap_hit(s, off, size);
++    return ldn_be_p(s->vga.vram_ptr + off, size);
++}
++
++static void ati_trap_write(void *opaque, hwaddr addr, uint64_t val,
++                           unsigned size)
++{
++    struct ATITrap *p = opaque;
++    ATIVGAState *s = p->s;
++    uint64_t off = p->start + addr;
++
++    ati_trap_hit(s, off, size);
++    stn_be_p(s->vga.vram_ptr + off, size, val);
++    memory_region_set_dirty(&s->vga.vram, off, size);
++}
++
++/* VRAM's bytes as the CPU sees them: big-endian target, no swapping */
++static const MemoryRegionOps ati_trap_ops = {
++    .read = ati_trap_read,
++    .write = ati_trap_write,
++    .endianness = DEVICE_BIG_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
++    .impl = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
++};
++
++#define ATI_TRAP_ALIGN 4096
++
++/* inside a memory transaction; false: not in VRAM, no trap */
++static bool track_trap_arm(ATIVGAState *s, int i)
++{
++    ATI3DState *t = s->r3d;
++    ATITrack *k = &t->track[i];
++    struct ATITrap *p = &t->trap[i];
++    uint64_t koff, contig, start, end;
++    uint64_t klen = (uint64_t)k->img.pitch * k->img.h;
++
++    if (ati_mc_translate(s, k->img.mc, &koff, &contig) != ATI_MC_VRAM ||
++        koff + klen > s->vga.vram_size) {
++        return false;
++    }
++    start = QEMU_ALIGN_DOWN(koff, ATI_TRAP_ALIGN);
++    end = MIN(QEMU_ALIGN_UP(koff + klen, ATI_TRAP_ALIGN), s->vga.vram_size);
++    if (p->on && p->start == start && p->end == end) {
++        return true;
++    }
++    memory_region_set_size(&t->trap_mr[i], end - start);
++    memory_region_set_address(&t->trap_mr[i], start);
++    memory_region_set_enabled(&t->trap_mr[i], true);
++    p->on = true;
++    p->start = start;
++    p->end = end;
++    t->trap_arms++;
++    return true;
++}
++
++static void ati_3d_sync_lazy(ATIVGAState *s)
++{
++    ATI3DState *t = s->r3d;
++    bool arm[MAX_TRACK] = { false };
++
++    ati_3d_land(s);                     /* finished readbacks, no waiting */
++    for (int i = 0; i < MAX_TRACK; i++) {
++        ATITrack *k = &t->track[i];
++        uint64_t koff, contig;
++        uint64_t klen = (uint64_t)k->img.pitch * k->img.h;
++
++        if (!k->gl_owned) {
++            continue;
++        }
++        if (ati_mc_translate(s, k->img.mc, &koff, &contig) == ATI_MC_VRAM &&
++            koff + klen <= s->vga.vram_size) {
++            arm[i] = true;
++        } else {
++            t->rb_why[ATI_SYNC_STATUS]++;
++            track_readback(s, k);       /* may drop the BQL */
++        }
++    }
++    memory_region_transaction_begin();
++    for (int i = 0; i < MAX_TRACK; i++) {
++        if (arm[i] && t->track[i].gl_owned) {
++            track_trap_arm(s, i);
++        }
++    }
++    memory_region_transaction_commit();
++    ati_flip_settle(s);
++}
++
+ void ati_3d_sync(ATIVGAState *s, int why)
+ {
+     ATI3DState *t = s->r3d;
+@@ -379,6 +534,10 @@ void ati_3d_sync(ATIVGAState *s, int why)
+     if (!t || !t->r) {
+         return;
+     }
++    if (why == ATI_SYNC_STATUS && s->lazy_readback) {
++        ati_3d_sync_lazy(s);
++        return;
++    }
+     /*
+      * Frames in flight first, then the flip waiting for one settles, and only
+      * then are other targets read back into VRAM.  With off-screen 2D fills
+@@ -2040,14 +2199,17 @@ const char *ati_3d_stats(ATIVGAState *s)
+              " flips=%" PRIu64 " joined=%" PRIu64 " flip_waits=%" PRIu64
+              " vb_fetch=%" PRIu64 " vb_idx=%" PRIu64 " gl_fills=%" PRIu64
+              " tracks_retired=%" PRIu64 " gl_presents=%" PRIu64
+-             " present_waits=%" PRIu64 " cpu_merges=%" PRIu64 " gl=%s",
++             " present_waits=%" PRIu64 " cpu_merges=%" PRIu64
++             " trap_arms=%" PRIu64 " trap_hits=%" PRIu64 " trap_reads=%" PRIu64
++             " gl=%s",
+              t->draws, t->verts, t->readbacks, t->uploads, t->texuploads,
+              t->texhits, t->tex_live, t->tex_evictions,
+              t->zclears, t->upload_skips, t->rb_why[ATI_SYNC_2D],
+              t->rb_why[ATI_SYNC_STATUS], t->rb_why[ATI_SYNC_VBLANK], t->flips,
+              t->readbacks_joined, t->vblank_waits, t->vb_fetch, t->vb_idx,
+              t->gl_fills, t->retired, t->gl_presents, t->present_waits,
+-             t->cpu_merges, t->r ? "on" : "off");
++             t->cpu_merges, t->trap_arms, t->trap_hits, t->trap_reads,
++             t->r ? "on" : "off");
+     return t->stats;
+ }
+ 
+@@ -2105,6 +2267,15 @@ void ati_3d_init(ATIVGAState *s)
+         }
+     }
+     t->r = ati_glr_new(info, sizeof(info));
++    for (int i = 0; t->r && i < MAX_TRACK; i++) {
++        t->trap[i].s = s;
++        memory_region_init_io(&t->trap_mr[i], OBJECT(s), &ati_trap_ops,
++                              &t->trap[i], "ati-vram-trap", ATI_TRAP_ALIGN);
++        /* the handler reads VRAM directly, never the device's registers */
++        t->trap_mr[i].disable_reentrancy_guard = true;
++        memory_region_set_enabled(&t->trap_mr[i], false);
++        memory_region_add_subregion_overlap(&s->vga.vram, 0, &t->trap_mr[i], 1);
++    }
+     if (t->r) {
+         snprintf(t->gl_info, sizeof(t->gl_info), "%s", info);
+         info_report("ati: 3D engine on host GL: %s", info);
+diff --git a/hw/display/ati_int.h b/hw/display/ati_int.h
+index 8af00dc..ccd7f00 100644
+--- a/hw/display/ati_int.h
++++ b/hw/display/ati_int.h
+@@ -151,6 +151,7 @@ struct ATIVGAState {
+     bool sync2d_range;
+     bool track_retire;
+     bool gl_present;
++    bool lazy_readback;         /* RetroBoot: x-lazy-readback */
+     /*
+      * RetroBoot: backing store for every MMIO register that has no explicit
+      * handler, so drivers read back what they wrote (R100 has many such

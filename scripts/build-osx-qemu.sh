@@ -57,6 +57,12 @@ case "$host" in
         cocoa=--disable-cocoa
         jobs=3
         suffix=.exe
+        patches+=(
+            "$root/audio/classicmac-dsound-stability-qemu10.patch"
+        )
+        extra_configure_args=(
+            --extra-ldflags='-lwinmm'
+        )
         ;;
     *)
         echo "Unsupported OS X emulator build host: $host" >&2

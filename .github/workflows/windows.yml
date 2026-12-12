@@ -41,7 +41,7 @@ jobs:
             vendor/qemu/COPYING.LIB
             vendor/qemu/LICENSE
             output/desktop/source-main.tar.gz
-          key: windows-engine-main-${{ hashFiles('ati/*.c', 'ati/*.h', 'ati/*.patch', 'qfb/*', 'screamer/*', 'shared/*', 'pippin/*', 'display/*', 'powermac/*', 'cpu/*', 'timers/*', 'startup/*', 'monitor/*', 'ppcvid/qemu_vga.ndrv', 'scripts/build-qemu.sh', 'desktop/ati_gl_windows.inc', 'desktop/scripts/prepare-windows-gl.py', 'desktop/scripts/build-engine.sh') }}
+          key: windows-engine-main-${{ hashFiles('ati/*.c', 'ati/*.h', 'ati/*.patch', 'audio/*', 'virtio/*', 'qfb/*', 'screamer/*', 'shared/*', 'pippin/*', 'display/*', 'powermac/*', 'cpu/*', 'timers/*', 'startup/*', 'monitor/*', 'ppcvid/qemu_vga.ndrv', 'scripts/build-qemu.sh', 'desktop/ati_gl_windows.inc', 'desktop/scripts/prepare-windows-gl.py', 'desktop/scripts/build-engine.sh') }}
       - uses: msys2/setup-msys2@v2
         if: inputs.use_github_runner && steps.cache.outputs.cache-hit != 'true'
         with:
@@ -127,7 +127,7 @@ jobs:
             vendor/qemu-osx/build/qemu-system-ppc.exe
             vendor/qemu-osx/pc-bios/keymaps
             output/desktop/source-osx.tar.gz
-          key: windows-engine-osx-${{ hashFiles('osx/**', 'scripts/build-osx-qemu.sh') }}
+          key: windows-engine-osx-${{ hashFiles('osx/**', 'audio/classicmac-dsound-stability-qemu10.patch', 'scripts/build-osx-qemu.sh') }}
       - uses: msys2/setup-msys2@v2
         if: inputs.use_github_runner && steps.cache.outputs.cache-hit != 'true'
         with:
@@ -195,7 +195,7 @@ jobs:
             vendor/qemu-g5/build/qemu-system-ppc64.exe
             vendor/qemu-g5/pc-bios/keymaps
             output/desktop/source-g5.tar.gz
-          key: windows-engine-g5-${{ hashFiles('g5/**', 'scripts/build-g5-qemu.sh') }}
+          key: windows-engine-g5-${{ hashFiles('g5/**', 'audio/classicmac-dsound-stability.patch', 'scripts/build-g5-qemu.sh') }}
       - uses: msys2/setup-msys2@v2
         if: inputs.use_github_runner && steps.cache.outputs.cache-hit != 'true'
         with:

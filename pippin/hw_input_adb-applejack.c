@@ -15,7 +15,6 @@
 #include "adb-internal.h"
 
 #define APPLEJACK_DEFAULT_HANDLER_ID   0x01
-#define APPLEJACK_EXT_MOUSE_HANDLER_ID 0x04
 #define APPLEJACK_HANDLER_ID           0x46
 
 /*
@@ -190,10 +189,14 @@ static int applejack_adb_request(ADBDevice *d, uint8_t *obuf,
                 d->devaddr = buf[1] & 0x0F;
                 break;
             case APPLEJACK_DEFAULT_HANDLER_ID:
-            case 0x02:
-            case APPLEJACK_EXT_MOUSE_HANDLER_ID:
             case APPLEJACK_HANDLER_ID:
-                /* Switching handlers must never alter the ADB device address. */
+                /*
+                 * Real AppleJack hardware only supports default mouse (0x01)
+                 * and native AppleJack (0x46). Rejecting 0x04 and 0x02 lets
+                 * the Kinka ROM ADB driver fall through to 0x46 negotiation
+                 * on discs that do not bundle AppleJack 2.1.1 (INITaj95).
+                 * Switching handlers must never alter the ADB device address.
+                 */
                 d->handler = buf[2];
                 break;
             default:

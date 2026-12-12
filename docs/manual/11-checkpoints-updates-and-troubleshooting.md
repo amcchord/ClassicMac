@@ -130,7 +130,8 @@ flowchart TD
 
 - **Mac OS 9 boot speed:** Standard Power Mac G4 hard-disk boots launch with `-icount shift=4,sleep=off` and `-global VGA.classicmac-boot-handoff=on` so guest startup hardware-polling timers finish rapidly without sleeping on the host. Once Finder's menu bar appears in VRAM, QEMU atomically returns to real-time emulation. If an unusual desktop theme or startup dialog prevents automatic detection, `BootClockHandoff` forces the switch after **15 seconds** (`classicmac-boot-complete`). If the guest still feels sluggish after 15 s, check whether **ATI Radeon** or **Virtio Disk** is selected (neither uses `-icount`, so startup runs in real time from power-on).
 - **Mac OS 9 Standard VGA & ATI stability:** Standard VGA Power Mac G4 launches pass `-global cuda.idle-irq-ms=50` so Mac OS 9 does not lose main-task wakeups in the absence of a hardware VBL interrupt. When **ATI Radeon** is used alongside **Shared folders** and **Networking** or **Printing**, ClassicMac isolates `virtio-tablet-pci` (`addr=0x13`) and `virtio-9p-pci` (`addr=0x14`) onto non-colliding PCI slots so neither shares Sungem's interrupt line.
-- **Mac OS X Tiger clock:** ClassicMac reads the signed 24-bit PRAM time offset at `XPRAM[0xEC]` in `nvram.img` (valid range `±86,400` seconds) and passes `-rtc base=...` to QEMU. Set the date, time, and time zone inside **System Preferences -> Date & Time** and shut down cleanly so `nvram.img` flushes.
+- **Classic Mac clock (`quadra800`, `powerMacG4`, `pippin`):** ClassicMac passes `-rtc base=localtime` so System 7, Mac OS 8/9, and Pippin OS synchronize their PRAM clock to your host computer's local wall-clock time instead of UTC.
+- **Mac OS X clock (`powerMacOSX`, `powerMacG5`):** ClassicMac reads the signed 24-bit PRAM time offset at `XPRAM[0xEC]` in `nvram.img` (valid range `±86,400` seconds) and passes `-rtc base=...` to QEMU. Set the date, time, and time zone inside **System Preferences -> Date & Time** and shut down cleanly so `nvram.img` flushes.
 
 ### 4. Mac OS X Tiger Shutdown Modal or Hung Guest
 
@@ -143,7 +144,7 @@ flowchart TD
 
 ### 5. Shared Folder Missing Files or Corrupted Classic Mac Apps
 
-- **Platform & mode limits:** Host folder sharing (`sharedFolderPath`) is supported on **Quadra 800**, **Power Mac G4**, and **Power Mac G5** (`virtio-9p-pci` in PCI-X slot with `macos_compat=on` for `osx9p`) on **macOS and Linux** (not Windows hosts, not `powerMacOSX`, not `powerMac7500`, and automatically disabled while **Boot from CD** is active).
+- **Platform & mode limits:** Host folder sharing (`sharedFolderPath`) is supported on **Quadra 800**, **Power Mac G4**, and **Power Mac G5** (`virtio-9p-pci` in PCI-X slot with `macos_compat=on` for `osx9p`) across **macOS, Linux, and Windows** (not `powerMacOSX`, `pippin`, or `powerMac7500`, and automatically disabled while **Boot from CD** is active). On Windows, QEMU passes `macos_compat=on` so SFM character mapping and `.finf`/`.rsrc` sidecars work cleanly without exposing host metadata clutter.
 - **Corrupted classic apps or missing icons:** QEMU exposes shared folders via Virtio 9p (`virtio-9p`) without native HFS+ resource forks or Finder Type/Creator codes. Copy `.sit`, `.hqx`, `.bin` (MacBinary), or `.img`/`.dsk` disk images through the shared folder and unpack them inside the guest using **StuffIt Expander** or **Disk Copy** from **ClassicMac Tools**.
 - **Volume name truncation:** ClassicMac strips `:` and `,` from the folder name and truncates the guest volume name to 27 characters (`sharedVolumeName`).
 

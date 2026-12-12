@@ -1,4 +1,7 @@
 import AppKit
+import Darwin
+import IOKit
+import IOKit.storage
 import SwiftUI
 import PlatinumKit
 
@@ -173,6 +176,147 @@ struct MediaError: LocalizedError {
     var errorDescription: String? { message }
 }
 
+struct HostOpticalDrive: Identifiable, Hashable, Sendable {
+    let devicePath: String
+    let bsdName: String
+    let label: String
+    let volumeName: String?
+
+    var id: String { devicePath }
+
+    static func isHostOpticalPath(_ path: String) -> Bool {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            return false
+        }
+        if trimmed == "/dev/cdrom" {
+            return true
+        }
+        let patterns = [
+            "^/dev/r?disk[0-9]+$",
+            "^/dev/sr[0-9]+$",
+            "^/dev/scd[0-9]+$",
+            "^/dev/cdrom[0-9]*$",
+        ]
+        return patterns.contains { trimmed.range(of: $0, options: .regularExpression) != nil }
+    }
+
+    static func detect() -> [HostOpticalDrive] {
+        var mountedNames: [String: String] = [:]
+        if let urls = FileManager.default.mountedVolumeURLs(
+            includingResourceValuesForKeys: [.volumeNameKey],
+            options: [.skipHiddenVolumes]
+        ) {
+            for url in urls {
+                var fs = statfs()
+                if statfs(url.path, &fs) == 0 {
+                    let dev = withUnsafePointer(to: &fs.f_mntfromname) { ptr in
+                        ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) {
+                            String(cString: $0)
+                        }
+                    }
+                    if dev.hasPrefix("/dev/"),
+                       let volName = try? url.resourceValues(forKeys: [.volumeNameKey]).volumeName,
+                       !volName.isEmpty {
+                        // Normalize /dev/diskNsM -> diskN
+                        let base = String(dev.dropFirst("/dev/".count))
+                        let whole = base.replacingOccurrences(
+                            of: "s[0-9]+$",
+                            with: "",
+                            options: .regularExpression
+                        )
+                        mountedNames[whole] = mountedNames[whole] ?? volName
+                    }
+                }
+            }
+        }
+
+        let mediaClasses = [kIOCDMediaClass, kIODVDMediaClass, kIOBDMediaClass]
+        var seenBSD = Set<String>()
+        var drives: [HostOpticalDrive] = []
+
+        for mediaClass in mediaClasses {
+            guard let matching = IOServiceMatching(mediaClass) else { continue }
+            let dict = matching as NSMutableDictionary
+            dict[kIOMediaEjectableKey] = true
+            dict[kIOMediaWholeKey] = true
+
+            var iterator: io_iterator_t = 0
+            guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
+                continue
+            }
+            defer { IOObjectRelease(iterator) }
+
+            while case let entry = IOIteratorNext(iterator), entry != 0 {
+                defer { IOObjectRelease(entry) }
+                guard let bsdName = IORegistryEntryCreateCFProperty(
+                    entry,
+                    kIOBSDNameKey as CFString,
+                    kCFAllocatorDefault,
+                    0
+                )?.takeRetainedValue() as? String, !bsdName.isEmpty else {
+                    continue
+                }
+                guard seenBSD.insert(bsdName).inserted else { continue }
+
+                let hwName = hardwareDisplayName(for: entry)
+                let volumeName = mountedNames[bsdName]
+                let devicePath = "/dev/r\(bsdName)"
+                let label: String
+                if let volumeName, let hwName {
+                    label = "\(volumeName) (\(hwName))"
+                } else if let volumeName {
+                    label = "\(volumeName) (\(bsdName))"
+                } else if let hwName {
+                    label = "\(hwName) (\(bsdName))"
+                } else {
+                    label = "Optical Drive (\(bsdName))"
+                }
+                drives.append(
+                    HostOpticalDrive(
+                        devicePath: devicePath,
+                        bsdName: bsdName,
+                        label: label,
+                        volumeName: volumeName
+                    )
+                )
+            }
+        }
+        return drives.sorted { $0.bsdName.localizedStandardCompare($1.bsdName) == .orderedAscending }
+    }
+
+    private static func hardwareDisplayName(for service: io_registry_entry_t) -> String? {
+        var current = service
+        IOObjectRetain(current)
+        for _ in 0..<8 {
+            if let chars = IORegistryEntryCreateCFProperty(
+                current,
+                "Device Characteristics" as CFString,
+                kCFAllocatorDefault,
+                0
+            )?.takeRetainedValue() as? [String: Any] {
+                let vendor = (chars["Vendor Name"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let product = (chars["Product Name"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let combined = [vendor, product].filter { !$0.isEmpty }.joined(separator: " ")
+                IOObjectRelease(current)
+                if !combined.isEmpty { return combined }
+                return nil
+            }
+            var parent: io_registry_entry_t = 0
+            let kr = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent)
+            IOObjectRelease(current)
+            if kr != KERN_SUCCESS || parent == 0 {
+                break
+            }
+            current = parent
+        }
+        return nil
+    }
+}
+
 enum MediaCommand {
     // HMP string syntax supports escaped quotes/backslashes. Reject control
     // characters rather than permitting a filename to become another command.
@@ -190,6 +334,16 @@ enum MediaCommand {
 
     static func validateImage(_ path: String, device: MediaDevice) throws {
         _ = try quotedPath(path)
+        if device == .disc && HostOpticalDrive.isHostOpticalPath(path) {
+            if path != "/dev/cdrom" {
+                var st = stat()
+                guard stat(path, &st) == 0,
+                      (st.st_mode & S_IFMT) == S_IFCHR || (st.st_mode & S_IFMT) == S_IFBLK else {
+                    throw MediaError("The selected physical optical drive is unavailable. Insert a disc and try again.")
+                }
+            }
+            return
+        }
         let url = URL(fileURLWithPath: path)
         let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isReadableKey, .isWritableKey])
         guard values?.isRegularFile == true, values?.isReadable == true, (values?.fileSize ?? 0) > 0 else {
@@ -492,12 +646,15 @@ final class MediaController: NSObject, ObservableObject, NSWindowDelegate {
 
                         if let monitor {
                             if let resolvedPath {
+                                let format = (device == .disc && HostOpticalDrive.isHostOpticalPath(resolvedPath))
+                                    ? "host_device"
+                                    : "raw"
                                 try await executeQMP(
                                     "blockdev-change-medium",
                                     arguments: [
                                         "device": device.rawValue,
                                         "filename": resolvedPath,
-                                        "format": "raw",
+                                        "format": format,
                                         "force": force || !latestDrive.locked || latestDrive.trayOpen,
                                         "read-only-mode": "read-only",
                                     ],

@@ -1,5 +1,6 @@
 #pragma once
 #include "platinum.h"
+#include <QElapsedTimer>
 #include <QtWidgets>
 #include <functional>
 
@@ -65,9 +66,11 @@ public:
 
 protected:
   void paintEvent(QPaintEvent *) override;
+  void mousePressEvent(QMouseEvent *) override;
 
 private:
   QPointer<QMenu> menu;
+  QElapsedTimer hideTimer;
 };
 class PGroup : public QWidget {
   Q_OBJECT

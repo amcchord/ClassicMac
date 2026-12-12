@@ -1265,11 +1265,40 @@ final class QEMUManager: ObservableObject {
             }
         }
 
-        if let cdPath = config.cdImagePath, !cdPath.isEmpty, !fm.fileExists(atPath: cdPath) {
-            return AppError(
-                title,
-                "The disc \u{201C}\(URL(fileURLWithPath: cdPath).lastPathComponent)\u{201D} could not be found. It may have been moved or deleted. Eject it in the machine's settings or choose it again."
-            )
+        if let cdPath = config.cdImagePath, !cdPath.isEmpty {
+            let cdPresent: Bool
+            if HostOpticalDrive.isHostOpticalPath(cdPath) {
+                cdPresent = cdPath == "/dev/cdrom" || fm.fileExists(atPath: cdPath)
+            } else {
+                cdPresent = fm.fileExists(atPath: cdPath)
+            }
+            if !cdPresent {
+                return AppError(
+                    title,
+                    "The disc \u{201C}\(URL(fileURLWithPath: cdPath).lastPathComponent)\u{201D} could not be found. It may have been moved or deleted. Eject it in the machine's settings or choose it again."
+                )
+            }
+        }
+
+        if config.machineFamily.supportsExtraDisks {
+            let bootStdPath = config.diskImageURL.standardizedFileURL.path
+            for extraPath in config.effectiveExtraDiskPaths {
+                let extraURL = URL(fileURLWithPath: extraPath)
+                let extraStdPath = extraURL.standardizedFileURL.path
+                if extraStdPath == bootStdPath {
+                    return AppError(
+                        title,
+                        "The boot hard drive cannot also be attached as an additional hard drive."
+                    )
+                }
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: extraPath, isDirectory: &isDir), !isDir.boolValue else {
+                    return AppError(
+                        title,
+                        "The additional hard drive \u{201C}\(extraURL.lastPathComponent)\u{201D} could not be found. It may have been moved or removed in Get Info."
+                    )
+                }
+            }
         }
 
         if let floppyPath = config.floppyImagePath,
@@ -1312,6 +1341,14 @@ final class QEMUManager: ObservableObject {
 
     nonisolated static func qemuEscape(_ s: String) -> String {
         s.replacingOccurrences(of: ",", with: ",,")
+    }
+
+    private static func cdDriveFormat(for path: String) -> String {
+        HostOpticalDrive.isHostOpticalPath(path) ? "host_device" : "raw"
+    }
+
+    private static func cdBlockdevDriver(for path: String) -> String {
+        HostOpticalDrive.isHostOpticalPath(path) ? "host_device" : "file"
     }
 
     struct PrinterForwardPorts: Equatable, Sendable {
@@ -1429,13 +1466,17 @@ final class QEMUManager: ObservableObject {
         case .pippin:
             let romURL = PippinMachine.resolveROMURL(for: config)
                 ?? config.folder.appendingPathComponent("pippin.rom")
-            return PippinMachine.arguments(
+            var args = PippinMachine.arguments(
                 for: config,
                 romURL: romURL,
                 displayArguments: displayArguments(for: config, browser: display),
                 monitorSocketURL: QEMUManager.monitorSocketURL(for: config.id),
                 qmpSocketURL: QEMUManager.qmpSocketURL(for: config.id)
             )
+            if !args.contains("-rtc") {
+                args += ["-rtc", "base=localtime"]
+            }
+            return args
         }
     }
 
@@ -1456,8 +1497,9 @@ final class QEMUManager: ObservableObject {
         let bootCD = config.bootFromCD && config.cdImagePath?.isEmpty == false
         var cd = "if=ide,index=2,media=cdrom,id=cd0,readonly=on"
         if let path = config.cdImagePath, !path.isEmpty {
-            cd += ",file=\(qemuEscape(path)),format=raw"
+            cd += ",file=\(qemuEscape(path)),format=\(cdDriveFormat(for: path))"
         }
+        let extraDisks = Array(config.effectiveExtraDiskPaths.prefix(VMConfig.maxExtraDisks))
         let osVersion = VMTemplateMetadata.load(from: config.folder)?.osVersion
         let tabletInset = usesOSXTabletInset(osVersion: osVersion)
         var args = [
@@ -1481,6 +1523,29 @@ final class QEMUManager: ObservableObject {
                 ? (tabletInset ? "usb-tablet,bus=osx-usb.0,macosx-compat=on" : "usb-tablet,bus=osx-usb.0")
                 : "usb-mouse,bus=osx-usb.0",
         ]
+        if extraDisks.count >= 4 {
+            args += ["-device", "usb-hub,id=osx-hub,bus=osx-usb.0"]
+        }
+        for (idx, extraPath) in extraDisks.enumerated() {
+            let escapedExtra = qemuEscape(extraPath)
+            let fmt = VMConfig.diskFormat(for: extraPath)
+            switch idx {
+            case 0:
+                args += ["-drive", "file=\(escapedExtra),format=\(fmt),media=disk,index=1"]
+            case 1:
+                args += ["-drive", "file=\(escapedExtra),format=\(fmt),media=disk,index=3"]
+            case 2:
+                args += ["-drive", "file=\(escapedExtra),format=\(fmt),if=none,id=extra2"]
+                args += ["-device", extraDisks.count >= 4
+                    ? "usb-storage,bus=osx-usb.0,port=3.1,drive=extra2"
+                    : "usb-storage,bus=osx-usb.0,drive=extra2"]
+            case 3:
+                args += ["-drive", "file=\(escapedExtra),format=\(fmt),if=none,id=extra3"]
+                args += ["-device", "usb-storage,bus=osx-usb.0,port=3.2,drive=extra3"]
+            default:
+                break
+            }
+        }
         args += networkArguments(for: config, dgramSockets: dgramSockets, printerPorts: printerPorts)
         args += [
             "-serial", "none", "-action", "reboot=shutdown",
@@ -1519,8 +1584,9 @@ final class QEMUManager: ObservableObject {
         let bootCD = config.bootFromCD && config.cdImagePath?.isEmpty == false
         var cd = "if=ide,index=0,media=cdrom,id=cd0,readonly=on"
         if let path = config.cdImagePath, !path.isEmpty {
-            cd += ",file=\(qemuEscape(path)),format=raw"
+            cd += ",file=\(qemuEscape(path)),format=\(cdDriveFormat(for: path))"
         }
+        let extraDisks = Array(config.effectiveExtraDiskPaths.prefix(VMConfig.maxExtraDisks))
         let osVersion = VMTemplateMetadata.load(from: config.folder)?.osVersion
         let tabletInset = usesOSXTabletInset(osVersion: osVersion)
 
@@ -1542,6 +1608,24 @@ final class QEMUManager: ObservableObject {
             "-drive", cd,
             "-boot", bootCD ? "d" : "c",
         ]
+        for (idx, extraPath) in extraDisks.enumerated() {
+            let escapedExtra = qemuEscape(extraPath)
+            let fmt = VMConfig.diskFormat(for: extraPath)
+            switch idx {
+            case 0:
+                args += ["-drive", "file=\(escapedExtra),format=\(fmt),if=none,id=sata1"]
+                args += ["-device", "ide-hd,bus=sata.1,drive=sata1"]
+            case 1:
+                args += ["-drive", "file=\(escapedExtra),format=\(fmt),if=none,id=extra1"]
+                args += ["-device", "ide-hd,bus=ide.2,unit=1,drive=extra1"]
+            case 2, 3:
+                let id = "extra\(idx)"
+                args += ["-drive", "file=\(escapedExtra),format=\(fmt),if=none,id=\(id)"]
+                args += ["-device", "usb-storage,bus=usb-bus.2,drive=\(id)"]
+            default:
+                break
+            }
+        }
 
         let g5ROMPath = G5GraphicsROM.resolveROMURL(for: config)?.path ?? config.g5GraphicsROMPath
         switch effectiveGraphicsCard(for: config) {
@@ -1768,8 +1852,10 @@ final class QEMUManager: ObservableObject {
         // a normal desktop volume without relying on IDE hot-plug detection.
         let toolsViaVirtio = !deferToolsMedia && config.toolsCDInserted &&
             AppPaths.toolsCD != nil
+        let extraDisks = Array(config.effectiveExtraDiskPaths.prefix(VMConfig.maxExtraDisks))
+        let hasVirtioExtraDisks = legacy ? !extraDisks.isEmpty : extraDisks.count > 1
         let needsNdrvLoader = sharing || tablet || bootingG3CompatibilityCD ||
-            toolsViaVirtio || config.useVirtioDisk || effectiveGraphicsCard(for: config) == .atiRadeon
+            toolsViaVirtio || config.useVirtioDisk || hasVirtioExtraDisks || effectiveGraphicsCard(for: config) == .atiRadeon
 
         let ati = effectiveGraphicsCard(for: config) == .atiRadeon
         // InputSprocket needs a real HID mouse; the seamless Virtio tablet only
@@ -1852,6 +1938,7 @@ final class QEMUManager: ObservableObject {
         } else {
             args += ["-audiodev", "none,id=snd0"]
         }
+        args += ["-rtc", "base=localtime"]
 
         // HMP monitor on a unix socket so the app can pause/resume/reboot.
         args += ["-monitor", "unix:\(qemuEscape(QEMUManager.monitorSocketURL(for: config.id).path)),server=on,wait=off"]
@@ -1880,6 +1967,18 @@ final class QEMUManager: ObservableObject {
         } else {
             args += ["-drive", "file=\(escapedDiskPath),format=raw,media=disk"]
         }
+        for (idx, extraPath) in extraDisks.enumerated() {
+            let escapedExtra = qemuEscape(extraPath)
+            let fmt = VMConfig.diskFormat(for: extraPath)
+            if !legacy && idx == 0 {
+                args += ["-drive", "file=\(escapedExtra),format=\(fmt),media=disk,index=1"]
+            } else {
+                let slot = legacy ? (0x15 + idx) : (0x15 + idx - 1)
+                let id = "extra\(idx)"
+                args += ["-drive", "file=\(escapedExtra),format=\(fmt),if=none,id=\(id)"]
+                args += ["-device", "virtio-blk-pci,drive=\(id),addr=0x\(String(slot, radix: 16))"]
+            }
+        }
 
         // Keep a user-facing disc tray present on the optical IDE channel,
         // even when it starts empty, so the running window's Disc menu can
@@ -1887,9 +1986,10 @@ final class QEMUManager: ObservableObject {
         // selected startup disc; normal hard-disk starts reserve it for Tools.
         let userDiscIndex = bootingFromUserCD ? 2 : 3
         var userDisc = "if=ide,index=\(userDiscIndex),media=cdrom,id=cd0,readonly=on"
-        let escapedCDPath = config.cdImagePath.map(qemuEscape)
-        if let escapedCDPath, !escapedCDPath.isEmpty {
-            userDisc += ",file=\(escapedCDPath),format=raw"
+        let rawCDPath = config.cdImagePath
+        let escapedCDPath = rawCDPath.map(qemuEscape)
+        if let rawCDPath, let escapedCDPath, !escapedCDPath.isEmpty {
+            userDisc += ",file=\(escapedCDPath),format=\(cdDriveFormat(for: rawCDPath))"
         }
         if !legacy || escapedCDPath?.isEmpty == false { args += ["-drive", userDisc] }
         if bootingG3CompatibilityCD {
@@ -1897,9 +1997,10 @@ final class QEMUManager: ObservableObject {
             // the ROM is starting. Mirror the selected disc read-only through
             // Virtio for startup while retaining the ordinary IDE source that
             // Installer needs after the system is running.
+            let cdDriver = cdBlockdevDriver(for: rawCDPath!)
             args += [
                 "-blockdev",
-                "driver=file,node-name=classicmac-cd-file,filename=\(escapedCDPath!),read-only=on",
+                "driver=\(cdDriver),node-name=classicmac-cd-file,filename=\(escapedCDPath!),read-only=on",
                 "-blockdev",
                 "driver=raw,node-name=classicmac-cd-boot,file=classicmac-cd-file,read-only=on",
                 "-device",
@@ -1916,12 +2017,13 @@ final class QEMUManager: ObservableObject {
             // from KeyLargo IDE. Keeping the image on this one path avoids a
             // duplicate desktop volume and preserves Installer's native I/O.
             args += ["-boot", "d"]
-        } else if legacy, let escapedCDPath, !escapedCDPath.isEmpty {
+        } else if legacy, let rawCDPath, let escapedCDPath, !escapedCDPath.isEmpty {
             // Mirror an inserted CD read-only through Virtio on the legacy
             // 8.5/8.6 profile, where KeyLargo IDE optical drives do not mount.
+            let cdDriver = cdBlockdevDriver(for: rawCDPath)
             args += [
                 "-blockdev",
-                "driver=file,node-name=classicmac-cd-file,filename=\(escapedCDPath),read-only=on",
+                "driver=\(cdDriver),node-name=classicmac-cd-file,filename=\(escapedCDPath),read-only=on",
                 "-blockdev",
                 "driver=raw,node-name=classicmac-cd,file=classicmac-cd-file,read-only=on",
                 "-device",
@@ -2055,6 +2157,7 @@ final class QEMUManager: ObservableObject {
         } else {
             args += ["-audiodev", "none,id=snd0"]
         }
+        args += ["-rtc", "base=localtime"]
 
         // HMP monitor on a unix socket so the app can pause/resume/reboot.
         args += ["-monitor", "unix:\(qemuEscape(QEMUManager.monitorSocketURL(for: config.id).path)),server=on,wait=off"]
@@ -2072,12 +2175,21 @@ final class QEMUManager: ObservableObject {
         args += ["-device", "scsi-hd,scsi-id=0,drive=hd0"]
         args += ["-drive", "file=\(qemuEscape(config.diskImageURL.path)),media=disk,format=raw,if=none,id=hd0"]
 
+        // Additional SCSI hard disks at IDs 1, 2, 5, 6 (CD-ROM uses 3, Tools uses 4).
+        let quadraScsiIDs = [1, 2, 5, 6]
+        for (idx, extraPath) in config.effectiveExtraDiskPaths.prefix(quadraScsiIDs.count).enumerated() {
+            let fmt = VMConfig.diskFormat(for: extraPath)
+            let id = "extra\(idx)"
+            args += ["-device", "scsi-hd,scsi-id=\(quadraScsiIDs[idx]),drive=\(id)"]
+            args += ["-drive", "file=\(qemuEscape(extraPath)),media=disk,format=\(fmt),if=none,id=\(id)"]
+        }
+
         // User-facing CD-ROM at SCSI ID 3. Keep its tray available even when
         // empty so the running window's Disc menu can insert an image.
         args += ["-device", "scsi-cd,scsi-id=3,drive=cd0"]
         var userDisc = "media=cdrom,if=none,id=cd0,readonly=on"
         if let cdPath = config.cdImagePath, !cdPath.isEmpty {
-            userDisc += ",file=\(qemuEscape(cdPath)),format=raw"
+            userDisc += ",file=\(qemuEscape(cdPath)),format=\(cdDriveFormat(for: cdPath))"
             if config.bootFromCD {
                 args += ["-boot", "d"]
             }

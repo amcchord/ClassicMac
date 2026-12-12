@@ -4,6 +4,9 @@
 #include "printer.h"
 #include "transfer_meter.h"
 #include <QDesktopServices>
+#include <QHostAddress>
+#include <QRandomGenerator>
+#include <QStackedWidget>
 #include <QtConcurrent>
 #include <QtMath>
 #include <optional>
@@ -539,7 +542,7 @@ void App::render() {
                 cardLabel;
     }
     if (Model::supportsHostSharing() && m->family() != "powerMacOSX" &&
-        m->family() != "powerMac7500") {
+        m->family() != "powerMac7500" && m->family() != "pippin") {
       const auto shared = c["sharedFolderPath"].toString();
       const auto sharedName = QFileInfo(shared).fileName();
       detail += "\nSharing:    " +
@@ -1858,6 +1861,86 @@ void App::settingsSaved(QJsonObject c) {
   m->config = c;
   render();
 }
+class PlatinumDivider : public QWidget {
+public:
+  explicit PlatinumDivider(QWidget *parent = nullptr) : QWidget(parent) {
+    setFixedHeight(2);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+  }
+protected:
+  void paintEvent(QPaintEvent *) override {
+    QPainter p(this);
+    p.fillRect(0, 0, width(), 1, QColor(0xff888888));
+    p.fillRect(0, 1, width(), 1, QColor(0xffffffff));
+  }
+};
+struct PortForwardRule {
+  QString protocol = QStringLiteral("tcp");
+  QString hostAddress = QStringLiteral("127.0.0.1");
+  int hostPort = 0;
+  int guestPort = 0;
+  QString effectiveHost() const {
+    const QString h = hostAddress.trimmed();
+    return h.isEmpty() ? QStringLiteral("127.0.0.1") : h;
+  }
+  QString normalizedProto() const {
+    return protocol.toLower() == QLatin1String("udp") ? QStringLiteral("udp")
+                                                        : QStringLiteral("tcp");
+  }
+};
+static QString validatePortForwards(const QList<PortForwardRule> &rules) {
+  QSet<QString> seen;
+  for (const auto &r : rules) {
+    const QString proto = r.normalizedProto();
+    if (r.hostPort < 1 || r.hostPort > 65535 || r.guestPort < 1 ||
+        r.guestPort > 65535)
+      return QStringLiteral("Port forward ports must be between 1 and 65535.");
+    const QString ha = r.effectiveHost();
+    QHostAddress addr(ha);
+    if (addr.isNull() || addr.protocol() != QAbstractSocket::IPv4Protocol)
+      return QStringLiteral("Host bind address \"%1\" is not a valid IPv4 address.")
+          .arg(ha);
+    const QString key = QString("%1:%2:%3").arg(proto, ha).arg(r.hostPort);
+    if (seen.contains(key))
+      return QStringLiteral("Duplicate host port forward for %1.").arg(key);
+    seen.insert(key);
+  }
+  return {};
+}
+static QString randomUnicastMac(bool quadra) {
+  auto *rng = QRandomGenerator::global();
+  auto hexByte = [](quint32 v) {
+    return QString("%1").arg(v & 0xffu, 2, 16, QLatin1Char('0'));
+  };
+  if (quadra) {
+    return QString("08:00:07:%1:%2:%3")
+        .arg(hexByte(rng->generate()), hexByte(rng->generate()),
+             hexByte(rng->generate()));
+  }
+  return QString("52:54:00:%1:%2:%3")
+      .arg(hexByte(rng->generate()), hexByte(rng->generate()),
+           hexByte(rng->generate()));
+}
+static QString hardwareSummaryLabel(const Model::Machine &m) {
+  const QString f = m.family();
+  QString base = f == "quadra800"     ? QStringLiteral("Macintosh Quadra 800 · Motorola 68040")
+                 : f == "powerMac7500" ? QStringLiteral("Power Mac 7500 · PowerPC 601")
+                 : f == "powerMacOSX"  ? QStringLiteral("Power Mac G4 · PowerPC")
+                 : f == "powerMacG5"   ? QStringLiteral("Power Mac G5 · PowerPC 970FX")
+                 : f == "pippin"       ? QStringLiteral("Apple / Bandai Pippin · PowerPC 603")
+                                       : QStringLiteral("Power Mac G4 · PowerPC");
+  const QString tplPath = m.folder + QStringLiteral("/template-info.json");
+  if (QFileInfo::exists(tplPath)) {
+    try {
+      const QString osVer =
+          Model::readJSON(tplPath).value("osVersion").toString().trimmed();
+      if (!osVer.isEmpty())
+        base += QStringLiteral(" · ") + osVer;
+    } catch (...) {
+    }
+  }
+  return base;
+}
 void App::showEditor(bool create) {
   static QPointer<PDialog> newMacDialog;
   static QMap<QString, QPointer<PDialog>> infoDialogs;
@@ -1881,15 +1964,15 @@ void App::showEditor(bool create) {
       fail("Shut down this Mac before changing its settings.");
   }
   const QString machineId = m ? m->id() : QString();
-  PDialog d(create ? "New Mac" : "Get Info", {590, create ? 340 : 700}, this);
+  PDialog d(create ? "New Mac" : "Get Info",
+            {create ? 590 : 560, create ? 340 : 550}, this);
   if (create)
     newMacDialog = &d;
-  else
+  else {
+    d.setMinimumSize(460, 420);
     infoDialogs[machineId] = &d;
+  }
   auto v = dialogLayout(&d);
-  auto form = new QGridLayout;
-  form->setHorizontalSpacing(12);
-  form->setVerticalSpacing(10);
   auto c = create ? Model::freshConfig("Mac OS 9") : m->config;
   const QString fam = !create ? m->family() : QString();
   const bool osx = !create && Model::isOSXFamily(fam);
@@ -1899,17 +1982,18 @@ void App::showEditor(bool create) {
   const bool quadra = !create && fam == "quadra800";
   const bool copland = !create && fam == "powerMac7500";
   const bool isPippin = !create && fam == "pippin";
+
   auto name = new PEdit(c["name"].toString(), &d);
   name->setAccessibleName("Mac name");
   name->setObjectName("machineName");
-  form->addWidget(label("Name:", &d), 0, 0);
-  form->addWidget(name, 0, 1);
+
   auto family = new PCombo(&d);
   auto capacity = new PCombo(&d);
   auto cpuCombo = new PCombo(&d);
   auto ram = new PEdit(QString::number(c["ramMB"].toInt()), &d);
   ram->setAccessibleName("Memory in megabytes");
   auto resolution = new PCombo(&d);
+  resolution->setObjectName("screenSizeCombo");
   auto customBox = new QWidget(&d);
   auto customRow = new QHBoxLayout(customBox);
   customRow->setContentsMargins(0, 0, 0, 0);
@@ -1926,7 +2010,9 @@ void App::showEditor(bool create) {
   customRow->addStretch();
   customBox->hide();
   auto depth = new PCombo(&d);
+  depth->setObjectName("colorDepthCombo");
   auto graphics = new PCombo(&d);
+  graphics->setObjectName("graphicsCardCombo");
   auto glMode = new PCombo(&d);
   auto pippinVideoCombo = new PCombo(&d);
   QString pippinRomPath = c["pippinROMPath"].toString();
@@ -1935,6 +2021,25 @@ void App::showEditor(bool create) {
   QString g5RomPath = c["g5GraphicsROMPath"].toString();
   QString cdPath;
   QString sharedPath = c["sharedFolderPath"].toString();
+  QStringList extraDiskPaths;
+  for (const auto &v : c["extraDiskPaths"].toArray()) {
+    const QString p = v.toString().trimmed();
+    if (!p.isEmpty())
+      extraDiskPaths.append(p);
+  }
+  QList<PortForwardRule> portForwards;
+  if (c["networkPortForwards"].isArray()) {
+    for (const auto &entry : c["networkPortForwards"].toArray()) {
+      const auto obj = entry.toObject();
+      PortForwardRule r;
+      r.protocol = obj["protocol"].toString("tcp").toLower();
+      r.hostAddress = obj["hostAddress"].toString("127.0.0.1");
+      r.hostPort = obj["hostPort"].toInt();
+      r.guestPort = obj["guestPort"].toInt();
+      if (r.hostPort >= 1 && r.guestPort >= 1)
+        portForwards.append(r);
+    }
+  }
   const int minRam = quadra ? 16 : g5 ? 512 : osx ? 256 : isPippin ? 5 : 32;
   const int maxRam = quadra ? 1000 : g5 ? 16384 : osx ? 2048 : isPippin ? 16 : 896;
 
@@ -1986,9 +2091,29 @@ void App::showEditor(bool create) {
       depth->setCurrentIndex(idx);
   };
 
+  QMap<QString, PButton *> checks;
+  PCombo *printerCombo = nullptr;
+  PCombo *networkModeCombo = nullptr;
+  PCombo *nicModelCombo = nullptr;
+  PEdit *networkTargetEdit = nullptr;
+  PEdit *networkMacEdit = nullptr;
+  PEdit *mouseDpiEdit = nullptr;
   QString lastAutoName = c["name"].toString();
   bool nameEdited = false;
+  std::function<void()> rebuildPortForwards;
+  std::function<void()> rebuildExtraDisks;
+  auto selectedWidth = [&] {
+    if (resolution->currentText() == "Custom…")
+      return customW->text().toInt();
+    return resolution->currentText().section('x', 0, 0).toInt();
+  };
+
   if (create) {
+    auto form = new QGridLayout;
+    form->setHorizontalSpacing(12);
+    form->setVerticalSpacing(10);
+    form->addWidget(label("Name:", &d), 0, 0);
+    form->addWidget(name, 0, 1);
     cpuCombo->hide();
     glMode->hide();
     pippinVideoCombo->hide();
@@ -2051,7 +2176,7 @@ void App::showEditor(bool create) {
       nameEdited = !trimmed.isEmpty() && trimmed != lastAutoName;
     });
     connect(family, qOverload<int>(&QComboBox::currentIndexChanged), &d,
-            [&, diskCaption](int) {
+            [&, diskCaption, cdLabel](int) {
               const auto newFam = family->currentData().toString();
               const bool pip = newFam == "pippin";
               diskCaption->setVisible(!pip);
@@ -2073,320 +2198,969 @@ void App::showEditor(bool create) {
                 nameEdited = false;
               }
             });
-  } else if (isPippin) {
-    family->hide();
-    capacity->hide();
-    cpuCombo->hide();
-    resolution->hide();
-    depth->hide();
-    graphics->hide();
-    glMode->hide();
-    form->addWidget(label("Memory (MB):", &d), 1, 0);
-    auto *ramRow = new QHBoxLayout;
-    ramRow->setSpacing(8);
-    ramRow->addWidget(ram);
-    ramRow->addWidget(label("5–16 MB", &d, "small"));
-    ramRow->addStretch();
-    form->addLayout(ramRow, 1, 1);
-
-    pippinVideoCombo->addItem("NTSC (640 × 480)", "ntsc");
-    pippinVideoCombo->addItem("PAL (640 × 512)", "pal");
-    pippinVideoCombo->addItem("VGA (640 × 480)", "vga");
-    pippinVideoCombo->setCurrentIndex(
-        std::max(0, pippinVideoCombo->findData(c["pippinVideoOut"].toString("ntsc"))));
-    form->addWidget(label("Video output:", &d), 2, 0);
-    form->addWidget(pippinVideoCombo, 2, 1);
-
-    auto *romRow = new QHBoxLayout;
-    romRow->setSpacing(6);
-    auto *romLabel = label("", &d, "small", true);
-    auto *clearRom = button("Use Default", nullptr, &d);
-    auto syncPippinRom = [&] {
-      const QString effective = !pippinRomPath.isEmpty()
-                                    ? QFileInfo(pippinRomPath).fileName()
-                                    : (QFileInfo::exists(Model::pippinROMPath())
-                                           ? QStringLiteral("pippin.rom (Shared)")
-                                           : QStringLiteral("Not set"));
-      romLabel->setText(effective);
-      romLabel->setToolTip(QDir::toNativeSeparators(pippinRomPath));
-      clearRom->setEnabled(!pippinRomPath.isEmpty());
-    };
-    connect(clearRom, &PButton::clicked, &d, [&] {
-      pippinRomPath.clear();
-      syncPippinRom();
-    });
-    auto *chooseRom = button("Choose…", [&] {
-      const QString path = QFileDialog::getOpenFileName(
-          &d, "Choose 4 MB Pippin Kinka Boot ROM", {},
-          "Pippin ROMs (*.rom *.bin);;All files (*)");
-      if (!path.isEmpty()) {
-        if (QFileInfo(path).size() != 4194304)
-          fail("Pippin boot ROMs must be exactly 4 MB (4,194,304 bytes).");
-        pippinRomPath = path;
-        syncPippinRom();
-      }
-    }, &d);
-    syncPippinRom();
-    romRow->addWidget(chooseRom);
-    romRow->addWidget(clearRom);
-    romRow->addWidget(romLabel, 1);
-    form->addWidget(label("Boot ROM:", &d), 3, 0);
-    form->addLayout(romRow, 3, 1);
-
-    auto *ctrlRow = new QHBoxLayout;
-    auto *editCtrlsBtn = button("Configure Keyboard & Controller Mapping…", [&] {
-      PDialog cd("Pippin Controls", {560, 480}, &d);
-      auto *cv = dialogLayout(&cd);
-      auto *ew = new Pippin::ControlsWidget(editedPippinControls, &cd);
-      cv->addWidget(ew, 1);
-      connect(ew, &Pippin::ControlsWidget::controlsChanged, &cd,
-              [&](const Pippin::Controls &next) { editedPippinControls = next; });
-      buttonRow(cv, {button("OK", [&] { cd.done(); }, &cd, true)});
-      cd.exec();
-    }, &d);
-    ctrlRow->addWidget(editCtrlsBtn);
-    ctrlRow->addStretch();
-    form->addWidget(label("Controls:", &d), 4, 0);
-    form->addLayout(ctrlRow, 4, 1);
-  } else {
-    pippinVideoCombo->hide();
-    family->hide();
-    capacity->hide();
-    form->addWidget(label("Memory (MB):", &d), 1, 0);
-    auto ramRow = new QHBoxLayout;
-    ramRow->setSpacing(8);
-    ramRow->addWidget(ram);
-    ramRow->addWidget(
-        label(QString("%1–%2 MB").arg(minRam).arg(maxRam), &d, "small"));
-    ramRow->addStretch();
-    form->addLayout(ramRow, 1, 1);
-    auto screenCol = new QVBoxLayout;
-    screenCol->setContentsMargins(0, 0, 0, 0);
-    screenCol->setSpacing(6);
-    screenCol->addWidget(resolution);
-    screenCol->addWidget(customBox);
-    form->addWidget(label("Screen:", &d), 2, 0, Qt::AlignTop);
-    form->addLayout(screenCol, 2, 1);
-    const bool enhanced = c["useEnhancedFramebuffer"].toBool();
-    populateResolutions(enhanced, c["width"].toInt(), c["height"].toInt());
-    graphics->setAccessibleName("Graphics card");
-    if (g5) {
-      graphics->addItem("Standard (64 MB VGA)", "standard");
-      graphics->addItem("ATI Radeon 9800 (AGP)", "atiRadeon9800");
-      graphics->addItem("ATI Radeon 7000 (AGP)", "atiRadeon7000");
-    } else {
-      graphics->addItem("Standard", "standard");
-      graphics->addItem("ATI Radeon (3D acceleration)", "atiRadeon");
-    }
-    graphics->setCurrentIndex(
-        std::max(0, graphics->findData(c["graphicsCard"].toString())));
-    graphics->setEnabled(ppc || g5);
-    int nextRow = 3;
-    if (g5) {
-      for (int n : {1, 2, 4, 8, 16})
-        cpuCombo->addItem(n == 1 ? "1 CPU" : QString("%1 CPUs").arg(n), n);
-      cpuCombo->setCurrentIndex(
-          std::max(0, cpuCombo->findData(c["cpuCount"].toInt(2))));
-      form->addWidget(label("Processors:", &d), nextRow, 0);
-      form->addWidget(cpuCombo, nextRow++, 1);
-      depth->hide();
-      form->addWidget(label("Graphics:", &d), nextRow, 0);
-      form->addWidget(graphics, nextRow++, 1);
-      auto romRow = new QHBoxLayout;
-      romRow->setSpacing(6);
-      auto romLabel = label("", &d, "small", true);
-      auto clearRom = button("Clear", nullptr, &d);
-      auto syncRom = [&] {
-        const QString card = graphics->currentData().toString();
-        QString effective;
-        QString tooltip;
-        if (!g5RomPath.isEmpty()) {
-          effective = QFileInfo(g5RomPath).fileName();
-          if (effective.isEmpty())
-            effective = QDir::toNativeSeparators(g5RomPath);
-          tooltip = QDir::toNativeSeparators(g5RomPath);
-        } else if (card == "atiRadeon9800" || card == "atiRadeon7000") {
-          Model::Machine probe = m ? *m : Model::Machine{};
-          probe.config["graphicsCard"] = card;
-          probe.config.remove("g5GraphicsROMPath");
-          const QString resolved = Model::resolveG5GraphicsROM(probe, card);
-          if (!resolved.isEmpty()) {
-            effective = QFileInfo(resolved).fileName() + QStringLiteral(" (Shared)");
-            tooltip = QDir::toNativeSeparators(resolved);
-          } else {
-            effective = QStringLiteral("Not set (Download or Choose)");
-          }
-        }
-        romLabel->setText(effective);
-        romLabel->setToolTip(tooltip);
-        clearRom->setEnabled(!g5RomPath.isEmpty());
-      };
-      connect(clearRom, &PButton::clicked, &d, [&] {
-        g5RomPath.clear();
-        syncRom();
-      });
-      auto chooseRom = button(
-          "Choose…",
-          [&] {
-            auto path = QFileDialog::getOpenFileName(
-                &d, "Choose Apple Mac FCode Card ROM", {},
-                "ROM images (*.rom *.bin *);;All files (*)");
-            if (!path.isEmpty()) {
-              g5RomPath = path;
-              syncRom();
-            }
-          },
-          &d);
-      auto downloadRom = button(
-          "Download…",
-          [&] {
-            const QString card = graphics->currentData().toString();
-            const QString targetName = m ? m->name() : name->text();
-            if (promptDownloadG5CardROM(&d, card, targetName, nullptr)) {
-              g5RomPath.clear();
-              syncRom();
-            }
-          },
-          &d);
-      syncRom();
-      romRow->addWidget(chooseRom);
-      romRow->addWidget(downloadRom);
-      romRow->addWidget(clearRom);
-      romRow->addWidget(romLabel, 1);
-      auto romCaption = label("Card ROM:", &d);
-      form->addWidget(romCaption, nextRow, 0);
-      form->addLayout(romRow, nextRow++, 1);
-
-      glMode->addItem("Fast (Host GPU)", "fast");
-      glMode->addItem("Exact (Host OpenGL)", "on");
-      glMode->addItem("Software", "off");
-      glMode->setCurrentIndex(
-          std::max(0, glMode->findData(c["g5GraphicsGLMode"].toString("fast"))));
-      auto glCaption = label("3D acceleration:", &d);
-      form->addWidget(glCaption, nextRow, 0);
-      form->addWidget(glMode, nextRow++, 1);
-
-      auto syncG5Graphics = [=] {
-        const QString card = graphics->currentData().toString();
-        const bool isCard = card == "atiRadeon9800" || card == "atiRadeon7000";
-        const bool is9800 = card == "atiRadeon9800";
-        romCaption->setVisible(isCard);
-        romLabel->setVisible(isCard);
-        chooseRom->setVisible(isCard);
-        downloadRom->setVisible(isCard);
-        clearRom->setVisible(isCard);
-        glCaption->setVisible(is9800);
-        glMode->setVisible(is9800);
-        syncRom();
-      };
-      syncG5Graphics();
-      connect(graphics, qOverload<int>(&QComboBox::currentIndexChanged), &d,
-              [=](int) { syncG5Graphics(); });
-    } else if (osxOnly) {
-      cpuCombo->hide();
-      depth->hide();
-      graphics->hide();
-      glMode->hide();
-    } else {
-      cpuCombo->hide();
-      glMode->hide();
-      populateDepths(enhanced, c["width"].toInt(), c["depth"].toInt());
-      form->addWidget(label("Colors:", &d), nextRow, 0);
-      form->addWidget(depth, nextRow++, 1);
-      form->addWidget(label("Graphics:", &d), nextRow, 0);
-      form->addWidget(graphics, nextRow++, 1);
-    }
-    if (Model::supportsHostSharing() && !osxOnly && !copland) {
-      auto shareRow = new QHBoxLayout;
-      shareRow->setSpacing(6);
-      auto shareLabel = label("", &d, "small", true);
-      auto turnOffShare = button("Turn Off", nullptr, &d);
-      auto syncShare = [&] {
-        const auto folderName = QFileInfo(sharedPath).fileName();
-        shareLabel->setText(
-            sharedPath.isEmpty()
-                ? "Off"
-                : (folderName.isEmpty()
-                       ? QDir::toNativeSeparators(sharedPath)
-                       : folderName));
-        shareLabel->setToolTip(QDir::toNativeSeparators(sharedPath));
-        turnOffShare->setEnabled(!sharedPath.isEmpty());
-      };
-      connect(turnOffShare, &PButton::clicked, &d, [&] {
-        sharedPath.clear();
-        syncShare();
-      });
-      auto chooseShare = button(
-          "Choose…",
-          [&] {
-            auto path = QFileDialog::getExistingDirectory(
-                &d, "Share a Folder with This Mac",
-                sharedPath.isEmpty() ? Model::documents() : sharedPath);
-            if (!path.isEmpty()) {
-              sharedPath = path;
-              syncShare();
-            }
-          },
-          &d);
-      syncShare();
-      shareRow->addWidget(chooseShare);
-      shareRow->addWidget(turnOffShare);
-      shareRow->addWidget(shareLabel, 1);
-      form->addWidget(label("Sharing:", &d), nextRow, 0);
-      form->addLayout(shareRow, nextRow++, 1);
-    }
-  }
-  v->addLayout(form);
-  if (create)
+    v->addLayout(form);
     v->addWidget(label("This creates a blank Mac. Use Library for a ready-to-run system, "
                        "or choose an installation CD above or in Media later.",
                        &d, "regular", true));
-  if (ppc)
-    v->addWidget(label("Standard and ATI Radeon graphics change the Mac's resolution with the window. ATI requires the guest's ATI display software.",
-                       &d, "small", true));
-  if (quadra)
-    v->addWidget(label("Enhanced Quadra video changes the Mac's resolution with the window. Sharp Pixels keeps complete pixels; built-in video uses a fixed resolution.",
-                       &d, "small", true));
-  QMap<QString, PButton *> checks;
-  PCombo *printerCombo = nullptr;
-  PCombo *networkModeCombo = nullptr;
-  PCombo *nicModelCombo = nullptr;
-  PEdit *networkTargetEdit = nullptr;
-  PEdit *networkMacEdit = nullptr;
-  PEdit *mouseDpiEdit = nullptr;
-  if (!create) {
+    v->addStretch();
+  } else {
+    // Get Info: Finder-style header, Show: popup, and stacked panes matching macOS.
+    v->setSpacing(8);
+    auto *headerRow = new QHBoxLayout;
+    headerRow->setContentsMargins(0, 0, 0, 0);
+    headerRow->setSpacing(12);
+    auto *iconLabel = new QLabel(&d);
+    iconLabel->setFixedSize(32, 32);
+    iconLabel->setPixmap(
+        QPixmap::fromImage(cachedIcon(":/" + iconName(fam) + "-32.png")));
+    headerRow->addWidget(iconLabel, 0, Qt::AlignTop);
+    auto *titleCol = new QVBoxLayout;
+    titleCol->setContentsMargins(0, 0, 0, 0);
+    titleCol->setSpacing(4);
+    titleCol->addWidget(name);
+    auto *summaryLbl = label(hardwareSummaryLabel(*m), &d, "small");
+    summaryLbl->ink = 0xff555555;
+    titleCol->addWidget(summaryLbl);
+    headerRow->addLayout(titleCol, 1);
+    v->addLayout(headerRow);
+
+    auto *showRow = new QHBoxLayout;
+    showRow->setContentsMargins(0, 0, 0, 0);
+    showRow->setSpacing(8);
+    showRow->addWidget(label("Show:", &d));
+    auto *showCombo = new PCombo(&d);
+    showCombo->setObjectName("infoPaneCombo");
+    showCombo->setAccessibleName("Show");
+    showCombo->setMinimumWidth(190);
+    showCombo->setMaximumWidth(230);
+    showRow->addWidget(showCombo);
+    showRow->addStretch(1);
+    v->addLayout(showRow);
+    v->addWidget(new PlatinumDivider(&d));
+
+    auto *stack = new QStackedWidget(&d);
+    stack->setObjectName("infoPaneStack");
+    v->addWidget(stack, 1);
+
+    auto addPane = [&](const QString &key, const QString &title) -> QVBoxLayout * {
+      auto *page = new QWidget(stack);
+      auto *lay = new QVBoxLayout(page);
+      lay->setContentsMargins(0, 2, 0, 0);
+      lay->setSpacing(6);
+      page->setSizePolicy(QSizePolicy::Expanding,
+                          stack->count() == 0 ? QSizePolicy::Preferred
+                                              : QSizePolicy::Ignored);
+      stack->addWidget(page);
+      showCombo->addItem(title, key);
+      return lay;
+    };
+    connect(showCombo, qOverload<int>(&QComboBox::currentIndexChanged), stack,
+            &QStackedWidget::setCurrentIndex);
+    connect(stack, &QStackedWidget::currentChanged, stack, [stack](int idx) {
+      for (int i = 0; i < stack->count(); ++i) {
+        if (auto *page = stack->widget(i)) {
+          page->setSizePolicy(QSizePolicy::Expanding,
+                              i == idx ? QSizePolicy::Preferred
+                                       : QSizePolicy::Ignored);
+          page->updateGeometry();
+        }
+      }
+      stack->updateGeometry();
+    });
+
     for (auto pair : QList<QPair<QString, QString>>{
              {"toolsCDInserted", "ClassicMac Tools CD"},
              {"useG4CPU", "PowerPC G4 CPU (off for Mac OS 8.5–8.6)"},
              {"useEnhancedFramebuffer", "Enhanced Quadra framebuffer"},
-             {"sound", "Sound"},
-             {"networking", "Networking"},
+             {"sound", isPippin ? "Play the Pippin's sound" : "Play the Mac's sound"},
+             {"networking", "Enable Ethernet networking"},
              {"printingEnabled", "Enable virtual printer (off by default)"},
-             {"tabletInput", "Tablet pointer"},
+             {"tabletInput", "Seamless mouse: move in and out freely"},
              {"legacyMouseTracking", "Native classic mouse tracking"},
              {"classicInputHelpers",
               "Right click as Control-click; scroll as arrow keys"},
              {"swapAltCommand", "Swap Alt and Command keys"},
              {"bootFromCD", "Start from inserted CD"},
              {"bootFromFloppy", "Start from inserted floppy"}}) {
-      auto check = new PButton(pair.second, &d);
+      auto *check = new PButton(pair.second, &d);
       check->toggleButton = true;
       check->setCheckable(true);
       check->setChecked(c[pair.first].toBool());
       checks[pair.first] = check;
-      if ((osx && (pair.first == "toolsCDInserted" || pair.first == "classicInputHelpers")) ||
-          (pair.first == "useG4CPU" && !ppc) ||
-          (pair.first == "printingEnabled" && (copland || isPippin)) ||
-          (isPippin && pair.first != "sound") ||
-          ((pair.first == "useEnhancedFramebuffer" || pair.first == "bootFromFloppy") && !quadra)) {
-        check->hide();
-        continue;
-      }
-      v->addWidget(check);
     }
-    if (!copland && !isPippin) {
-      auto printRow = new QHBoxLayout;
-      printRow->setSpacing(6);
+
+    // --- Pane 1: General Information ---
+    auto *generalLay = addPane("general", "General Information");
+    if (isPippin) {
+      family->hide();
+      capacity->hide();
+      cpuCombo->hide();
+      resolution->hide();
+      depth->hide();
+      graphics->hide();
+      glMode->hide();
+      auto *genGrid = new QGridLayout;
+      genGrid->setHorizontalSpacing(10);
+      genGrid->setVerticalSpacing(8);
+      genGrid->addWidget(label("Memory (MB):", &d), 0, 0, Qt::AlignRight);
+      auto *ramRow = new QHBoxLayout;
+      ramRow->setSpacing(8);
+      ram->setMaximumWidth(90);
+      ramRow->addWidget(ram);
+      ramRow->addWidget(label("5–16 MB", &d, "small"));
+      ramRow->addSpacing(12);
+      ramRow->addWidget(label("Save Flash: 128 KB", &d, "small"));
+      ramRow->addStretch();
+      genGrid->addLayout(ramRow, 0, 1);
+
+      auto *romRow = new QHBoxLayout;
+      romRow->setSpacing(6);
+      auto *romLabel = label("", &d, "small", true);
+      auto *clearRom = button("Use Default", nullptr, &d);
+      auto syncPippinRom = [&, romLabel, clearRom] {
+        const QString effective = !pippinRomPath.isEmpty()
+                                      ? QFileInfo(pippinRomPath).fileName()
+                                      : (QFileInfo::exists(Model::pippinROMPath())
+                                             ? QStringLiteral("pippin.rom (Shared)")
+                                             : QStringLiteral("Not set"));
+        romLabel->setText(effective);
+        romLabel->setToolTip(QDir::toNativeSeparators(pippinRomPath));
+        clearRom->setEnabled(!pippinRomPath.isEmpty());
+      };
+      connect(clearRom, &PButton::clicked, &d, [&, syncPippinRom] {
+        pippinRomPath.clear();
+        syncPippinRom();
+      });
+      auto *chooseRom = button("Choose…", [&, syncPippinRom] {
+        const QString path = QFileDialog::getOpenFileName(
+            &d, "Choose 4 MB Pippin Kinka Boot ROM", {},
+            "Pippin ROMs (*.rom *.bin);;All files (*)");
+        if (!path.isEmpty()) {
+          if (QFileInfo(path).size() != 4194304)
+            fail("Pippin boot ROMs must be exactly 4 MB (4,194,304 bytes).");
+          pippinRomPath = path;
+          syncPippinRom();
+        }
+      }, &d);
+      syncPippinRom();
+      romRow->addWidget(chooseRom);
+      romRow->addWidget(clearRom);
+      romRow->addWidget(romLabel, 1);
+      genGrid->addWidget(label("Boot ROM:", &d), 1, 0, Qt::AlignRight);
+      genGrid->addLayout(romRow, 1, 1);
+      genGrid->setColumnStretch(1, 1);
+      generalLay->addLayout(genGrid);
+      generalLay->addWidget(checks["sound"]);
+      generalLay->addStretch(1);
+
+      // Unused non-Pippin checks stay hidden.
+      for (auto it = checks.begin(); it != checks.end(); ++it)
+        if (it.key() != "sound")
+          it.value()->hide();
+    } else if (copland) {
+      family->hide();
+      capacity->hide();
+      cpuCombo->hide();
+      resolution->hide();
+      depth->hide();
+      graphics->hide();
+      glMode->hide();
+      pippinVideoCombo->hide();
+      ram->hide();
+      generalLay->addWidget(
+          label("Memory: 32 MB (tested Copland D11E4 configuration)", &d));
+      generalLay->addWidget(
+          label(QString("Hard disk: %1 GB").arg(c["diskSizeGB"].toInt()), &d));
+      generalLay->addWidget(
+          label("Copland requires the macOS edition of ClassicMac.", &d, "small", true));
+      generalLay->addStretch(1);
+      for (auto it = checks.begin(); it != checks.end(); ++it)
+        it.value()->hide();
+    } else {
+      family->hide();
+      capacity->hide();
+      pippinVideoCombo->hide();
+
+      auto *genGrid = new QGridLayout;
+      genGrid->setHorizontalSpacing(10);
+      genGrid->setVerticalSpacing(8);
+      int gRow = 0;
+
+      genGrid->addWidget(label("Memory (MB):", &d), gRow, 0, Qt::AlignRight);
+      auto *ramRow = new QHBoxLayout;
+      ramRow->setSpacing(8);
+      ram->setMaximumWidth(90);
+      ramRow->addWidget(ram);
+      auto *ramRange = label(QString("%1–%2 MB").arg(minRam).arg(maxRam), &d, "small");
+      ramRange->ink = 0xff555555;
+      ramRow->addWidget(ramRange);
+      ramRow->addSpacing(12);
+      ramRow->addWidget(label(QString("Hard disk: %1 GB").arg(c["diskSizeGB"].toInt()), &d, "small"));
+      ramRow->addStretch();
+      genGrid->addLayout(ramRow, gRow++, 1);
+
+      if (g5) {
+        for (int n : {1, 2, 4, 8, 16})
+          cpuCombo->addItem(n == 1 ? "1 CPU" : QString("%1 CPUs").arg(n), n);
+        cpuCombo->setCurrentIndex(
+            std::max(0, cpuCombo->findData(c["cpuCount"].toInt(2))));
+        genGrid->addWidget(label("Processors:", &d), gRow, 0, Qt::AlignRight);
+        genGrid->addWidget(cpuCombo, gRow++, 1);
+      } else {
+        cpuCombo->hide();
+      }
+
+      if (g5) {
+        graphics->addItem("Standard (64 MB VGA)", "standard");
+        graphics->addItem("ATI Radeon 9800 (AGP)", "atiRadeon9800");
+        graphics->addItem("ATI Radeon 7000 (AGP)", "atiRadeon7000");
+      } else {
+        graphics->addItem("Standard", "standard");
+        graphics->addItem("ATI Radeon (3D acceleration)", "atiRadeon");
+      }
+      graphics->setAccessibleName("Graphics card");
+      graphics->setCurrentIndex(
+          std::max(0, graphics->findData(c["graphicsCard"].toString())));
+      graphics->setEnabled(ppc || g5);
+      if (ppc || g5) {
+        genGrid->addWidget(label("Graphics card:", &d), gRow, 0, Qt::AlignRight);
+        genGrid->addWidget(graphics, gRow++, 1);
+        auto *cardNote = label(
+            ppc ? "Standard resizes with the window; ATI Radeon enables OpenGL/RAVE 3D (requires ATI software in Mac OS)."
+                : "ATI Radeon 9800/7000 requires a Mac FCode ROM. CD starts use Standard graphics.",
+            &d, "small", true);
+        cardNote->ink = 0xff555555;
+        genGrid->addWidget(cardNote, gRow++, 1);
+      } else {
+        graphics->hide();
+      }
+
+      if (g5) {
+        auto *romRow = new QHBoxLayout;
+        romRow->setSpacing(6);
+        auto *romLabel = label("", &d, "small", true);
+        auto *clearRom = button("Clear", nullptr, &d);
+        auto syncRom = [&, romLabel, clearRom] {
+          const QString card = graphics->currentData().toString();
+          QString effective;
+          QString tooltip;
+          if (!g5RomPath.isEmpty()) {
+            effective = QFileInfo(g5RomPath).fileName();
+            if (effective.isEmpty())
+              effective = QDir::toNativeSeparators(g5RomPath);
+            tooltip = QDir::toNativeSeparators(g5RomPath);
+          } else if (card == "atiRadeon9800" || card == "atiRadeon7000") {
+            Model::Machine probe = m ? *m : Model::Machine{};
+            probe.config["graphicsCard"] = card;
+            probe.config.remove("g5GraphicsROMPath");
+            const QString resolved = Model::resolveG5GraphicsROM(probe, card);
+            if (!resolved.isEmpty()) {
+              effective = QFileInfo(resolved).fileName() + QStringLiteral(" (Shared)");
+              tooltip = QDir::toNativeSeparators(resolved);
+            } else {
+              effective = QStringLiteral("Not set (Download or Choose)");
+            }
+          }
+          romLabel->setText(effective);
+          romLabel->setToolTip(tooltip);
+          clearRom->setEnabled(!g5RomPath.isEmpty());
+        };
+        connect(clearRom, &PButton::clicked, &d, [&, syncRom] {
+          g5RomPath.clear();
+          syncRom();
+        });
+        auto *chooseRom = button("Choose…", [&, syncRom] {
+          auto path = QFileDialog::getOpenFileName(
+              &d, "Choose Apple Mac FCode Card ROM", {},
+              "ROM images (*.rom *.bin *);;All files (*)");
+          if (!path.isEmpty()) {
+            g5RomPath = path;
+            syncRom();
+          }
+        }, &d);
+        auto *downloadRom = button("Download…", [&, syncRom] {
+          const QString card = graphics->currentData().toString();
+          const QString targetName = m ? m->name() : name->text();
+          if (promptDownloadG5CardROM(&d, card, targetName, nullptr)) {
+            g5RomPath.clear();
+            syncRom();
+          }
+        }, &d);
+        romRow->addWidget(chooseRom);
+        romRow->addWidget(downloadRom);
+        romRow->addWidget(clearRom);
+        romRow->addWidget(romLabel, 1);
+        auto *romCaption = label("Card ROM:", &d);
+        genGrid->addWidget(romCaption, gRow, 0, Qt::AlignRight);
+        genGrid->addLayout(romRow, gRow++, 1);
+
+        glMode->addItem("Fast (Host GPU)", "fast");
+        glMode->addItem("Exact (Host OpenGL)", "on");
+        glMode->addItem("Software", "off");
+        glMode->setCurrentIndex(
+            std::max(0, glMode->findData(c["g5GraphicsGLMode"].toString("fast"))));
+        auto *glCaption = label("3D acceleration:", &d);
+        genGrid->addWidget(glCaption, gRow, 0, Qt::AlignRight);
+        genGrid->addWidget(glMode, gRow++, 1);
+
+        auto syncG5Graphics = [=] {
+          const QString card = graphics->currentData().toString();
+          const bool isCard = card == "atiRadeon9800" || card == "atiRadeon7000";
+          const bool is9800 = card == "atiRadeon9800";
+          romCaption->setVisible(isCard);
+          romLabel->setVisible(isCard);
+          chooseRom->setVisible(isCard);
+          downloadRom->setVisible(isCard);
+          clearRom->setVisible(isCard);
+          glCaption->setVisible(is9800);
+          glMode->setVisible(is9800);
+          syncRom();
+        };
+        syncG5Graphics();
+        connect(graphics, qOverload<int>(&QComboBox::currentIndexChanged), &d,
+                [=](int) { syncG5Graphics(); });
+      } else {
+        glMode->hide();
+      }
+      genGrid->setColumnStretch(1, 1);
+      generalLay->addLayout(genGrid);
+
+      generalLay->addWidget(checks["sound"]);
+      if (ppc)
+        generalLay->addWidget(checks["useG4CPU"]);
+      else
+        checks["useG4CPU"]->hide();
+
+      if (!osx)
+        generalLay->addWidget(checks["classicInputHelpers"]);
+      else
+        checks["classicInputHelpers"]->hide();
+
+      generalLay->addWidget(checks["tabletInput"]);
+      generalLay->addWidget(checks["legacyMouseTracking"]);
+
+      auto *dpiRow = new QHBoxLayout;
+      dpiRow->setContentsMargins(20, 0, 0, 0);
+      dpiRow->setSpacing(8);
+      dpiRow->addWidget(label("Mouse DPI:", &d, "small"));
+      mouseDpiEdit = new PEdit(
+          c["mouseDPI"].toInt() > 0 ? QString::number(c["mouseDPI"].toInt())
+                                     : QString(),
+          &d);
+      mouseDpiEdit->setObjectName("mouseDpiEdit");
+      mouseDpiEdit->setAccessibleName("Mouse DPI");
+      mouseDpiEdit->setPlaceholderText("Auto");
+      mouseDpiEdit->setMaximumWidth(90);
+      mouseDpiEdit->setEnabled(checks["legacyMouseTracking"]->isChecked());
+      connect(checks["legacyMouseTracking"], &PButton::toggled, mouseDpiEdit,
+              &QWidget::setEnabled);
+      dpiRow->addWidget(mouseDpiEdit);
+      auto *dpiHint = label("Auto or 100–100000", &d, "small");
+      dpiHint->ink = 0xff555555;
+      dpiRow->addWidget(dpiHint);
+      dpiRow->addStretch();
+      generalLay->addLayout(dpiRow);
+
+      generalLay->addWidget(checks["swapAltCommand"]);
+      auto *mouseNote = label(
+          "Turn off Seamless mouse for relative input (games, or USB Overdrive on Mac OS 8.5–9.2.2). Native classic mouse tracking scales raw host motion using Mouse DPI.",
+          &d, "small", true);
+      mouseNote->ink = 0xff555555;
+      generalLay->addWidget(mouseNote);
+      generalLay->addStretch(1);
+    }
+
+    // --- Pane 2: Display ---
+    auto *displayLay = addPane("display", "Display");
+    if (isPippin) {
+      pippinVideoCombo->addItem("NTSC (640 × 480)", "ntsc");
+      pippinVideoCombo->addItem("PAL (640 × 512)", "pal");
+      pippinVideoCombo->addItem("VGA (640 × 480)", "vga");
+      pippinVideoCombo->setCurrentIndex(
+          std::max(0, pippinVideoCombo->findData(c["pippinVideoOut"].toString("ntsc"))));
+      auto *dispGrid = new QGridLayout;
+      dispGrid->setHorizontalSpacing(10);
+      dispGrid->setVerticalSpacing(8);
+      dispGrid->addWidget(label("Video output:", &d), 0, 0, Qt::AlignRight);
+      dispGrid->addWidget(pippinVideoCombo, 0, 1);
+      dispGrid->setColumnStretch(1, 1);
+      displayLay->addLayout(dispGrid);
+      displayLay->addStretch(1);
+    } else if (copland) {
+      displayLay->addWidget(
+          label("Copland runs at 640 × 480 with 256 colors.", &d, "regular", true));
+      displayLay->addStretch(1);
+    } else {
+      const bool enhanced = c["useEnhancedFramebuffer"].toBool();
+      populateResolutions(enhanced, c["width"].toInt(), c["height"].toInt());
+      auto *dispGrid = new QGridLayout;
+      dispGrid->setHorizontalSpacing(10);
+      dispGrid->setVerticalSpacing(8);
+      int dRow = 0;
+      auto *screenCol = new QVBoxLayout;
+      screenCol->setContentsMargins(0, 0, 0, 0);
+      screenCol->setSpacing(6);
+      screenCol->addWidget(resolution);
+      screenCol->addWidget(customBox);
+      dispGrid->addWidget(label("Screen size:", &d), dRow, 0, Qt::AlignRight | Qt::AlignTop);
+      dispGrid->addLayout(screenCol, dRow++, 1);
+      if (!osx) {
+        populateDepths(enhanced, c["width"].toInt(), c["depth"].toInt());
+        dispGrid->addWidget(label("Colors:", &d), dRow, 0, Qt::AlignRight);
+        dispGrid->addWidget(depth, dRow++, 1);
+      } else {
+        depth->hide();
+      }
+      dispGrid->setColumnStretch(1, 1);
+      displayLay->addLayout(dispGrid);
+
+      if (quadra)
+        displayLay->addWidget(checks["useEnhancedFramebuffer"]);
+      else
+        checks["useEnhancedFramebuffer"]->hide();
+
+      if (ppc) {
+        auto *dispNote = label(
+            "Standard and ATI Radeon graphics change the Mac's resolution with the window. ATI requires the guest's ATI display software.",
+            &d, "small", true);
+        dispNote->ink = 0xff555555;
+        displayLay->addWidget(dispNote);
+      } else if (quadra) {
+        auto *dispNote = label(
+            "Enhanced Quadra video changes the Mac's resolution with the window. Sharp Pixels keeps complete pixels; built-in video uses a fixed resolution.",
+            &d, "small", true);
+        dispNote->ink = 0xff555555;
+        displayLay->addWidget(dispNote);
+      }
+      displayLay->addStretch(1);
+
+      connect(resolution, qOverload<int>(&QComboBox::currentIndexChanged), &d,
+              [&](int) {
+                const bool isCustom = resolution->currentText() == "Custom…";
+                customBox->setVisible(isCustom);
+                if (!isCustom) {
+                  auto parts = resolution->currentText().split('x');
+                  if (parts.size() == 2) {
+                    customW->setText(parts[0]);
+                    customH->setText(parts[1]);
+                  }
+                }
+                if (quadra && checks.contains("useEnhancedFramebuffer"))
+                  populateDepths(checks["useEnhancedFramebuffer"]->isChecked(),
+                                 selectedWidth(),
+                                 depth->currentData().toInt());
+              });
+      if (quadra) {
+        connect(checks["useEnhancedFramebuffer"], &PButton::toggled, &d,
+                [&](bool enh) {
+                  int w = selectedWidth();
+                  int h = resolution->currentText() == "Custom…"
+                              ? customH->text().toInt()
+                              : resolution->currentText().section('x', 1, 1).toInt();
+                  populateResolutions(enh, w, h);
+                  populateDepths(enh, selectedWidth(), depth->currentData().toInt());
+                });
+        connect(customW, &PEdit::textChanged, &d, [&](const QString &) {
+          if (resolution->currentText() == "Custom…")
+            populateDepths(checks["useEnhancedFramebuffer"]->isChecked(),
+                           selectedWidth(), depth->currentData().toInt());
+        });
+      }
+    }
+
+    // --- Pane 3: Network (not Pippin, not Copland) ---
+    if (!isPippin && !copland) {
+      auto *netLay = addPane("network", "Network");
+      netLay->addWidget(checks["networking"]);
+
+      auto *connGroup = new PGroup("Connection Mode", &d);
+      auto *connLay = new QVBoxLayout(connGroup);
+      connLay->setContentsMargins(12, 22, 12, 10);
+      connLay->setSpacing(6);
+
+      auto *netModeRow = new QHBoxLayout;
+      netModeRow->setSpacing(8);
+      netModeRow->addWidget(label("Mode:", connGroup));
+      networkModeCombo = new PCombo(connGroup);
+      networkModeCombo->setObjectName("networkModeCombo");
+      networkModeCombo->addItem("Shared NAT (SLIRP)", "user");
+      networkModeCombo->addItem("Bridged Network", "bridged");
+#ifndef Q_OS_WIN
+      networkModeCombo->addItem("Virtual LAN (UDP Multicast)", "socket:mcast");
+      const QString defaultSockMode = QStringLiteral("mcast");
+#else
+      const QString defaultSockMode = QStringLiteral("listen");
+#endif
+      networkModeCombo->addItem("Virtual LAN (TCP Listen)", "socket:listen");
+      networkModeCombo->addItem("Virtual LAN (TCP Connect)", "socket:connect");
+      const QString savedNetMode = c["networkMode"].toString("user");
+      const QString savedSockMode = c["networkSocketMode"].toString(defaultSockMode);
+      const QString modeKey = savedNetMode == QLatin1String("socket")
+                                  ? QStringLiteral("socket:") + (savedSockMode.isEmpty() ? defaultSockMode : savedSockMode)
+                                  : (savedNetMode.isEmpty() ? QStringLiteral("user") : savedNetMode);
+      int nmIdx = networkModeCombo->findData(modeKey);
+      networkModeCombo->setCurrentIndex(nmIdx >= 0 ? nmIdx : 0);
+      netModeRow->addWidget(networkModeCombo, 1);
+      connLay->addLayout(netModeRow);
+
+      auto *netSummary = label("", connGroup, "small", true);
+      netSummary->ink = 0xff555555;
+      connLay->addWidget(netSummary);
+
+      auto *netTargetWidget = new QWidget(connGroup);
+      auto *netTargetRow = new QHBoxLayout(netTargetWidget);
+      netTargetRow->setContentsMargins(0, 0, 0, 0);
+      netTargetRow->setSpacing(6);
+      auto *netTargetCaption = label("Target:", netTargetWidget);
+      netTargetRow->addWidget(netTargetCaption);
+      const QString initialTarget =
+          savedNetMode == "socket"
+              ? c["networkSocketEndpoint"].toString(
+                    savedSockMode == QLatin1String("mcast") ? "230.0.0.1:1234"
+                                                            : "127.0.0.1:4444")
+              : c["networkInterface"].toString();
+      networkTargetEdit = new PEdit(initialTarget, netTargetWidget);
+      networkTargetEdit->setObjectName("networkTargetEdit");
+      networkTargetEdit->setPlaceholderText(
+          "Bridge/TAP name or host:port (127.0.0.1:4444)");
+      netTargetRow->addWidget(networkTargetEdit, 1);
+      connLay->addWidget(netTargetWidget);
+
+      auto *pfWidget = new QWidget(connGroup);
+      auto *pfLay = new QVBoxLayout(pfWidget);
+      pfLay->setContentsMargins(0, 2, 0, 0);
+      pfLay->setSpacing(6);
+      auto *pfListContainer = new QWidget(pfWidget);
+      auto *pfListLayout = new QVBoxLayout(pfListContainer);
+      pfListLayout->setContentsMargins(0, 0, 0, 0);
+      pfListLayout->setSpacing(4);
+      pfLay->addWidget(pfListContainer);
+
+      rebuildPortForwards = [&, pfListContainer, pfListLayout] {
+        while (auto *item = pfListLayout->takeAt(0)) {
+          if (auto *w = item->widget())
+            w->deleteLater();
+          else if (auto *l = item->layout()) {
+            while (auto *sub = l->takeAt(0)) {
+              if (auto *sw = sub->widget())
+                sw->deleteLater();
+              delete sub;
+            }
+            delete l;
+          }
+          delete item;
+        }
+        if (portForwards.isEmpty()) {
+          auto *emptyLbl = label(
+              "No port forwards configured (guest sees gateway 10.0.2.2).",
+              pfListContainer, "small", true);
+          emptyLbl->ink = 0xff555555;
+          pfListLayout->addWidget(emptyLbl);
+        } else {
+          for (int i = 0; i < portForwards.size(); ++i) {
+            const auto &rule = portForwards[i];
+            auto *row = new QHBoxLayout;
+            row->setContentsMargins(0, 0, 0, 0);
+            row->setSpacing(8);
+            auto *ruleLbl = label(
+                QString("%1 %2:%3 → guest:%4")
+                    .arg(rule.normalizedProto().toUpper(), rule.effectiveHost())
+                    .arg(rule.hostPort)
+                    .arg(rule.guestPort),
+                pfListContainer, "small");
+            row->addWidget(ruleLbl);
+            row->addStretch(1);
+            auto *rmBtn = button("Remove", [&, i] {
+              if (i >= 0 && i < portForwards.size()) {
+                portForwards.removeAt(i);
+                rebuildPortForwards();
+              }
+            }, pfListContainer);
+            row->addWidget(rmBtn);
+            pfListLayout->addLayout(row);
+          }
+        }
+      };
+      rebuildPortForwards();
+
+      auto *pfAddRow = new QHBoxLayout;
+      pfAddRow->setContentsMargins(0, 0, 0, 0);
+      pfAddRow->setSpacing(6);
+      auto *pfProtoCombo = new PCombo(pfWidget);
+      pfProtoCombo->setObjectName("portForwardProtoCombo");
+      pfProtoCombo->addItem("TCP", "tcp");
+      pfProtoCombo->addItem("UDP", "udp");
+      pfProtoCombo->setMaximumWidth(72);
+      auto *pfHostEdit = new PEdit("127.0.0.1", pfWidget);
+      pfHostEdit->setObjectName("portForwardHostEdit");
+      pfHostEdit->setPlaceholderText("127.0.0.1");
+      pfHostEdit->setMaximumWidth(105);
+      auto *pfHostPortEdit = new PEdit("", pfWidget);
+      pfHostPortEdit->setObjectName("portForwardHostPortEdit");
+      pfHostPortEdit->setPlaceholderText("Host Port");
+      pfHostPortEdit->setMaximumWidth(76);
+      auto *pfGuestPortEdit = new PEdit("", pfWidget);
+      pfGuestPortEdit->setObjectName("portForwardGuestPortEdit");
+      pfGuestPortEdit->setPlaceholderText("Guest");
+      pfGuestPortEdit->setMaximumWidth(66);
+      auto *addPfBtn = button(
+          "Add",
+          [&, pfProtoCombo, pfHostEdit, pfHostPortEdit, pfGuestPortEdit] {
+            bool okH = false, okG = false;
+            const int hp = pfHostPortEdit->text().trimmed().toInt(&okH);
+            const int gp = pfGuestPortEdit->text().trimmed().toInt(&okG);
+            if (!okH || !okG)
+              fail("Enter numeric Host Port and Guest Port values (1–65535).");
+            PortForwardRule rule;
+            rule.protocol = pfProtoCombo->currentData().toString();
+            rule.hostAddress = pfHostEdit->text().trimmed();
+            rule.hostPort = hp;
+            rule.guestPort = gp;
+            auto candidate = portForwards;
+            candidate.append(rule);
+            const QString err = validatePortForwards(candidate);
+            if (!err.isEmpty())
+              fail(err);
+            portForwards = candidate;
+            pfHostPortEdit->clear();
+            pfGuestPortEdit->clear();
+            rebuildPortForwards();
+          },
+          pfWidget);
+      addPfBtn->setObjectName("addPortForwardButton");
+      pfAddRow->addWidget(pfProtoCombo);
+      pfAddRow->addWidget(pfHostEdit);
+      pfAddRow->addWidget(pfHostPortEdit);
+      pfAddRow->addWidget(label("→", pfWidget, "small"));
+      pfAddRow->addWidget(pfGuestPortEdit);
+      pfAddRow->addWidget(addPfBtn);
+      pfAddRow->addStretch(1);
+      pfLay->addLayout(pfAddRow);
+      connLay->addWidget(pfWidget);
+      netLay->addWidget(connGroup);
+
+      auto *hwGroup = new PGroup("Ethernet Hardware", &d);
+      auto *hwLay = new QVBoxLayout(hwGroup);
+      hwLay->setContentsMargins(12, 22, 12, 10);
+      hwLay->setSpacing(6);
+
+      auto *nicRow = new QHBoxLayout;
+      nicRow->setSpacing(8);
+      nicRow->addWidget(label("Adapter:", hwGroup));
+      nicModelCombo = new PCombo(hwGroup);
+      nicModelCombo->setObjectName("nicModelCombo");
+      nicModelCombo->addItem("Automatic", "auto");
+      if (quadra) {
+        nicModelCombo->addItem("Sonic DP83932", "dp83932");
+      } else {
+        nicModelCombo->addItem("Apple SunGEM", "sungem");
+        nicModelCombo->addItem("Realtek RTL8139", "rtl8139");
+        nicModelCombo->addItem("Novell NE2000 PCI", "ne2k_pci");
+        nicModelCombo->addItem("AMD PCnet-PCI II", "pcnet");
+        nicModelCombo->addItem("Intel PRO/1000 (e1000)", "e1000");
+      }
+      const QString savedNIC = c["networkNICModel"].toString("auto");
+      int nicIdx = nicModelCombo->findData(savedNIC.isEmpty() ? "auto" : savedNIC);
+      nicModelCombo->setCurrentIndex(nicIdx >= 0 ? nicIdx : 0);
+      nicRow->addWidget(nicModelCombo, 1);
+      hwLay->addLayout(nicRow);
+
+      auto *macRow = new QHBoxLayout;
+      macRow->setSpacing(6);
+      macRow->addWidget(label("MAC Address:", hwGroup));
+      networkMacEdit = new PEdit(c["networkMACAddress"].toString(), hwGroup);
+      networkMacEdit->setObjectName("networkMacEdit");
+      networkMacEdit->setPlaceholderText(quadra ? "Automatic (08:00:07:…)" : "Automatic");
+      networkMacEdit->setMinimumWidth(145);
+      networkMacEdit->setMaximumWidth(175);
+      macRow->addWidget(networkMacEdit);
+      macRow->addWidget(button("Generate", [&, quadra] {
+        networkMacEdit->setText(randomUnicastMac(quadra));
+        networkMacEdit->setCursorPosition(0);
+      }, hwGroup));
+      macRow->addWidget(button("Clear", [&] {
+        networkMacEdit->clear();
+      }, hwGroup));
+      macRow->addStretch(1);
+      hwLay->addLayout(macRow);
+      if (quadra) {
+        auto *macNote = label(
+            "Quadra 800 enforces Apple's 08:00:07 OUI prefix on SONIC Ethernet.",
+            hwGroup, "small", true);
+        macNote->ink = 0xff555555;
+        hwLay->addWidget(macNote);
+      }
+      netLay->addWidget(hwGroup);
+      netLay->addStretch(1);
+
+      auto syncNetworkUi = [&, connGroup, hwGroup, netSummary, netTargetWidget,
+                            netTargetCaption, pfWidget] {
+        const bool netOn = checks["networking"]->isChecked();
+        connGroup->setEnabled(netOn);
+        hwGroup->setEnabled(netOn);
+        const QString nmRaw = networkModeCombo->currentData().toString();
+        const bool isUser = nmRaw == "user" || nmRaw.isEmpty();
+        const bool isBridged = nmRaw == "bridged";
+        const bool isSocket = nmRaw.startsWith("socket:");
+        netSummary->setText(
+            isUser
+                ? QStringLiteral("Shares this computer's Internet connection via QEMU NAT (10.0.2.0/24). Supports port forwarding.")
+            : isBridged
+#ifdef Q_OS_WIN
+                ? QStringLiteral("Connects directly to a Windows TAP/bridge adapter name.")
+#else
+                ? QStringLiteral("Connects directly to a host Linux bridge interface (for example br0).")
+#endif
+            : nmRaw == "socket:mcast"
+                ? QStringLiteral("Virtual LAN over UDP multicast between ClassicMac instances on the same host/LAN.")
+            : nmRaw == "socket:listen"
+                ? QStringLiteral("Waits for an incoming TCP Virtual LAN connection on host:port.")
+                : QStringLiteral("Connects to a listening Virtual LAN peer at host:port."));
+        netTargetWidget->setVisible(isBridged || isSocket);
+        netTargetCaption->setText(
+            isBridged
+#ifdef Q_OS_WIN
+                ? QStringLiteral("TAP / Bridge:")
+#else
+                ? QStringLiteral("Bridge:")
+#endif
+                : QStringLiteral("Endpoint:"));
+        networkTargetEdit->setPlaceholderText(
+            isBridged ? QStringLiteral("Bridge or TAP interface name")
+                      : (nmRaw == "socket:mcast" ? QStringLiteral("230.0.0.1:1234")
+                                                 : QStringLiteral("127.0.0.1:4444")));
+        pfWidget->setVisible(isUser);
+      };
+      syncNetworkUi();
+      connect(checks["networking"], &PButton::toggled, &d,
+              [syncNetworkUi](bool) { syncNetworkUi(); });
+      connect(networkModeCombo, qOverload<int>(&QComboBox::currentIndexChanged),
+              &d, [syncNetworkUi](int) { syncNetworkUi(); });
+    }
+
+    // --- Pane 4: Sharing & Storage (not Pippin) ---
+    if (!isPippin) {
+      auto *shareLay = addPane("sharing", "Sharing & Storage");
+      auto *shareGroup = new PGroup("Shared Folder", &d);
+      auto *sgLay = new QVBoxLayout(shareGroup);
+      sgLay->setContentsMargins(12, 22, 12, 10);
+      sgLay->setSpacing(6);
+      if (!Model::supportsHostSharing() || osxOnly || copland) {
+        const QString msg = osxOnly
+            ? QStringLiteral("Shared folders are unavailable for Mac OS X on Power Mac G4.")
+            : copland
+                ? QStringLiteral("Shared folders are unavailable for Copland.")
+                : QStringLiteral("Shared folders are unavailable on this platform.");
+        sgLay->addWidget(label(msg, shareGroup, "regular", true));
+      } else {
+        sgLay->addWidget(label(
+            "Share a folder from this computer. It appears on the classic Mac's desktop as a disk.",
+            shareGroup, "small", true));
+        auto *shareLabel = label("", shareGroup, "small", true);
+        auto *chooseShare = button("Choose Folder…", nullptr, shareGroup);
+        auto *turnOffShare = button("Stop Sharing", nullptr, shareGroup);
+        auto *shareNote = label("", shareGroup, "small", true);
+        shareNote->ink = 0xff555555;
+        auto syncShare = [&, shareLabel, chooseShare, turnOffShare, shareNote] {
+          const auto folderName = QFileInfo(sharedPath).fileName();
+          shareLabel->setText(
+              sharedPath.isEmpty()
+                  ? QStringLiteral("No folder shared")
+                  : (folderName.isEmpty() ? QDir::toNativeSeparators(sharedPath)
+                                          : folderName) +
+                        QStringLiteral(" — ") +
+                        QDir::toNativeSeparators(sharedPath));
+          shareLabel->setToolTip(QDir::toNativeSeparators(sharedPath));
+          chooseShare->setText(sharedPath.isEmpty() ? "Choose Folder…"
+                                                    : "Choose Another…");
+          turnOffShare->setEnabled(!sharedPath.isEmpty());
+          shareNote->setText(
+              sharedPath.isEmpty()
+                  ? QString()
+                  : QStringLiteral("Appears as the disk \"Shared Files\".") +
+                        (g5 ? QStringLiteral(" Requires osx9p in Mac OS X.") : QString()));
+          shareNote->setVisible(!sharedPath.isEmpty());
+        };
+        connect(turnOffShare, &PButton::clicked, &d, [&, syncShare] {
+          sharedPath.clear();
+          syncShare();
+        });
+        connect(chooseShare, &PButton::clicked, &d, [&, syncShare] {
+          auto path = QFileDialog::getExistingDirectory(
+              &d, "Share a Folder with This Mac",
+              sharedPath.isEmpty() ? Model::documents() : sharedPath);
+          if (!path.isEmpty()) {
+            sharedPath = path;
+            syncShare();
+          }
+        });
+        syncShare();
+        sgLay->addWidget(shareLabel);
+        auto *shareBtnRow = new QHBoxLayout;
+        shareBtnRow->setSpacing(8);
+        shareBtnRow->addWidget(chooseShare);
+        shareBtnRow->addWidget(turnOffShare);
+        shareBtnRow->addStretch(1);
+        sgLay->addLayout(shareBtnRow);
+        sgLay->addWidget(shareNote);
+      }
+      shareLay->addWidget(shareGroup);
+
+      auto *disksGroup = new PGroup("Additional Hard Drives", &d);
+      auto *dgLay = new QVBoxLayout(disksGroup);
+      dgLay->setContentsMargins(12, 22, 12, 10);
+      dgLay->setSpacing(6);
+      if (!Model::supportsExtraDisks(fam)) {
+        dgLay->addWidget(label(
+            "Additional hard drives are not supported for this Mac model.",
+            disksGroup, "regular", true));
+      } else {
+        auto *diskDesc = label(
+            QString("Attach up to %1 additional raw or QCOW2 hard drive images.")
+                .arg(Model::kMaxExtraDisks),
+            disksGroup, "small", true);
+        diskDesc->ink = 0xff555555;
+        dgLay->addWidget(diskDesc);
+
+        auto *disksContainer = new QWidget(disksGroup);
+        auto *disksLayout = new QVBoxLayout(disksContainer);
+        disksLayout->setContentsMargins(0, 0, 0, 0);
+        disksLayout->setSpacing(4);
+        dgLay->addWidget(disksContainer);
+
+        auto *addDiskBtn = button("Add Disk Image…", nullptr, disksGroup);
+        addDiskBtn->setObjectName("addExtraDiskButton");
+
+        rebuildExtraDisks = [&, disksContainer, disksLayout, addDiskBtn] {
+          while (auto *item = disksLayout->takeAt(0)) {
+            if (auto *w = item->widget())
+              w->deleteLater();
+            else if (auto *l = item->layout()) {
+              while (auto *sub = l->takeAt(0)) {
+                if (auto *sw = sub->widget())
+                  sw->deleteLater();
+                delete sub;
+              }
+              delete l;
+            }
+            delete item;
+          }
+          if (extraDiskPaths.isEmpty()) {
+            auto *emptyLbl = label("No additional hard drives attached.",
+                                   disksContainer, "small");
+            emptyLbl->ink = 0xff555555;
+            disksLayout->addWidget(emptyLbl);
+          } else {
+            for (int i = 0; i < extraDiskPaths.size(); ++i) {
+              const QString &path = extraDiskPaths[i];
+              auto *row = new QHBoxLayout;
+              row->setContentsMargins(0, 0, 0, 0);
+              row->setSpacing(8);
+              const QString fmt = path.endsWith(".qcow2", Qt::CaseInsensitive)
+                                      ? QStringLiteral("QCOW2")
+                                      : QStringLiteral("Raw");
+              const QString fileName = QFileInfo(path).fileName();
+              auto *lbl = label(
+                  QString("%1 (%2)").arg(
+                      fileName.isEmpty() ? QDir::toNativeSeparators(path)
+                                         : fileName,
+                      fmt),
+                  disksContainer, "small");
+              lbl->setToolTip(QDir::toNativeSeparators(path));
+              row->addWidget(lbl, 1);
+              auto *rmBtn = button("Remove", [&, i] {
+                if (i >= 0 && i < extraDiskPaths.size()) {
+                  extraDiskPaths.removeAt(i);
+                  rebuildExtraDisks();
+                }
+              }, disksContainer);
+              row->addWidget(rmBtn);
+              disksLayout->addLayout(row);
+            }
+          }
+          addDiskBtn->setEnabled(extraDiskPaths.size() < Model::kMaxExtraDisks);
+        };
+        connect(addDiskBtn, &PButton::clicked, &d, [&] {
+          if (extraDiskPaths.size() >= Model::kMaxExtraDisks)
+            fail(QString("You can attach at most %1 additional hard drives.")
+                     .arg(Model::kMaxExtraDisks));
+          const QString path = QFileDialog::getOpenFileName(
+              &d, "Choose Additional Hard Drive Image",
+              m ? m->folder : Model::documents(),
+              "Disk images (*.img *.qcow2 *.raw *.dsk *.hdv);;All files (*)");
+          if (path.isEmpty())
+            return;
+          auto canonicalOrClean = [](const QString &p) {
+            const QString can = QFileInfo(p).canonicalFilePath();
+            return can.isEmpty() ? QDir::cleanPath(p) : can;
+          };
+          const QString candidateKey = canonicalOrClean(path);
+          const QString bootDisk =
+              m ? canonicalOrClean(m->folder + "/" +
+                                   c["diskImageName"].toString("disk.img"))
+                : QString();
+#ifdef Q_OS_WIN
+          const Qt::CaseSensitivity pathCase = Qt::CaseInsensitive;
+#else
+          const Qt::CaseSensitivity pathCase = Qt::CaseSensitive;
+#endif
+          if (!bootDisk.isEmpty() &&
+              candidateKey.compare(bootDisk, pathCase) == 0) {
+            fail("The startup hard disk cannot be added as an additional drive.");
+          }
+          for (const QString &existing : extraDiskPaths) {
+            if (canonicalOrClean(existing).compare(candidateKey, pathCase) == 0)
+              fail("That disk image is already attached.");
+          }
+          extraDiskPaths.append(path);
+          rebuildExtraDisks();
+        });
+        rebuildExtraDisks();
+        auto *addDiskRow = new QHBoxLayout;
+        addDiskRow->setContentsMargins(0, 0, 0, 0);
+        addDiskRow->addWidget(addDiskBtn);
+        addDiskRow->addStretch(1);
+        dgLay->addLayout(addDiskRow);
+      }
+      shareLay->addWidget(disksGroup);
+
+      if (!copland) {
+        auto *bootGroup = new PGroup("Startup & Tools", &d);
+        auto *bootLay = new QVBoxLayout(bootGroup);
+        bootLay->setContentsMargins(12, 22, 12, 10);
+        bootLay->setSpacing(6);
+        if (!osx)
+          bootLay->addWidget(checks["toolsCDInserted"]);
+        else
+          checks["toolsCDInserted"]->hide();
+        bootLay->addWidget(checks["bootFromCD"]);
+        if (quadra) {
+          bootLay->addWidget(checks["bootFromFloppy"]);
+          checks["bootFromFloppy"]->setEnabled(
+              !c["floppyImagePath"].toString().isEmpty());
+          connect(checks["bootFromCD"], &PButton::toggled, &d, [&](bool on) {
+            if (on)
+              checks["bootFromFloppy"]->setChecked(false);
+          });
+          connect(checks["bootFromFloppy"], &PButton::toggled, &d, [&](bool on) {
+            if (on)
+              checks["bootFromCD"]->setChecked(false);
+          });
+        } else {
+          checks["bootFromFloppy"]->hide();
+        }
+        shareLay->addWidget(bootGroup);
+      }
+      shareLay->addStretch(1);
+    }
+
+    // --- Pane 5: Printing (not Pippin, not Copland) ---
+    if (!isPippin && !copland) {
+      auto *printLay = addPane("printing", "Printing");
+      printLay->addWidget(checks["printingEnabled"]);
+
+      auto *printRow = new QHBoxLayout;
+      printRow->setSpacing(8);
       printRow->addWidget(label("Printer:", &d));
       printerCombo = new PCombo(&d);
       printerCombo->setObjectName("printerCombo");
@@ -2425,16 +3199,20 @@ void App::showEditor(bool create) {
       };
       populatePrinters(c["printerName"].toString());
       printRow->addWidget(printerCombo, 1);
-      auto refreshPrinters = button(
-          "Refresh",
+      printLay->addLayout(printRow);
+
+      auto *printBtns = new QHBoxLayout;
+      printBtns->setSpacing(8);
+      auto *refreshPrinters = button(
+          "Refresh Printers",
           [printerCombo, populatePrinters] {
             populatePrinters(printerCombo->currentData().toString());
           },
           &d);
       refreshPrinters->setObjectName("refreshPrintersButton");
-      printRow->addWidget(refreshPrinters);
-      auto testPageBtn = button(
-          "Test Page",
+      printBtns->addWidget(refreshPrinters);
+      auto *testPageBtn = button(
+          "Print Test Page",
           [&, printerCombo] {
             const QString target = printerCombo->currentData().toString();
             const QString labelText =
@@ -2467,160 +3245,52 @@ void App::showEditor(bool create) {
           },
           &d);
       testPageBtn->setObjectName("testPrintPageButton");
-      printRow->addWidget(testPageBtn);
-      v->addLayout(printRow);
+      printBtns->addWidget(testPageBtn);
+      printBtns->addStretch(1);
+      printLay->addLayout(printBtns);
+
+      auto *slirpWarn = label(
+          "Note: Virtual Printing uses SLIRP guestfwd and is inactive unless Ethernet networking is off or set to Shared NAT (SLIRP).",
+          &d, "small", true);
+      slirpWarn->ink = 0xff990000;
+      auto syncSlirpWarn = [&, slirpWarn] {
+        const bool netOn = checks["networking"]->isChecked();
+        const QString nmRaw = networkModeCombo ? networkModeCombo->currentData().toString() : QStringLiteral("user");
+        slirpWarn->setVisible(netOn && nmRaw != "user" && !nmRaw.isEmpty());
+      };
+      syncSlirpWarn();
+      if (networkModeCombo) {
+        connect(checks["networking"], &PButton::toggled, &d,
+                [syncSlirpWarn](bool) { syncSlirpWarn(); });
+        connect(networkModeCombo, qOverload<int>(&QComboBox::currentIndexChanged),
+                &d, [syncSlirpWarn](int) { syncSlirpWarn(); });
+      }
+      printLay->addWidget(slirpWarn);
+
 #ifdef Q_OS_WIN
       const QString guestAddr = QStringLiteral("10.0.2.2");
 #else
       const QString guestAddr = QStringLiteral("10.0.2.4");
 #endif
-      v->addWidget(label(
+      auto *printNote = label(
           QStringLiteral("Guest printer address: %1 · LPD queue: classicmac · "
                          "IPP: 631 · JetDirect: 9100")
               .arg(guestAddr),
-          &d, "small", true));
+          &d, "small", true);
+      printNote->ink = 0xff555555;
+      printLay->addWidget(printNote);
+      printLay->addStretch(1);
+    }
 
-      auto netModeRow = new QHBoxLayout;
-      netModeRow->setSpacing(6);
-      netModeRow->addWidget(label("Network Mode:", &d));
-      networkModeCombo = new PCombo(&d);
-      networkModeCombo->setObjectName("networkModeCombo");
-      networkModeCombo->addItem("Shared NAT (SLIRP)", "user");
-      networkModeCombo->addItem("Bridged Network", "bridged");
-#ifndef Q_OS_WIN
-      networkModeCombo->addItem("Virtual LAN (UDP Multicast)", "socket:mcast");
-      const QString defaultSockMode = QStringLiteral("mcast");
-#else
-      const QString defaultSockMode = QStringLiteral("listen");
-#endif
-      networkModeCombo->addItem("Virtual LAN (TCP Listen)", "socket:listen");
-      networkModeCombo->addItem("Virtual LAN (TCP Connect)", "socket:connect");
-      const QString savedNetMode = c["networkMode"].toString("user");
-      const QString savedSockMode = c["networkSocketMode"].toString(defaultSockMode);
-      const QString modeKey = savedNetMode == QLatin1String("socket")
-                                  ? QStringLiteral("socket:") + (savedSockMode.isEmpty() ? defaultSockMode : savedSockMode)
-                                  : (savedNetMode.isEmpty() ? QStringLiteral("user") : savedNetMode);
-      int nmIdx = networkModeCombo->findData(modeKey);
-      networkModeCombo->setCurrentIndex(nmIdx >= 0 ? nmIdx : 0);
-      netModeRow->addWidget(networkModeCombo, 1);
-      v->addLayout(netModeRow);
-
-      auto nicRow = new QHBoxLayout;
-      nicRow->setSpacing(6);
-      nicRow->addWidget(label("Adapter:", &d));
-      nicModelCombo = new PCombo(&d);
-      nicModelCombo->setObjectName("nicModelCombo");
-      nicModelCombo->addItem("Automatic", "auto");
-      if (quadra) {
-        nicModelCombo->addItem("Sonic DP83932", "dp83932");
-      } else {
-        nicModelCombo->addItem("Apple SunGEM", "sungem");
-        nicModelCombo->addItem("Realtek RTL8139", "rtl8139");
-        nicModelCombo->addItem("Novell NE2000 PCI", "ne2k_pci");
-        nicModelCombo->addItem("AMD PCnet-PCI II", "pcnet");
-        nicModelCombo->addItem("Intel PRO/1000 (e1000)", "e1000");
-      }
-      const QString savedNIC = c["networkNICModel"].toString("auto");
-      int nicIdx = nicModelCombo->findData(savedNIC.isEmpty() ? "auto" : savedNIC);
-      nicModelCombo->setCurrentIndex(nicIdx >= 0 ? nicIdx : 0);
-      nicRow->addWidget(nicModelCombo);
-      nicRow->addWidget(label("MAC:", &d));
-      networkMacEdit = new PEdit(c["networkMACAddress"].toString(), &d);
-      networkMacEdit->setObjectName("networkMacEdit");
-      networkMacEdit->setPlaceholderText("Automatic");
-      networkMacEdit->setMaximumWidth(140);
-      nicRow->addWidget(networkMacEdit);
-      v->addLayout(nicRow);
-
-      auto netTargetRow = new QHBoxLayout;
-      netTargetRow->setSpacing(6);
-      netTargetRow->addWidget(label("Bridge / Socket Target:", &d));
-      const QString initialTarget =
-          savedNetMode == "socket"
-              ? c["networkSocketEndpoint"].toString(savedSockMode == QLatin1String("mcast") ? "230.0.0.1:1234" : "127.0.0.1:4444")
-              : c["networkInterface"].toString();
-      networkTargetEdit = new PEdit(initialTarget, &d);
-      networkTargetEdit->setObjectName("networkTargetEdit");
-      networkTargetEdit->setPlaceholderText("Bridge/TAP name or host:port (127.0.0.1:4444)");
-      netTargetRow->addWidget(networkTargetEdit, 1);
-      v->addLayout(netTargetRow);
+    // --- Pane 6: Controls (Pippin only) ---
+    if (isPippin) {
+      auto *ctrlLay = addPane("controls", "Controls");
+      auto *ew = new Pippin::ControlsWidget(editedPippinControls, &d);
+      ctrlLay->addWidget(ew, 1);
+      connect(ew, &Pippin::ControlsWidget::controlsChanged, &d,
+              [&](const Pippin::Controls &next) { editedPippinControls = next; });
     }
-    if (!isPippin) {
-      auto dpiRow = new QHBoxLayout;
-      dpiRow->setSpacing(8);
-      dpiRow->addWidget(label("Mouse DPI:", &d));
-      mouseDpiEdit = new PEdit(
-          c["mouseDPI"].toInt() > 0 ? QString::number(c["mouseDPI"].toInt())
-                                     : QString(),
-          &d);
-      mouseDpiEdit->setObjectName("mouseDpiEdit");
-      mouseDpiEdit->setAccessibleName("Mouse DPI");
-      mouseDpiEdit->setPlaceholderText("Auto");
-      mouseDpiEdit->setMaximumWidth(100);
-      dpiRow->addWidget(mouseDpiEdit);
-      dpiRow->addWidget(label("Auto or 100–100000", &d, "small"));
-      dpiRow->addStretch();
-      v->addLayout(dpiRow);
-      v->addWidget(label(
-          "Turn off Tablet pointer for relative mouse input (games, or USB "
-          "Overdrive on Mac OS 8.5–9.2.2). Native classic mouse tracking scales "
-          "raw host motion using Mouse DPI.",
-          &d, "small", true));
-    }
-    if (quadra && checks.contains("bootFromFloppy")) {
-      checks["bootFromFloppy"]->setEnabled(
-          !c["floppyImagePath"].toString().isEmpty());
-      connect(checks["bootFromCD"], &PButton::toggled, &d, [&](bool on) {
-        if (on)
-          checks["bootFromFloppy"]->setChecked(false);
-      });
-      connect(checks["bootFromFloppy"], &PButton::toggled, &d, [&](bool on) {
-        if (on)
-          checks["bootFromCD"]->setChecked(false);
-      });
-    }
-    auto selectedWidth = [&] {
-      if (resolution->currentText() == "Custom…")
-        return customW->text().toInt();
-      return resolution->currentText().section('x', 0, 0).toInt();
-    };
-    connect(resolution, qOverload<int>(&QComboBox::currentIndexChanged), &d,
-            [&](int) {
-              const bool isCustom = resolution->currentText() == "Custom…";
-              customBox->setVisible(isCustom);
-              if (!isCustom) {
-                auto parts = resolution->currentText().split('x');
-                if (parts.size() == 2) {
-                  customW->setText(parts[0]);
-                  customH->setText(parts[1]);
-                }
-              }
-              if (quadra && checks.contains("useEnhancedFramebuffer"))
-                populateDepths(checks["useEnhancedFramebuffer"]->isChecked(),
-                               selectedWidth(),
-                               depth->currentData().toInt());
-            });
-    if (quadra && checks.contains("useEnhancedFramebuffer")) {
-      connect(checks["useEnhancedFramebuffer"], &PButton::toggled, &d,
-              [&](bool enh) {
-                int w = selectedWidth();
-                int h = resolution->currentText() == "Custom…"
-                            ? customH->text().toInt()
-                            : resolution->currentText().section('x', 1, 1).toInt();
-                populateResolutions(enh, w, h);
-                populateDepths(enh, selectedWidth(), depth->currentData().toInt());
-              });
-      connect(customW, &PEdit::textChanged, &d, [&](const QString &) {
-        if (resolution->currentText() == "Custom…")
-          populateDepths(checks["useEnhancedFramebuffer"]->isChecked(),
-                         selectedWidth(), depth->currentData().toInt());
-      });
-    }
-    v->addWidget(
-        label("Shut down the Mac before changing hardware or startup media.",
-              &d, "small", true));
   }
-  v->addStretch();
   buttonRow(v, {button("Cancel", [&] { d.done(0); }, &d),
                 button(
                     create ? "Create" : "Save",
@@ -2654,13 +3324,15 @@ void App::showEditor(bool create) {
                       } else {
                         auto next = c;
                         next["name"] = cleanName;
-                        bool ok = false;
-                        int n = ram->text().toInt(&ok);
-                        if (!ok || n < minRam || n > maxRam)
-                          fail(QString("Enter memory between %1 and %2 MB.")
-                                   .arg(minRam)
-                                   .arg(maxRam));
-                        next["ramMB"] = n;
+                        if (!copland) {
+                          bool ok = false;
+                          int n = ram->text().toInt(&ok);
+                          if (!ok || n < minRam || n > maxRam)
+                            fail(QString("Enter memory between %1 and %2 MB.")
+                                     .arg(minRam)
+                                     .arg(maxRam));
+                          next["ramMB"] = n;
+                        }
                         if (isPippin) {
                           const QString vo = pippinVideoCombo->currentData().toString();
                           next["pippinVideoOut"] = vo;
@@ -2671,7 +3343,7 @@ void App::showEditor(bool create) {
                           else
                             next["pippinROMPath"] = pippinRomPath;
                           next["pippinControls"] = editedPippinControls.toJson();
-                        } else {
+                        } else if (!copland) {
                           int nextW = 0, nextH = 0;
                           if (resolution->currentText() == "Custom…") {
                             bool okW = false, okH = false;
@@ -2689,8 +3361,9 @@ void App::showEditor(bool create) {
                           next["height"] = nextH;
                           if (!osx)
                             next["depth"] = depth->currentData().toInt();
-                          next["graphicsCard"] =
-                              graphics->currentData().toString();
+                          if (ppc || g5)
+                            next["graphicsCard"] =
+                                graphics->currentData().toString();
                           if (g5) {
                             next["cpuCount"] = cpuCombo->currentData().toInt();
                             if (g5RomPath.isEmpty())
@@ -2706,7 +3379,7 @@ void App::showEditor(bool create) {
                         }
                         for (auto it = checks.begin(); it != checks.end(); ++it)
                           next[it.key()] = it.value()->isChecked();
-                        if (printerCombo && !copland) {
+                        if (printerCombo && !copland && !isPippin) {
                           const QString chosenPrinter =
                               printerCombo->currentData().toString().trimmed();
                           if (chosenPrinter.isEmpty())
@@ -2750,6 +3423,29 @@ void App::showEditor(bool create) {
                             else
                               next["networkInterface"] = tgt;
                           }
+                          if (nm.isEmpty() || nm == "user") {
+                            if (portForwards.isEmpty()) {
+                              next.remove("networkPortForwards");
+                            } else {
+                              const QString pfErr = validatePortForwards(portForwards);
+                              if (!pfErr.isEmpty())
+                                fail(pfErr);
+                              QJsonArray pfArr;
+                              for (const auto &rule : portForwards) {
+                                QJsonObject obj;
+                                obj["protocol"] = rule.normalizedProto();
+                                const QString ha = rule.hostAddress.trimmed();
+                                if (!ha.isEmpty())
+                                  obj["hostAddress"] = ha;
+                                obj["hostPort"] = rule.hostPort;
+                                obj["guestPort"] = rule.guestPort;
+                                pfArr.append(obj);
+                              }
+                              next["networkPortForwards"] = pfArr;
+                            }
+                          } else {
+                            next.remove("networkPortForwards");
+                          }
                         }
                         if (mouseDpiEdit) {
                           const QString dpiText = mouseDpiEdit->text().trimmed();
@@ -2765,13 +3461,25 @@ void App::showEditor(bool create) {
                             next["mouseDPI"] = dpiVal;
                           }
                         }
-                        if (Model::supportsHostSharing() && !osxOnly && !copland) {
+                        if (Model::supportsHostSharing() && !osxOnly && !copland && !isPippin) {
                           if (sharedPath.isEmpty())
                             next.remove("sharedFolderPath");
                           else {
                             next["sharedFolderPath"] = sharedPath;
                             next["sharedVolumeName"] = "Shared Files";
                           }
+                        }
+                        if (Model::supportsExtraDisks(fam)) {
+                          if (extraDiskPaths.isEmpty()) {
+                            next.remove("extraDiskPaths");
+                          } else {
+                            QJsonArray extraArr;
+                            for (const auto &p : extraDiskPaths)
+                              extraArr.append(p);
+                            next["extraDiskPaths"] = extraArr;
+                          }
+                        } else {
+                          next.remove("extraDiskPaths");
                         }
                         settingsSaved(next);
                       }
@@ -2897,6 +3605,28 @@ void App::showMedia(QWidget *parent) {
     }
     return true;
   };
+  auto attachPath = [&](const QString &key, const QString &finalPath) {
+    auto *cur = selectMachine();
+    const QString dev = deviceForKey(key);
+    if (auto *e = engines.value(machineId); e && e->running) {
+      refreshSnapshot();
+      if (driveIsLive(dev)) {
+        if (!applyLiveInsert(e, dev, finalPath))
+          return;
+      }
+    }
+    auto c = cur->config;
+    c[key] = finalPath;
+    if (key == "cdImagePath" && family == "pippin") {
+      c["bootFromCD"] = true;
+      c["bootFromFloppy"] = false;
+    } else if (key == "cdImagePath" && !engines.contains(machineId)) {
+      c["bootFromCD"] = true;
+      c["bootFromFloppy"] = false;
+    }
+    settingsSaved(c);
+    refreshMedia();
+  };
   auto choose = [&](QString key, QString title, QString filters) {
     auto *cur = selectMachine();
     auto path = QFileDialog::getOpenFileName(&d, title, cur->folder, filters);
@@ -2916,28 +3646,12 @@ void App::showMedia(QWidget *parent) {
               true);
         }
       }
-      cur = selectMachine();
-      const QString dev = deviceForKey(key);
-      if (auto *e = engines.value(machineId); e && e->running) {
-        refreshSnapshot();
-        if (driveIsLive(dev)) {
-          if (!applyLiveInsert(e, dev, finalPath))
-            return;
-        }
-      }
-      auto c = cur->config;
-      c[key] = finalPath;
-      if (key == "cdImagePath" && family == "pippin") {
-        c["bootFromCD"] = true;
-        c["bootFromFloppy"] = false;
-      } else if (key == "cdImagePath" && !engines.contains(machineId)) {
-        c["bootFromCD"] = true;
-        c["bootFromFloppy"] = false;
-      }
-      settingsSaved(c);
-      refreshMedia();
+      attachPath(key, finalPath);
     }
   };
+  QList<Model::OpticalDrive> cachedOpticalDrives =
+      Model::detectHostOpticalDrives();
+  QString lastOpticalLookupPath;
   for (auto key :
        QStringList{"cdImagePath", "floppyImagePath", "sharedFolderPath"}) {
     if (key == "floppyImagePath" && family != "quadra800")
@@ -2950,7 +3664,10 @@ void App::showMedia(QWidget *parent) {
                                                : "Shared folder";
     auto mediaPath = label("", &d, "small", true);
     v->addWidget(mediaPath);
-    auto row = new QHBoxLayout;
+    auto *btnHost = new QWidget(&d);
+    auto *row = new PFlowLayout(btnHost);
+    row->setContentsMargins(0, 0, 0, 0);
+    row->setSpacing(6);
     auto chooseButton = button(
         "Choose " + title + "…",
         [&, key, title] {
@@ -2978,8 +3695,38 @@ void App::showMedia(QWidget *parent) {
                        : "Floppy images (*.img *.dsk *.ima *.raw)");
           }
         },
-        &d);
+        btnHost);
     row->addWidget(chooseButton);
+    PButton *opticalButton = nullptr;
+    if (key == "cdImagePath" && !copland) {
+      opticalButton = button(
+          "Use Physical CD/DVD Drive…",
+          [&] {
+            cachedOpticalDrives = Model::detectHostOpticalDrives();
+            if (cachedOpticalDrives.isEmpty())
+              fail("No physical CD or DVD drives were detected on this computer.");
+            QMenu driveMenu(&d);
+            driveMenu.setWindowFlag(Qt::NoDropShadowWindowHint);
+            for (const auto &drv : cachedOpticalDrives) {
+              QString drvLabel =
+                  drv.label.isEmpty() ? drv.devicePath : drv.label;
+              if (!drv.volumeName.isEmpty() &&
+                  !drvLabel.contains(drv.volumeName, Qt::CaseInsensitive)) {
+                drvLabel += QStringLiteral(" — ") + drv.volumeName;
+              }
+              auto *act = driveMenu.addAction(drvLabel);
+              connect(act, &QAction::triggered, &d,
+                      [&, devPath = drv.devicePath] {
+                        attachPath(QStringLiteral("cdImagePath"), devPath);
+                      });
+            }
+            driveMenu.exec(opticalButton->mapToGlobal(
+                QPoint(0, opticalButton->height())));
+          },
+          btnHost);
+      opticalButton->setObjectName("usePhysicalDriveButton");
+      row->addWidget(opticalButton);
+    }
     auto eject = button(
         key == "sharedFolderPath" ? "Turn Off" : "Eject",
         [&, key] {
@@ -3009,11 +3756,10 @@ void App::showMedia(QWidget *parent) {
           settingsSaved(c);
           refreshMedia();
         },
-        &d);
+        btnHost);
     row->addWidget(eject);
-    row->addStretch();
-    v->addLayout(row);
-    updates.append([&, key, title, mediaPath, chooseButton, eject] {
+    v->addWidget(btnHost);
+    updates.append([&, key, title, mediaPath, chooseButton, opticalButton, eject] {
       auto *cur = findMachine();
       auto *e = engines.value(machineId);
       const bool running = e != nullptr && e->running;
@@ -3030,13 +3776,45 @@ void App::showMedia(QWidget *parent) {
         else if (liveStatus[dev].locked)
           stateNote = QStringLiteral(" (Mounted)");
       }
-      mediaPath->setText(
-          title + ": " +
-          (path.isEmpty() ? "Not inserted"
-                          : (QFileInfo(path).fileName().isEmpty()
-                                 ? QDir::toNativeSeparators(path)
-                                 : QFileInfo(path).fileName()) +
-                                stateNote));
+      QString displayValue = QStringLiteral("Not inserted");
+      if (!path.isEmpty()) {
+        if (key == "cdImagePath" && Model::isHostOpticalPath(path)) {
+          if (lastOpticalLookupPath != path) {
+            lastOpticalLookupPath = path;
+            bool found = false;
+            for (const auto &drv : cachedOpticalDrives) {
+              if (drv.devicePath == path) {
+                found = true;
+                break;
+              }
+            }
+            if (!found)
+              cachedOpticalDrives = Model::detectHostOpticalDrives();
+          }
+          QString friendly;
+          for (const auto &drv : cachedOpticalDrives) {
+            if (drv.devicePath == path) {
+              friendly = drv.label.isEmpty() ? drv.devicePath : drv.label;
+              if (!drv.volumeName.isEmpty() &&
+                  !friendly.contains(drv.volumeName, Qt::CaseInsensitive)) {
+                friendly += QStringLiteral(" — ") + drv.volumeName;
+              }
+              break;
+            }
+          }
+          if (friendly.isEmpty())
+            friendly = QStringLiteral("Physical Drive (%1)")
+                           .arg(QDir::toNativeSeparators(path));
+          displayValue = friendly + stateNote;
+        } else {
+          displayValue =
+              (QFileInfo(path).fileName().isEmpty()
+                   ? QDir::toNativeSeparators(path)
+                   : QFileInfo(path).fileName()) +
+              stateNote;
+        }
+      }
+      mediaPath->setText(title + ": " + displayValue);
       mediaPath->setToolTip(QDir::toNativeSeparators(path));
       if (key == "sharedFolderPath") {
         chooseButton->setEnabled(!running && cur);
@@ -3045,6 +3823,8 @@ void App::showMedia(QWidget *parent) {
         chooseButton->setEnabled(
             cur && !paused &&
             !(live && key == "floppyImagePath" && liveStatus[dev].inserted));
+        if (opticalButton)
+          opticalButton->setEnabled(cur && !paused);
         eject->setEnabled(cur && !paused && !path.isEmpty());
       }
     });

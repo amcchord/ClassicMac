@@ -1232,4 +1232,83 @@ final class QEMURunnerArgumentTests: XCTestCase {
         let err = try XCTUnwrap(manager.lastError)
         XCTAssertTrue(err.message.contains("checkpoint"))
     }
+
+    func testClassicGuestsUseLocaltimeRTCAndOSXUsesUTC() {
+        let g4 = QEMUManager.buildArguments(for: config(family: .powerMacG4))
+        let quadra = QEMUManager.buildArguments(for: config(family: .quadra800))
+        let pippin = QEMUManager.buildArguments(for: config(family: .pippin))
+        let osx = QEMUManager.buildArguments(for: config(family: .powerMacOSX))
+        let g5 = QEMUManager.buildArguments(for: config(family: .powerMacG5))
+        let copland = QEMUManager.buildArguments(for: config(family: .powerMac7500))
+
+        XCTAssertEqual(optionValues("-rtc", in: g4), ["base=localtime"])
+        XCTAssertEqual(optionValues("-rtc", in: quadra), ["base=localtime"])
+        XCTAssertEqual(optionValues("-rtc", in: pippin), ["base=localtime"])
+        XCTAssertEqual(optionValues("-rtc", in: osx), ["base=utc"])
+        XCTAssertEqual(optionValues("-rtc", in: g5), ["base=utc"])
+        XCTAssertTrue(optionValues("-rtc", in: copland).isEmpty)
+    }
+
+    func testExtraDiskPathsAcrossQuadraPowerMacAndOSX() {
+        let disks = ["/tmp/d1.img", "/tmp/d2.qcow2", "/tmp/d3.img", "/tmp/d4.QCOW2"]
+
+        var quadra = config(family: .quadra800, cdImagePath: nil, bootFromCD: false, toolsCDInserted: false)
+        quadra.extraDiskPaths = disks
+        let qArgs = QEMUManager.buildArguments(for: quadra)
+        let qDevs = optionValues("-device", in: qArgs)
+        let qDrives = optionValues("-drive", in: qArgs)
+        XCTAssertTrue(qDevs.contains("scsi-hd,scsi-id=1,drive=extra0"))
+        XCTAssertTrue(qDevs.contains("scsi-hd,scsi-id=2,drive=extra1"))
+        XCTAssertTrue(qDevs.contains("scsi-hd,scsi-id=5,drive=extra2"))
+        XCTAssertTrue(qDevs.contains("scsi-hd,scsi-id=6,drive=extra3"))
+        XCTAssertTrue(qDrives.contains("file=/tmp/d1.img,media=disk,format=raw,if=none,id=extra0"))
+        XCTAssertTrue(qDrives.contains("file=/tmp/d2.qcow2,media=disk,format=qcow2,if=none,id=extra1"))
+        XCTAssertTrue(qDrives.contains("file=/tmp/d4.QCOW2,media=disk,format=qcow2,if=none,id=extra3"))
+
+        var g4 = config(family: .powerMacG4, cdImagePath: nil, bootFromCD: false, toolsCDInserted: false, tabletInput: false)
+        g4.extraDiskPaths = disks
+        let g4Args = QEMUManager.buildArguments(for: g4)
+        let g4Drives = optionValues("-drive", in: g4Args)
+        let g4Devs = optionValues("-device", in: g4Args)
+        XCTAssertTrue(g4Drives.contains("file=/tmp/d1.img,format=raw,media=disk,index=1"))
+        XCTAssertTrue(g4Drives.contains("file=/tmp/d2.qcow2,format=qcow2,if=none,id=extra1"))
+        XCTAssertTrue(g4Devs.contains("virtio-blk-pci,drive=extra1,addr=0x15"))
+        XCTAssertTrue(g4Devs.contains("virtio-blk-pci,drive=extra2,addr=0x16"))
+        XCTAssertTrue(g4Devs.contains("virtio-blk-pci,drive=extra3,addr=0x17"))
+        XCTAssertTrue(optionValues("-prom-env", in: g4Args).contains("boot-command=init-program go"))
+
+        g4.useVirtioDisk = true
+        g4.useG4CPU = false
+        let g4LegArgs = QEMUManager.buildArguments(for: g4)
+        let g4LegDevs = optionValues("-device", in: g4LegArgs)
+        XCTAssertTrue(g4LegDevs.contains("virtio-blk-pci,drive=extra0,addr=0x15"))
+        XCTAssertTrue(g4LegDevs.contains("virtio-blk-pci,drive=extra1,addr=0x16"))
+        XCTAssertTrue(g4LegDevs.contains("virtio-blk-pci,drive=extra2,addr=0x17"))
+        XCTAssertTrue(g4LegDevs.contains("virtio-blk-pci,drive=extra3,addr=0x18"))
+
+        var osx = config(family: .powerMacOSX, cdImagePath: nil, bootFromCD: false)
+        osx.extraDiskPaths = disks
+        let osxArgs = QEMUManager.buildArguments(for: osx)
+        let osxDrives = optionValues("-drive", in: osxArgs)
+        let osxDevs = optionValues("-device", in: osxArgs)
+        XCTAssertTrue(osxDrives.contains("file=/tmp/d1.img,format=raw,media=disk,index=1"))
+        XCTAssertTrue(osxDrives.contains("file=/tmp/d2.qcow2,format=qcow2,media=disk,index=3"))
+        XCTAssertTrue(osxDevs.contains("usb-hub,id=osx-hub,bus=osx-usb.0"))
+        XCTAssertTrue(osxDevs.contains("usb-storage,bus=osx-usb.0,port=3.1,drive=extra2"))
+        XCTAssertTrue(osxDevs.contains("usb-storage,bus=osx-usb.0,port=3.2,drive=extra3"))
+    }
+
+    func testHostOpticalDrivePathUsesHostDeviceDriver() {
+        let g4 = config(family: .powerMacG4, cdImagePath: "/dev/rdisk4", bootFromCD: false, toolsCDInserted: false)
+        let g4Args = QEMUManager.buildArguments(for: g4)
+        XCTAssertTrue(optionValues("-drive", in: g4Args).contains("if=ide,index=3,media=cdrom,id=cd0,readonly=on,file=/dev/rdisk4,format=host_device"))
+
+        let g3Boot = config(family: .powerMacG4, cdImagePath: "/dev/cdrom", bootFromCD: true, toolsCDInserted: false, useG4CPU: false, tabletInput: false)
+        let g3Args = QEMUManager.buildArguments(for: g3Boot)
+        XCTAssertTrue(optionValues("-blockdev", in: g3Args).contains("driver=host_device,node-name=classicmac-cd-file,filename=/dev/cdrom,read-only=on"))
+
+        let quadra = config(family: .quadra800, cdImagePath: "/dev/rdisk4", bootFromCD: false, toolsCDInserted: false)
+        let qArgs = QEMUManager.buildArguments(for: quadra)
+        XCTAssertTrue(optionValues("-drive", in: qArgs).contains("media=cdrom,if=none,id=cd0,readonly=on,file=/dev/rdisk4,format=host_device"))
+    }
 }

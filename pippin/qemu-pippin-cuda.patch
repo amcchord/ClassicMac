@@ -331,3 +331,33 @@
  };
  
  #endif /* CUDA_H */
+--- a/hw/misc/mos6522.c
++++ b/hw/misc/mos6522.c
+@@ -408,17 +408,27 @@ uint64_t mos6522_read(void *opaque, hwaddr addr, unsigned size)
+     int ctrl;
+     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+ 
++    uint8_t orig_ifr = s->ifr;
+     if (now >= s->timers[0].next_irq_time) {
+         mos6522_timer1_update(s, &s->timers[0], now);
+         s->ifr |= T1_INT;
+     }
+     if (now >= s->timers[1].next_irq_time &&
+         !mos6522_t2_hold(s, now)) {
+         s->t2_held_since = 0;
+         mos6522_timer2_fired(s);
+         mos6522_timer2_update(s, &s->timers[1], now);
+         s->ifr |= T2_INT;
+     }
++    uint8_t newly_set = s->ifr & ~orig_ifr;
++    if (addr == VIA_REG_T1CL) {
++        newly_set &= ~T1_INT;
++    } else if (addr == VIA_REG_T2CL) {
++        newly_set &= ~T2_INT;
++    }
++    if (newly_set) {
++        mos6522_update_irq(s);
++    }
+     switch (addr) {
+     case VIA_REG_B:
+         val = s->b;

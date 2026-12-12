@@ -671,7 +671,7 @@ static void pippin_init(MachineState *machine)
     sysbus_mmio_map(SYS_BUS_DEVICE(taos_dev), 1, TAOS_IOREG_BASE);
     sysbus_mmio_map(SYS_BUS_DEVICE(taos_dev), 2, TAOS_CLUT_BASE);
     sysbus_connect_irq(SYS_BUS_DEVICE(taos_dev), 0,
-                       qdev_get_gpio_in(gc_dev, GC_IRQ_PIPPIN_E));
+                       qdev_get_gpio_in(gc_dev, GC_IRQ_PLANB));
 
     /* Connect Taos I2C slaves (Athens & Bt856) + ADB devices onto Cuda */
     gc->cuda.i2c_cmd = pippin_taos_i2c_cmd;

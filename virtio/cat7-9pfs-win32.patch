@@ -1,0 +1,5607 @@
+diff --git a/fsdev/file-op-9p.h b/fsdev/file-op-9p.h
+index e8d0661..cdca44d 100644
+--- a/fsdev/file-op-9p.h
++++ b/fsdev/file-op-9p.h
+@@ -27,6 +27,32 @@
+ #  undef MACHINE /* work around some unfortunate namespace pollution */
+ # endif
+ # include <sys/mount.h>
++#elif defined(_WIN32)
++/*
++ * Win32 compatibility: provide missing POSIX types and structures.
++ */
++# ifndef uid_t
++   typedef unsigned int uid_t;
++# endif
++# ifndef gid_t
++   typedef unsigned int gid_t;
++# endif
++# ifndef NAME_MAX
++#  define NAME_MAX 255
++# endif
++# ifndef PATH_MAX
++#  define PATH_MAX 260
++# endif
++  struct statfs {
++      long f_type;
++      long f_bsize;
++      long long f_blocks;
++      long long f_bfree;
++      long long f_bavail;
++      long long f_files;
++      long long f_ffree;
++      long f_namelen;
++  };
+ #endif
+ 
+ #define SM_LOCAL_MODE_BITS    0600
+@@ -78,9 +104,19 @@ typedef struct ExtendedOps {
+  * Disables certain performance warnings from being logged on host side.
+  */
+ #define V9FS_NO_PERF_WARN           0x00000800
++/*
++ * macOS compatibility: synthesize FinderInfo, handle resource forks,
++ * hide sidecar directories from guest.
++ */
++#define V9FS_SM_MACOS_COMPAT       0x00001000
+ 
+ #define V9FS_SEC_MASK               0x0000003C
+ 
++/*
++ * Limits the maximum amount of simultaneously open xattr FIDs to prevent
++ * host memory exhaustion (as each xattr FID contains a xattr value buffer).
++ */
++#define V9FS_MAX_XATTR_DEFAULT  1024
+ 
+ typedef struct FileOperations FileOperations;
+ typedef struct XattrOperations XattrOperations;
+@@ -96,6 +132,8 @@ typedef struct FsDriverEntry {
+     FsThrottle fst;
+     mode_t fmode;
+     mode_t dmode;
++    /* temporary storage for parse_opts only */
++    uint32_t max_xattr;
+ } FsDriverEntry;
+ 
+ struct FsContext {
+@@ -109,6 +147,10 @@ struct FsContext {
+     void *private;
+     mode_t fmode;
+     mode_t dmode;
++    /* max. amount of simultaneously open xattr FIDs */
++    uint32_t xattr_fid_limit;
++    /* current amount of open xattr FIDs */
++    uint32_t xattr_fid_count;
+ };
+ 
+ struct V9fsPath {
+diff --git a/fsdev/meson.build b/fsdev/meson.build
+index 61bc883..82333f6 100644
+--- a/fsdev/meson.build
++++ b/fsdev/meson.build
+@@ -5,7 +5,7 @@ fsdev_ss.add(when: ['CONFIG_FSDEV_9P'], if_true: files(
+   '9p-marshal.c',
+   'qemu-fsdev.c',
+ ))
+-if host_os in ['linux', 'darwin', 'freebsd']
++if host_os in ['linux', 'darwin', 'freebsd', 'windows']
+   system_ss.add_all(fsdev_ss)
+   stub_ss.add(files('qemu-fsdev-dummy.c'))
+ endif
+diff --git a/fsdev/qemu-fsdev-opts.c b/fsdev/qemu-fsdev-opts.c
+index 07a18c6..ff937d2 100644
+--- a/fsdev/qemu-fsdev-opts.c
++++ b/fsdev/qemu-fsdev-opts.c
+@@ -46,6 +46,12 @@ static QemuOptsList qemu_fsdev_opts = {
+         }, {
+             .name = "dmode",
+             .type = QEMU_OPT_NUMBER,
++        }, {
++            .name = "max_xattr",
++            .type = QEMU_OPT_NUMBER,
++        }, {
++            .name = "macos_compat",
++            .type = QEMU_OPT_BOOL,
+         },
+ 
+         THROTTLE_OPTS,
+@@ -92,6 +98,12 @@ static QemuOptsList qemu_virtfs_opts = {
+         }, {
+             .name = "dmode",
+             .type = QEMU_OPT_NUMBER,
++        }, {
++            .name = "max_xattr",
++            .type = QEMU_OPT_NUMBER,
++        }, {
++            .name = "macos_compat",
++            .type = QEMU_OPT_BOOL,
+         },
+ 
+         { /*End of list */ }
+diff --git a/fsdev/qemu-fsdev.c b/fsdev/qemu-fsdev.c
+index 57877da..d16cb7c 100644
+--- a/fsdev/qemu-fsdev.c
++++ b/fsdev/qemu-fsdev.c
+@@ -45,7 +45,7 @@ typedef struct FsDriverListEntry {
+ static QTAILQ_HEAD(, FsDriverListEntry) fsdriver_entries =
+     QTAILQ_HEAD_INITIALIZER(fsdriver_entries);
+ 
+-#define COMMON_FS_DRIVER_OPTIONS "id", "fsdriver", "readonly"
++#define COMMON_FS_DRIVER_OPTIONS "id", "fsdriver", "readonly", "max_xattr"
+ 
+ static FsDriverTable FsDrivers[] = {
+     {
+@@ -59,6 +59,7 @@ static FsDriverTable FsDrivers[] = {
+             "fmode",
+             "dmode",
+             "multidevs",
++            "macos_compat",
+             "throttling.bps-total",
+             "throttling.bps-read",
+             "throttling.bps-write",
+diff --git a/hw/9pfs/9p-local-win32.c b/hw/9pfs/9p-local-win32.c
+new file mode 100644
+index 0000000..598d335
+--- /dev/null
++++ b/hw/9pfs/9p-local-win32.c
+@@ -0,0 +1,1901 @@
++/*
++ * 9p local backend for Windows
++ *
++ * Implements the FileOperations interface using Win32 / MSVC runtime APIs.
++ * Designed for use with classicvirtio and Mac OS 9 guests.
++ *
++ * Only security_model=none is supported on Windows.
++ * macOS compatibility mode (macos_compat) uses NTFS Alternate Data Streams
++ * for FinderInfo and resource fork storage.
++ *
++ * Copyright (c) 2025
++ * License: GNU GPL v2 or later
++ *
++ * Based on the POSIX 9p-local.c by Anthony Liguori (IBM, Corp. 2010)
++ * and the Win32 9pfs patches by Guohuai Shi / Bin Meng (Wind River, 2022)
++ */
++
++#ifdef _WIN32
++
++#include "qemu/osdep.h"
++#include "9p.h"
++#include "9p-local.h"
++#include "9p-xattr.h"
++#include "9p-util.h"
++#include "9p-macos-compat.h"
++#include "9p-macroman.h"
++
++#include "fsdev/qemu-fsdev.h"
++#include "qemu/bswap.h"
++#include "qemu/cutils.h"
++#include "qemu/error-report.h"
++#include "qemu/option.h"
++#include "qapi/error.h"
++
++#include <windows.h>
++#include <io.h>
++#include <direct.h>
++#include <dirent.h>
++#include <sys/stat.h>
++#include <sys/types.h>
++#include <fcntl.h>
++#include <errno.h>
++
++/*
++ * On Windows, we don't have dirfd-based operations. Instead, we build
++ * full paths from fs_root + relative path. This is safe because Windows
++ * doesn't have the symlink attack surface that POSIX systems do (creating
++ * symlinks requires elevated privileges on Windows).
++ */
++
++/*
++ * =========================================================================
++ *  Snapshot-based directory enumeration
++ *
++ *  On Windows, MinGW's opendir()/readdir() holds a FindFirstFile search
++ *  handle on the directory for the entire lifetime of the DIR* stream.
++ *  This prevents Windows from deleting, moving, or renaming the directory
++ *  while the guest is browsing it (e.g., the Finder has it open).
++ *
++ *  Instead, we snapshot all directory entries at opendir time, close the
++ *  native handle immediately, and serve readdir/seekdir/telldir from the
++ *  in-memory snapshot.  On rewinddir we re-snapshot to pick up changes.
++ *
++ *  The snapshot is stored in a Win32DirSnap structure.  We cast this to
++ *  DIR* when storing it in fs->dir.stream — the 9P core only checks for
++ *  NULL, stores, and passes it back to our local_* functions.
++ * =========================================================================
++ */
++
++/* Forward declarations */
++static void normalize_path(char *path);
++static char *win32_native_path(const char *path);
++static wchar_t *utf8_to_wstr(const char *utf8);
++static wchar_t *win32_wide_path(const char *path);
++static wchar_t *win32_wide_native(const char *path);
++
++typedef struct Win32DirEntry {
++    struct dirent d;     /* cached dirent — d_name filled in */
++    uint64_t ino;        /* NTFS file index (inode equivalent) */
++} Win32DirEntry;
++
++typedef struct Win32DirSnap {
++    Win32DirEntry *entries;    /* array of cached entries */
++    int count;                 /* number of entries */
++    int pos;                   /* current read position (0-based) */
++    char *hostpath;            /* full host path for re-snapshotting */
++} Win32DirSnap;
++
++/*
++ * Read all directory entries from path into a newly allocated snapshot.
++ * Returns NULL on failure (errno set).
++ */
++/*
++ * Build a snapshot of directory entries from the given wide path.
++ * Each entry gets its d_name (UTF-8), d_reclen (d_type: DT_DIR/DT_REG),
++ * and ino (NTFS file index) populated.
++ *
++ * Returns a GArray of Win32DirEntry on success, NULL on failure.
++ * The caller must close the _WDIR after using this function if needed.
++ */
++static GArray *win32_snap_build_entries(const wchar_t *wpath, _WDIR *d)
++{
++    GArray *arr = g_array_new(FALSE, FALSE, sizeof(Win32DirEntry));
++    struct _wdirent *went;
++
++    while ((went = _wreaddir(d)) != NULL) {
++        Win32DirEntry we;
++        memset(&we, 0, sizeof(we));
++        /* Convert wide d_name back to UTF-8 for our snapshot */
++        WideCharToMultiByte(CP_UTF8, 0, went->d_name, -1,
++                            we.d.d_name, sizeof(we.d.d_name), NULL, NULL);
++        /*
++         * Get file attributes AND NTFS file index for each child.
++         * We open a handle with FILE_FLAG_BACKUP_SEMANTICS (needed for
++         * directories) to get the file index, which serves as our inode
++         * number for unique QID path generation.
++         */
++        {
++            wchar_t child[MAX_PATH + 1];
++            _snwprintf(child, MAX_PATH, L"%s\\%s", wpath, went->d_name);
++            child[MAX_PATH] = L'\0';
++
++            HANDLE h = CreateFileW(
++                child,
++                FILE_READ_ATTRIBUTES,
++                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                NULL,
++                OPEN_EXISTING,
++                FILE_FLAG_BACKUP_SEMANTICS,
++                NULL);
++            if (h != INVALID_HANDLE_VALUE) {
++                BY_HANDLE_FILE_INFORMATION info;
++                if (GetFileInformationByHandle(h, &info)) {
++                    we.ino = ((uint64_t)info.nFileIndexHigh << 32) |
++                             info.nFileIndexLow;
++                    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
++                        we.d.d_reclen = DT_DIR;
++                    } else {
++                        we.d.d_reclen = DT_REG;
++                    }
++                } else {
++                    we.d.d_reclen = DT_REG;
++                }
++                CloseHandle(h);
++            } else {
++                DWORD attrs = GetFileAttributesW(child);
++                if (attrs != INVALID_FILE_ATTRIBUTES &&
++                    (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
++                    we.d.d_reclen = DT_DIR;
++                } else {
++                    we.d.d_reclen = DT_REG;
++                }
++            }
++        }
++        g_array_append_val(arr, we);
++    }
++
++    return arr;
++}
++
++static Win32DirSnap *win32_snap_opendir(const char *path)
++{
++    wchar_t *wpath = win32_wide_path(path);
++
++    if (!wpath) {
++        errno = EINVAL;
++        return NULL;
++    }
++
++    _WDIR *d = _wopendir(wpath);
++
++    if (!d) {
++        g_free(wpath);
++        return NULL;
++    }
++
++    GArray *arr = win32_snap_build_entries(wpath, d);
++
++    /* Close the native handle immediately — this releases the lock */
++    _wclosedir(d);
++    g_free(wpath);
++
++    Win32DirSnap *snap = g_new0(Win32DirSnap, 1);
++    snap->count = arr->len;
++    snap->entries = (Win32DirEntry *)g_array_free(arr, FALSE);
++    snap->pos = 0;
++    snap->hostpath = g_strdup(path);
++    return snap;
++}
++
++static void win32_snap_closedir(Win32DirSnap *snap)
++{
++    if (snap) {
++        g_free(snap->entries);
++        g_free(snap->hostpath);
++        g_free(snap);
++    }
++}
++
++static struct dirent *win32_snap_readdir(Win32DirSnap *snap)
++{
++    if (snap->pos >= snap->count) {
++        return NULL;
++    }
++    return &snap->entries[snap->pos++].d;
++}
++
++/*
++ * telldir: return current position.  We use 1-based indices so that
++ * 0 can mean "start from beginning" (consistent with seekdir(0) below).
++ */
++static off_t win32_snap_telldir(Win32DirSnap *snap)
++{
++    return (off_t)snap->pos;  /* after readdir increments, this is 1-based */
++}
++
++static void win32_snap_seekdir(Win32DirSnap *snap, off_t pos)
++{
++    if (pos <= 0) {
++        snap->pos = 0;
++    } else if (pos >= snap->count) {
++        snap->pos = snap->count;
++    } else {
++        snap->pos = (int)pos;
++    }
++}
++
++static void win32_snap_rewinddir(Win32DirSnap *snap)
++{
++    /* Re-snapshot to pick up filesystem changes */
++    wchar_t *wpath = win32_wide_path(snap->hostpath);
++
++    if (wpath) {
++        _WDIR *d = _wopendir(wpath);
++
++        if (d) {
++            GArray *arr = win32_snap_build_entries(wpath, d);
++            _wclosedir(d);
++
++            g_free(snap->entries);
++            snap->count = arr->len;
++            snap->entries = (Win32DirEntry *)g_array_free(arr, FALSE);
++        }
++        g_free(wpath);
++    }
++    snap->pos = 0;
++}
++
++/* Build a full host path from the fs context and a relative 9p path */
++static char *win32_full_path(FsContext *ctx, const char *path)
++{
++    char *result;
++    if (!path || !path[0] || (path[0] == '.' && path[1] == '\0')) {
++        return g_strdup(ctx->fs_root);
++    }
++    /* Skip leading slash to avoid double-slash in joined path */
++    while (*path == '/') {
++        path++;
++    }
++    if (!*path) {
++        return g_strdup(ctx->fs_root);
++    }
++    result = g_strdup_printf("%s/%s", ctx->fs_root, path);
++    normalize_path(result);
++    return result;
++}
++
++/* Build a full host path from a directory path and a name */
++static char *win32_full_path_name(FsContext *ctx, const char *dir_path,
++                                  const char *name)
++{
++    char *result;
++    g_autofree char *converted_name = NULL;
++
++    /* Mac names may hold characters NTFS rejects (e.g. "Icon\r") */
++    if (ctx->export_flags & V9FS_SM_MACOS_COMPAT) {
++        converted_name = win32_name_to_host(name);
++        name = converted_name;
++    }
++
++    if (!dir_path || !dir_path[0] ||
++        (dir_path[0] == '.' && dir_path[1] == '\0')) {
++        result = g_strdup_printf("%s/%s", ctx->fs_root, name);
++        normalize_path(result);
++        return result;
++    }
++    /* Skip leading slash from dir_path */
++    while (*dir_path == '/') {
++        dir_path++;
++    }
++    if (!*dir_path) {
++        result = g_strdup_printf("%s/%s", ctx->fs_root, name);
++        normalize_path(result);
++        return result;
++    }
++    result = g_strdup_printf("%s/%s/%s", ctx->fs_root, dir_path, name);
++    normalize_path(result);
++    return result;
++}
++
++/*
++ * Normalize path separators: convert backslashes to forward slashes.
++ * QEMU/9P uses forward slashes internally.
++ */
++static void normalize_path(char *path)
++{
++    for (char *p = path; *p; p++) {
++        if (*p == '\\') {
++            *p = '/';
++        }
++    }
++}
++
++/*
++ * Resolve '.' and '..' components in a path in-place.
++ * Works with forward slashes. Does not touch the filesystem.
++ * Example: "C:/qemu-shared/Trash/foo/.." -> "C:/qemu-shared/Trash"
++ */
++static void resolve_dotdot(char *path)
++{
++    char *parts[256];
++    int n = 0;
++    char *tmp = g_strdup(path);
++    char *tok, *saveptr;
++
++    /* Tokenize by '/' */
++    for (tok = strtok_r(tmp, "/", &saveptr); tok;
++         tok = strtok_r(NULL, "/", &saveptr)) {
++        if (strcmp(tok, ".") == 0) {
++            continue;
++        } else if (strcmp(tok, "..") == 0) {
++            if (n > 0) {
++                n--;
++            }
++        } else {
++            if (n < 256) {
++                parts[n++] = tok;
++            }
++        }
++    }
++
++    /* Rebuild */
++    path[0] = '\0';
++    for (int i = 0; i < n; i++) {
++        if (i > 0) {
++            strcat(path, "/");
++        }
++        strcat(path, parts[i]);
++    }
++    g_free(tmp);
++}
++
++/*
++ * Convert a QEMU internal path (forward slashes, e.g. "C:/qemu-shared/dir")
++ * to a Windows native path with \\?\ prefix and backslashes for Win32 APIs.
++ *
++ * The \\?\ prefix tells Windows to skip Win32 filename parsing, which:
++ *  - Allows any Unicode character in filenames (including '…', trailing dots/spaces)
++ *  - Raises the MAX_PATH limit to ~32767 characters
++ *  - Avoids misinterpretation of special device names (CON, PRN, etc.)
++ *
++ * IMPORTANT: \\?\ disables all path parsing including '.' and '..'
++ * resolution, so we must resolve those before adding the prefix.
++ *
++ * The caller must g_free() the returned string.
++ */
++static char *win32_native_path(const char *path)
++{
++    char *native;
++    char *p;
++
++    if (!path || !path[0]) {
++        return g_strdup("");
++    }
++
++    /*
++     * If already prefixed (shouldn't happen, but be safe), just convert
++     * slashes.
++     */
++    if (path[0] == '\\' && path[1] == '\\' &&
++        path[2] == '?' && path[3] == '\\') {
++        native = g_strdup(path);
++    } else {
++        /*
++         * Resolve any '.' or '..' components first — the \\?\ prefix
++         * disables Windows' own path canonicalization.
++         */
++        char *resolved = g_strdup(path);
++        resolve_dotdot(resolved);
++        native = g_strdup_printf("\\\\?\\%s", resolved);
++        g_free(resolved);
++    }
++
++    /* Convert forward slashes to backslashes (required for \\?\ paths) */
++    for (p = native + 4; *p; p++) {
++        if (*p == '/') {
++            *p = '\\';
++        }
++    }
++    return native;
++}
++
++/*
++ * Wrappers around CRT/Win32 filesystem functions.
++ *
++ * These convert UTF-8 paths to UTF-16 wide strings and call the wide ("W")
++ * API variants.  The narrow ("A") CRT functions (stat, open, mkdir, etc.)
++ * interpret bytes through the system ANSI codepage (Windows-1252), which
++ * corrupts multi-byte UTF-8 filenames.  The wide APIs handle Unicode
++ * correctly.
++ *
++ * IMPORTANT: MinGW CRT functions (_wopen, _wmkdir, _wrmdir, _wunlink,
++ * _wopendir, etc.) do NOT support the \\?\ extended path prefix — they
++ * internally call _wfullpath() which fails on \\?\ paths.  Only native
++ * Win32 APIs (CreateFileW, GetFileAttributesExW, MoveFileExW, etc.)
++ * support the prefix.  We therefore use two helpers:
++ *
++ *   win32_wide_path()   — plain UTF-16 path for CRT functions
++ *   win32_wide_native() — \\?\ prefixed UTF-16 path for Win32 APIs
++ */
++
++/*
++ * Convert a UTF-8 string to a newly allocated wide-char (UTF-16) string.
++ * Caller must g_free() the result.  Returns NULL on failure.
++ */
++static wchar_t *utf8_to_wstr(const char *utf8)
++{
++    int wlen;
++    wchar_t *wstr;
++
++    if (!utf8) {
++        return NULL;
++    }
++    wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
++    if (wlen <= 0) {
++        return NULL;
++    }
++    wstr = g_new(wchar_t, wlen);
++    if (MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wstr, wlen) <= 0) {
++        g_free(wstr);
++        return NULL;
++    }
++    return wstr;
++}
++
++/*
++ * Convert a UTF-8 path to a wide string suitable for CRT functions.
++ * No \\?\ prefix — just normalize slashes to backslashes.
++ * Caller must g_free() the result.
++ */
++static wchar_t *win32_wide_path(const char *path)
++{
++    char *copy = g_strdup(path);
++    char *p;
++    wchar_t *wpath;
++
++    /* Normalize to backslashes for Windows CRT */
++    for (p = copy; *p; p++) {
++        if (*p == '/') {
++            *p = '\\';
++        }
++    }
++    wpath = utf8_to_wstr(copy);
++    g_free(copy);
++    return wpath;
++}
++
++/*
++ * Convert a UTF-8 path to a wide string with \\?\ prefix for Win32 APIs.
++ * Only use with native Win32 functions (CreateFileW, GetFileAttributesExW,
++ * MoveFileExW, etc.) — never with CRT functions.
++ * Caller must g_free() the result.
++ */
++static wchar_t *win32_wide_native(const char *path)
++{
++    char *native = win32_native_path(path);
++    wchar_t *wpath = utf8_to_wstr(native);
++    g_free(native);
++    return wpath;
++}
++
++static int win32_stat(const char *path, struct stat *stbuf)
++{
++    wchar_t *wpath = win32_wide_native(path);
++    WIN32_FILE_ATTRIBUTE_DATA fdata;
++
++    if (!wpath) {
++        errno = EINVAL;
++        return -1;
++    }
++
++    if (!GetFileAttributesExW(wpath, GetFileExInfoStandard, &fdata)) {
++        DWORD err = GetLastError();
++        g_free(wpath);
++        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
++            errno = ENOENT;
++        } else if (err == ERROR_ACCESS_DENIED) {
++            errno = EACCES;
++        } else {
++            errno = EIO;
++        }
++        return -1;
++    }
++
++    memset(stbuf, 0, sizeof(*stbuf));
++
++    /* File size */
++    stbuf->st_size = ((int64_t)fdata.nFileSizeHigh << 32) | fdata.nFileSizeLow;
++
++    /* Mode: directory vs regular file */
++    if (fdata.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
++        stbuf->st_mode = S_IFDIR | 0755;
++        stbuf->st_nlink = 2;
++    } else {
++        stbuf->st_mode = S_IFREG | 0644;
++        stbuf->st_nlink = 1;
++        if (fdata.dwFileAttributes & FILE_ATTRIBUTE_READONLY) {
++            stbuf->st_mode &= ~0222;
++        }
++    }
++
++    /*
++     * Populate st_ino, st_dev, and st_rdev from NTFS metadata.
++     *
++     * st_dev gets the volume serial number (same for all files on the
++     * same volume), needed for QEMU's multi-device detection.
++     *
++     * st_ino gets the low 16 bits of the NTFS file index (that's all
++     * MinGW's 'unsigned short' st_ino can hold).
++     *
++     * st_rdev gets the low 32 bits of the NTFS file index.  This is
++     * used by stat_to_qid() on Windows to generate a 32-bit qid.path,
++     * bypassing the too-small st_ino.  st_rdev is unused on Windows
++     * (no block/char devices) so this is safe.
++     *
++     * We open a handle with FILE_FLAG_BACKUP_SEMANTICS (required for
++     * directories) and minimal access rights.
++     */
++    {
++        HANDLE h = CreateFileW(
++            wpath,
++            FILE_READ_ATTRIBUTES,
++            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++            NULL,
++            OPEN_EXISTING,
++            FILE_FLAG_BACKUP_SEMANTICS,  /* needed to open directories */
++            NULL);
++        if (h != INVALID_HANDLE_VALUE) {
++            BY_HANDLE_FILE_INFORMATION info;
++            if (GetFileInformationByHandle(h, &info)) {
++                uint64_t ntfs_idx = ((uint64_t)info.nFileIndexHigh << 32) |
++                                    info.nFileIndexLow;
++                stbuf->st_ino = (unsigned short)(ntfs_idx & 0xFFFF);
++                stbuf->st_rdev = (unsigned int)(ntfs_idx & 0xFFFFFFFF);
++                stbuf->st_dev = info.dwVolumeSerialNumber;
++                stbuf->st_nlink = info.nNumberOfLinks;
++            }
++            CloseHandle(h);
++        }
++    }
++
++    g_free(wpath);
++
++    /* Time conversion: FILETIME (100ns since 1601) to time_t (seconds since 1970) */
++#define FILETIME_TO_TIMET(ft) \
++    ((time_t)((((uint64_t)(ft).dwHighDateTime << 32) | \
++               (ft).dwLowDateTime) / 10000000ULL - 11644473600ULL))
++
++    stbuf->st_atime = FILETIME_TO_TIMET(fdata.ftLastAccessTime);
++    stbuf->st_mtime = FILETIME_TO_TIMET(fdata.ftLastWriteTime);
++    stbuf->st_ctime = FILETIME_TO_TIMET(fdata.ftCreationTime);
++
++#undef FILETIME_TO_TIMET
++
++    return 0;
++}
++
++static void win32_set_errno(void);
++
++/*
++ * _wopen() without FILE_SHARE_DELETE would keep the guest from renaming
++ * or unlinking a file it holds open.
++ */
++static int win32_open(const char *path, int flags, int mode)
++{
++    g_autofree wchar_t *wpath = win32_wide_native(path);
++    DWORD access, creation, attrs;
++    HANDLE h;
++    int fd;
++
++    if (!wpath) {
++        errno = EINVAL;
++        return -1;
++    }
++    switch (flags & (O_RDONLY | O_WRONLY | O_RDWR)) {
++    case O_WRONLY:
++        access = GENERIC_WRITE;
++        break;
++    case O_RDWR:
++        access = GENERIC_READ | GENERIC_WRITE;
++        break;
++    default:
++        access = GENERIC_READ;
++        break;
++    }
++    if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
++        creation = CREATE_NEW;
++    } else if ((flags & (O_CREAT | O_TRUNC)) == (O_CREAT | O_TRUNC)) {
++        creation = CREATE_ALWAYS;
++    } else if (flags & O_CREAT) {
++        creation = OPEN_ALWAYS;
++    } else if (flags & O_TRUNC) {
++        creation = TRUNCATE_EXISTING;
++        access |= GENERIC_WRITE;
++    } else {
++        creation = OPEN_EXISTING;
++    }
++    attrs = (flags & O_CREAT) && !(mode & 0200) ? FILE_ATTRIBUTE_READONLY
++                                                 : FILE_ATTRIBUTE_NORMAL;
++    h = CreateFileW(wpath, access,
++                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                    NULL, creation, attrs, NULL);
++    if (h == INVALID_HANDLE_VALUE) {
++        win32_set_errno();
++        return -1;
++    }
++    fd = _open_osfhandle((intptr_t)h,
++                         flags & (O_RDONLY | O_WRONLY | O_RDWR | O_APPEND |
++                                  O_BINARY | O_TEXT));
++    if (fd < 0) {
++        CloseHandle(h);
++        errno = EMFILE;
++    }
++    return fd;
++}
++
++static int win32_mkdir(const char *path)
++{
++    wchar_t *wpath = win32_wide_path(path);
++    int ret;
++
++    if (!wpath) {
++        errno = EINVAL;
++        return -1;
++    }
++    ret = _wmkdir(wpath);
++    g_free(wpath);
++    return ret;
++}
++
++static int win32_rmdir(const char *path)
++{
++    wchar_t *wpath = win32_wide_path(path);
++    int ret;
++
++    if (!wpath) {
++        errno = EINVAL;
++        return -1;
++    }
++    ret = _wrmdir(wpath);
++    g_free(wpath);
++    return ret;
++}
++
++static int win32_unlink(const char *path)
++{
++    wchar_t *wpath = win32_wide_path(path);
++    int ret;
++
++    if (!wpath) {
++        errno = EINVAL;
++        return -1;
++    }
++    ret = _wunlink(wpath);
++    g_free(wpath);
++    return ret;
++}
++
++static int win32_utime(const char *path, struct utimbuf *times)
++{
++    wchar_t *wpath = win32_wide_native(path);
++    HANDLE h;
++    FILETIME atime, mtime;
++    int64_t ticks;
++
++    if (!wpath) {
++        errno = EINVAL;
++        return -1;
++    }
++
++    h = CreateFileW(wpath, FILE_WRITE_ATTRIBUTES,
++                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                    NULL, OPEN_EXISTING,
++                    FILE_FLAG_BACKUP_SEMANTICS, /* needed for directories */
++                    NULL);
++    g_free(wpath);
++
++    if (h == INVALID_HANDLE_VALUE) {
++        errno = ENOENT;
++        return -1;
++    }
++
++    /* Convert time_t to FILETIME (100ns intervals since 1601-01-01) */
++#define TIMET_TO_FILETIME(t, ft) do { \
++    ticks = ((int64_t)(t) + 11644473600LL) * 10000000LL; \
++    (ft).dwLowDateTime = (DWORD)ticks; \
++    (ft).dwHighDateTime = (DWORD)(ticks >> 32); \
++} while (0)
++
++    TIMET_TO_FILETIME(times->actime, atime);
++    TIMET_TO_FILETIME(times->modtime, mtime);
++
++#undef TIMET_TO_FILETIME
++
++    if (!SetFileTime(h, NULL, &atime, &mtime)) {
++        CloseHandle(h);
++        errno = EIO;
++        return -1;
++    }
++
++    CloseHandle(h);
++    return 0;
++}
++
++static DWORD win32_GetFileAttributes(const char *path)
++{
++    wchar_t *wpath = win32_wide_native(path);
++    DWORD ret;
++
++    if (!wpath) {
++        return INVALID_FILE_ATTRIBUTES;
++    }
++    ret = GetFileAttributesW(wpath);
++    g_free(wpath);
++    return ret;
++}
++
++/* FILE_RENAME_INFO with the Flags member of FileRenameInfoEx */
++typedef struct {
++    DWORD Flags;
++    HANDLE RootDirectory;
++    DWORD FileNameLength;
++    WCHAR FileName[1];
++} Win32RenameInfoEx;
++
++#define WIN32_FILE_RENAME_INFO_EX           22
++#define WIN32_RENAME_REPLACE_IF_EXISTS      0x1
++#define WIN32_RENAME_POSIX_SEMANTICS        0x2
++
++/*
++ * Replace a target that is open elsewhere: NTFS allows it only with
++ * POSIX semantics (Windows 10 1709 and later).
++ */
++static BOOL win32_rename_posix(const wchar_t *wold, const wchar_t *wnew)
++{
++    size_t len = wcslen(wnew) * sizeof(WCHAR);
++    g_autofree Win32RenameInfoEx *ri =
++        g_malloc0(offsetof(Win32RenameInfoEx, FileName) + len + sizeof(WCHAR));
++    HANDLE h;
++    BOOL ok;
++
++    h = CreateFileW(wold, DELETE | SYNCHRONIZE,
++                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                    NULL, OPEN_EXISTING,
++                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
++                    NULL);
++    if (h == INVALID_HANDLE_VALUE) {
++        return FALSE;
++    }
++    ri->Flags = WIN32_RENAME_REPLACE_IF_EXISTS | WIN32_RENAME_POSIX_SEMANTICS;
++    ri->FileNameLength = len;
++    memcpy(ri->FileName, wnew, len);
++    ok = SetFileInformationByHandle(h, WIN32_FILE_RENAME_INFO_EX, ri,
++                                    offsetof(Win32RenameInfoEx, FileName) +
++                                    len + sizeof(WCHAR));
++    CloseHandle(h);
++    return ok;
++}
++
++static BOOL win32_MoveFileEx(const char *old_path, const char *new_path,
++                             DWORD flags)
++{
++    wchar_t *wold = win32_wide_native(old_path);
++    wchar_t *wnew = win32_wide_native(new_path);
++    BOOL ret;
++    DWORD err;
++
++    if (!wold || !wnew) {
++        g_free(wold);
++        g_free(wnew);
++        SetLastError(ERROR_INVALID_NAME);
++        return FALSE;
++    }
++    ret = MoveFileExW(wold, wnew, flags);
++    if (!ret && (flags & MOVEFILE_REPLACE_EXISTING)) {
++        err = GetLastError();
++        if (err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION) {
++            ret = win32_rename_posix(wold, wnew);
++            if (!ret) {
++                SetLastError(err);
++            }
++        }
++    }
++    g_free(wold);
++    g_free(wnew);
++    return ret;
++}
++
++static BOOL win32_CreateHardLink(const char *new_path, const char *old_path)
++{
++    wchar_t *wnew = win32_wide_native(new_path);
++    wchar_t *wold = win32_wide_native(old_path);
++    BOOL ret;
++
++    if (!wnew || !wold) {
++        g_free(wnew);
++        g_free(wold);
++        SetLastError(ERROR_INVALID_NAME);
++        return FALSE;
++    }
++    ret = CreateHardLinkW(wnew, wold, NULL);
++    g_free(wnew);
++    g_free(wold);
++    return ret;
++}
++
++static BOOL win32_GetDiskFreeSpaceEx(const char *path,
++                                      PULARGE_INTEGER freeBytesAvailable,
++                                      PULARGE_INTEGER totalBytes,
++                                      PULARGE_INTEGER totalFreeBytes)
++{
++    wchar_t *wpath = win32_wide_native(path);
++    BOOL ret;
++
++    if (!wpath) {
++        return FALSE;
++    }
++    ret = GetDiskFreeSpaceExW(wpath, freeBytesAvailable,
++                               totalBytes, totalFreeBytes);
++    g_free(wpath);
++    return ret;
++}
++
++/*
++ * Windows stat doesn't populate st_ino (always 0). The 9P protocol
++ * needs unique inode numbers to generate distinct QIDs for each file.
++ * We hash the full path to produce a synthetic inode number.
++ */
++static ino_t win32_inode_from_path(const char *path)
++{
++    /*
++     * FNV-1a 64-bit hash. Simple, fast, good distribution.
++     * Collisions are theoretically possible but extremely unlikely
++     * for typical directory trees.
++     */
++    uint64_t hash = 14695981039346656037ULL;
++    for (const char *p = path; *p; p++) {
++        char c = *p;
++        /* Normalize path separators for consistent hashing */
++        if (c == '\\') {
++            c = '/';
++        }
++        hash ^= (uint64_t)(unsigned char)c;
++        hash *= 1099511628211ULL;
++    }
++    /* Avoid 0 since that means "no inode" */
++    if (hash == 0) {
++        hash = 1;
++    }
++    return (ino_t)hash;
++}
++
++static void fixup_stat(struct stat *stbuf, const char *path)
++{
++    /* Ensure uid/gid are 0 (root) for security_model=none */
++    stbuf->st_uid = 0;
++    stbuf->st_gid = 0;
++    /* Windows doesn't track hard link count for regular files */
++    if (stbuf->st_nlink == 0) {
++        stbuf->st_nlink = 1;
++    }
++    /* NTFS keeps no execute bit: readable files are executable, as on FAT */
++    if (S_ISREG(stbuf->st_mode)) {
++        stbuf->st_mode |= (stbuf->st_mode & 0444) >> 2;
++    }
++    /* Generate a synthetic inode number from the path */
++    if (path) {
++        stbuf->st_ino = win32_inode_from_path(path);
++    }
++    /* Use a fixed device number to avoid multi-device warnings */
++    stbuf->st_dev = 0x5039;
++}
++
++/*
++ * Convert a Windows error code to an errno value that Linux guests expect.
++ */
++static void win32_set_errno(void)
++{
++    DWORD err = GetLastError();
++    switch (err) {
++    case ERROR_FILE_NOT_FOUND:
++    case ERROR_PATH_NOT_FOUND:
++        errno = ENOENT;
++        break;
++    case ERROR_ACCESS_DENIED:
++        errno = EACCES;
++        break;
++    case ERROR_ALREADY_EXISTS:
++    case ERROR_FILE_EXISTS:
++        errno = EEXIST;
++        break;
++    case ERROR_DIR_NOT_EMPTY:
++        errno = ENOTEMPTY;
++        break;
++    case ERROR_DIRECTORY:
++        errno = ENOTDIR;
++        break;
++    case ERROR_DISK_FULL:
++        errno = ENOSPC;
++        break;
++    case ERROR_INVALID_NAME:
++    case ERROR_BAD_PATHNAME:
++        errno = EINVAL;
++        break;
++    case ERROR_TOO_MANY_OPEN_FILES:
++        errno = EMFILE;
++        break;
++    case ERROR_SHARING_VIOLATION:
++    case ERROR_LOCK_VIOLATION:
++        errno = EBUSY;
++        break;
++    default:
++        errno = EIO;
++        break;
++    }
++}
++
++/* ================================================================
++ * FileOperations implementation
++ * ================================================================ */
++
++static int local_parse_opts(QemuOpts *opts, FsDriverEntry *fse, Error **errp)
++{
++    ERRP_GUARD();
++    const char *sec_model = qemu_opt_get(opts, "security_model");
++    const char *path = qemu_opt_get(opts, "path");
++
++    uint64_t val = qemu_opt_get_number(opts, "max_xattr",
++                                       V9FS_MAX_XATTR_DEFAULT);
++    if (val > UINT32_MAX) {
++        error_setg(errp, "max_xattr value '%s' too large",
++                   qemu_opt_get(opts, "max_xattr"));
++        return -1;
++    }
++    fse->max_xattr = val;
++
++    if (!sec_model) {
++        error_setg(errp, "security_model property not set");
++        return -1;
++    }
++
++    if (!strcmp(sec_model, "none")) {
++        fse->export_flags |= V9FS_SM_NONE;
++    } else if (!strcmp(sec_model, "mapped") ||
++               !strcmp(sec_model, "mapped-xattr")) {
++        fse->export_flags |= V9FS_SM_MAPPED;
++    } else {
++        error_setg(errp,
++                   "On Windows, only security_model=none or mapped-xattr "
++                   "is supported (got '%s')", sec_model);
++        return -1;
++    }
++
++    if (qemu_opt_get_bool(opts, "macos_compat", false)) {
++        fse->export_flags |= V9FS_SM_MACOS_COMPAT;
++        if (strcmp(sec_model, "none") != 0) {
++            warn_report("macos_compat works best with security_model=none");
++        }
++    }
++
++    if (!path) {
++        error_setg(errp, "path property not set");
++        return -1;
++    }
++
++    if (fsdev_throttle_parse_opts(opts, &fse->fst, errp)) {
++        error_prepend(errp, "invalid throttle configuration: ");
++        return -1;
++    }
++
++    fse->path = g_strdup(path);
++    return 0;
++}
++
++static int local_init(FsContext *ctx, Error **errp)
++{
++    DWORD attrs;
++
++    /* Normalize backslashes in fs_root to forward slashes */
++    normalize_path(ctx->fs_root);
++
++    /* Strip trailing slash from fs_root (unless it's just "C:/") */
++    {
++        size_t len = strlen(ctx->fs_root);
++        while (len > 1 && ctx->fs_root[len - 1] == '/') {
++            /* Keep the slash after drive letter, e.g. "C:/" */
++            if (len == 3 && ctx->fs_root[1] == ':') {
++                break;
++            }
++            ctx->fs_root[--len] = '\0';
++        }
++    }
++
++    /* Verify the export path exists and is a directory */
++    attrs = win32_GetFileAttributes(ctx->fs_root);
++    if (attrs == INVALID_FILE_ATTRIBUTES) {
++        error_setg_win32(errp, GetLastError(),
++                         "Cannot access 9p export path '%s'", ctx->fs_root);
++        return -1;
++    }
++    if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
++        error_setg(errp, "9p export path '%s' is not a directory",
++                   ctx->fs_root);
++        return -1;
++    }
++
++    ctx->xops = none_xattr_ops;
++    ctx->export_flags |= V9FS_PATHNAME_FSCONTEXT;
++
++    if (ctx->export_flags & V9FS_SM_MACOS_COMPAT) {
++        info_report("9pfs: macOS compatibility mode enabled for '%s'",
++                    ctx->fs_root);
++    }
++
++    return 0;
++}
++
++static void local_cleanup(FsContext *ctx)
++{
++    /* Nothing to clean up on Windows */
++}
++
++static int local_lstat(FsContext *fs_ctx, V9fsPath *fs_path, struct stat *stbuf)
++{
++    char *path = win32_full_path(fs_ctx, fs_path->data);
++    int ret;
++
++    ret = win32_stat(path, stbuf);
++    if (ret == 0) {
++        fixup_stat(stbuf, path);
++    }
++    g_free(path);
++    return ret;
++}
++
++static ssize_t local_readlink(FsContext *fs_ctx, V9fsPath *fs_path,
++                              char *buf, size_t bufsz)
++{
++    /* Windows doesn't support symlinks in the traditional POSIX sense */
++    errno = ENOTSUP;
++    return -1;
++}
++
++static int local_close(FsContext *ctx, V9fsFidOpenState *fs)
++{
++    return close(fs->fd);
++}
++
++static int local_closedir(FsContext *ctx, V9fsFidOpenState *fs)
++{
++    Win32DirSnap *snap = (Win32DirSnap *)fs->dir.stream;
++    win32_snap_closedir(snap);
++    fs->dir.stream = NULL;
++    return 0;
++}
++
++static int local_open(FsContext *ctx, V9fsPath *fs_path,
++                      int flags, V9fsFidOpenState *fs)
++{
++    char *path = win32_full_path(ctx, fs_path->data);
++    int fd;
++
++    /* Strip POSIX-only flags that don't exist on Windows */
++    flags &= ~(O_NOCTTY | O_NONBLOCK);
++
++    fd = win32_open(path, flags | O_BINARY, 0666);
++    g_free(path);
++
++    if (fd == -1) {
++        return -1;
++    }
++    fs->fd = fd;
++    return fs->fd;
++}
++
++static int local_opendir(FsContext *ctx, V9fsPath *fs_path,
++                         V9fsFidOpenState *fs)
++{
++    char *path = win32_full_path(ctx, fs_path->data);
++    Win32DirSnap *snap;
++
++    snap = win32_snap_opendir(path);
++    g_free(path);
++
++    if (!snap) {
++        return -1;
++    }
++    /* Cast to DIR* — the 9P core only stores/checks for NULL */
++    fs->dir.stream = (DIR *)snap;
++    return 0;
++}
++
++static void local_rewinddir(FsContext *ctx, V9fsFidOpenState *fs)
++{
++    Win32DirSnap *snap = (Win32DirSnap *)fs->dir.stream;
++    win32_snap_rewinddir(snap);
++}
++
++static off_t local_telldir(FsContext *ctx, V9fsFidOpenState *fs)
++{
++    Win32DirSnap *snap = (Win32DirSnap *)fs->dir.stream;
++    return win32_snap_telldir(snap);
++}
++
++static struct dirent *local_readdir(FsContext *ctx, V9fsFidOpenState *fs)
++{
++    Win32DirSnap *snap = (Win32DirSnap *)fs->dir.stream;
++    struct dirent *entry;
++    Win32DirEntry *we;
++
++again:
++    if (snap->pos >= snap->count) {
++        return NULL;
++    }
++    /*
++     * Get Win32DirEntry BEFORE readdir increments pos, so we can
++     * access the cached NTFS inode.
++     */
++    we = &snap->entries[snap->pos];
++    entry = win32_snap_readdir(snap);  /* increments snap->pos */
++    if (!entry) {
++        return NULL;
++    }
++
++    /* Skip . and .. */
++    if (entry->d_name[0] == '.' &&
++        (entry->d_name[1] == '\0' ||
++         (entry->d_name[1] == '.' && entry->d_name[2] == '\0'))) {
++        goto again;
++    }
++
++    /* If macos_compat is enabled, hide sidecar directories */
++    if ((ctx->export_flags & V9FS_SM_MACOS_COMPAT) &&
++        macos_is_sidecar_dir(entry->d_name)) {
++        goto again;
++    }
++
++    /* undo the SFM mapping of win32_name_to_host() */
++    if (ctx->export_flags & V9FS_SM_MACOS_COMPAT) {
++        g_autofree char *guest_name = win32_name_to_guest(entry->d_name);
++        g_strlcpy(entry->d_name, guest_name, sizeof(entry->d_name));
++    }
++
++    /*
++     * Store the low 32 bits of the NTFS file index in d_ino.
++     * stat_to_qid() on Windows produces qid.path from st_rdev (also
++     * the low 32 bits).  v9fs_do_readdir() does memset(&qid.path,0,8)
++     * then memcpy(&qid.path, &d_ino, 4), producing the same value.
++     *
++     * Store the snapshot position in d_namlen for qemu_dirent_off().
++     */
++    entry->d_ino = (long)(we->ino & 0xFFFFFFFF);
++    entry->d_namlen = (unsigned short)win32_snap_telldir(snap);
++
++    return entry;
++}
++
++static void local_seekdir(FsContext *ctx, V9fsFidOpenState *fs, off_t off)
++{
++    Win32DirSnap *snap = (Win32DirSnap *)fs->dir.stream;
++    /*
++     * Seeking to offset 0 means "restart from the beginning".
++     * Re-snapshot to pick up any new entries.
++     */
++    if (off == 0) {
++        win32_snap_rewinddir(snap);
++        return;
++    }
++    win32_snap_seekdir(snap, off);
++}
++
++static ssize_t local_preadv(FsContext *ctx, V9fsFidOpenState *fs,
++                            const struct iovec *iov, int iovcnt, off_t offset)
++{
++    ssize_t total = 0;
++
++    if (lseek(fs->fd, offset, SEEK_SET) == (off_t)-1) {
++        return -1;
++    }
++
++    for (int i = 0; i < iovcnt; i++) {
++        int bytes = read(fs->fd, iov[i].iov_base, iov[i].iov_len);
++        if (bytes < 0) {
++            return total > 0 ? total : -1;
++        }
++        total += bytes;
++        if ((size_t)bytes < iov[i].iov_len) {
++            break;
++        }
++    }
++    return total;
++}
++
++static ssize_t local_pwritev(FsContext *ctx, V9fsFidOpenState *fs,
++                             const struct iovec *iov, int iovcnt, off_t offset)
++{
++    ssize_t total = 0;
++
++    if (lseek(fs->fd, offset, SEEK_SET) == (off_t)-1) {
++        return -1;
++    }
++
++    for (int i = 0; i < iovcnt; i++) {
++        int bytes = write(fs->fd, iov[i].iov_base, iov[i].iov_len);
++        if (bytes < 0) {
++            return total > 0 ? total : -1;
++        }
++        total += bytes;
++        if ((size_t)bytes < iov[i].iov_len) {
++            break;
++        }
++    }
++    return total;
++}
++
++static int local_chmod(FsContext *fs_ctx, V9fsPath *fs_path, FsCred *credp)
++{
++    /* Windows doesn't support POSIX permissions; silently succeed */
++    return 0;
++}
++
++static int local_mknod(FsContext *fs_ctx, V9fsPath *dir_path,
++                       const char *name, FsCred *credp)
++{
++    char *path = win32_full_path_name(fs_ctx, dir_path->data, name);
++    int fd;
++
++    /* On Windows, we can only create regular files */
++    fd = win32_open(path, O_CREAT | O_WRONLY | O_EXCL | O_BINARY, 0666);
++    g_free(path);
++
++    if (fd == -1) {
++        return -1;
++    }
++    close(fd);
++    return 0;
++}
++
++static int local_mkdir(FsContext *fs_ctx, V9fsPath *dir_path,
++                       const char *name, FsCred *credp)
++{
++    char *path = win32_full_path_name(fs_ctx, dir_path->data, name);
++    int ret;
++
++    ret = win32_mkdir(path);
++    g_free(path);
++    return ret;
++}
++
++static int local_fstat(FsContext *fs_ctx, int fid_type,
++                       V9fsFidOpenState *fs, struct stat *stbuf)
++{
++    int ret;
++
++    if (fid_type == P9_FID_DIR) {
++        /*
++         * Windows cannot fstat() a DIR stream.
++         * Use the snapshot's stored host path to stat() instead.
++         */
++        const char *dirpath = NULL;
++        if (fs->dir.stream) {
++            Win32DirSnap *snap = (Win32DirSnap *)fs->dir.stream;
++            dirpath = snap->hostpath;
++        }
++        if (dirpath) {
++            ret = win32_stat(dirpath, stbuf);
++            if (ret == 0) {
++                fixup_stat(stbuf, dirpath);
++            }
++        } else {
++            /* Fallback: return synthetic directory stat */
++            memset(stbuf, 0, sizeof(*stbuf));
++            stbuf->st_mode = S_IFDIR | 0755;
++            stbuf->st_nlink = 2;
++            fixup_stat(stbuf, NULL);
++            ret = 0;
++        }
++        return ret;
++    }
++
++    if (fid_type != P9_FID_FILE) {
++        errno = EBADF;
++        return -1;
++    }
++    ret = fstat(fs->fd, stbuf);
++    if (ret == 0) {
++        fixup_stat(stbuf, NULL);
++    }
++    return ret;
++}
++
++static int local_open2(FsContext *fs_ctx, V9fsPath *dir_path, const char *name,
++                       int flags, FsCred *credp, V9fsFidOpenState *fs)
++{
++    char *path = win32_full_path_name(fs_ctx, dir_path->data, name);
++    int fd;
++
++    /* Strip POSIX-only flags */
++    flags &= ~(O_NOCTTY | O_NONBLOCK);
++
++    fd = win32_open(path, flags | O_BINARY, 0666);
++    if (fd == -1) {
++        g_free(path);
++        return -1;
++    }
++    g_free(path);
++    fs->fd = fd;
++    return fs->fd;
++}
++
++static int local_symlink(FsContext *fs_ctx, const char *oldpath,
++                         V9fsPath *dir_path, const char *name, FsCred *credp)
++{
++    /* Symlinks not supported on Windows */
++    errno = ENOTSUP;
++    return -1;
++}
++
++static int local_link(FsContext *ctx, V9fsPath *oldpath,
++                      V9fsPath *dir_path, const char *name)
++{
++    /* Hard links: possible on NTFS but not commonly used */
++    char *old_full = win32_full_path(ctx, oldpath->data);
++    char *new_full = win32_full_path_name(ctx, dir_path->data, name);
++    int ret;
++
++    if (win32_CreateHardLink(new_full, old_full)) {
++        ret = 0;
++    } else {
++        win32_set_errno();
++        ret = -1;
++    }
++    g_free(old_full);
++    g_free(new_full);
++    return ret;
++}
++
++static int local_truncate(FsContext *ctx, V9fsPath *fs_path, off_t size)
++{
++    char *path = win32_full_path(ctx, fs_path->data);
++    int fd, ret;
++
++    fd = win32_open(path, O_WRONLY | O_BINARY, 0);
++    g_free(path);
++    if (fd == -1) {
++        return -1;
++    }
++    ret = ftruncate(fd, size);
++    close(fd);
++    return ret;
++}
++
++static int local_ftruncate(FsContext *ctx, int fid_type, V9fsFidOpenState *fs,
++                           off_t size)
++{
++    if (fid_type == P9_FID_DIR) {
++        errno = EISDIR;
++        return -1;
++    }
++    if (fid_type != P9_FID_FILE) {
++        errno = EBADF;
++        return -1;
++    }
++    return ftruncate(fs->fd, size);
++}
++
++static int local_chown(FsContext *fs_ctx, V9fsPath *fs_path, FsCred *credp)
++{
++    /* Windows doesn't support POSIX chown; silently succeed */
++    return 0;
++}
++
++static int local_utimensat(FsContext *s, V9fsPath *fs_path,
++                           const struct timespec *buf)
++{
++    char *path = win32_full_path(s, fs_path->data);
++    struct utimbuf times;
++    int ret;
++
++    times.actime = buf[0].tv_sec;
++    times.modtime = buf[1].tv_sec;
++    ret = win32_utime(path, &times);
++    g_free(path);
++    return ret;
++}
++
++static int local_futimens(FsContext *s, int fid_type, V9fsFidOpenState *fs,
++                          const struct timespec *buf)
++{
++    /*
++     * Windows doesn't have futimens. Use _futime or just succeed.
++     * The guest doesn't rely heavily on exact timestamps.
++     */
++    return 0;
++}
++
++static int local_remove(FsContext *ctx, const char *path)
++{
++    char *full = win32_full_path(ctx, path);
++    DWORD attrs;
++    int ret;
++
++    attrs = win32_GetFileAttributes(full);
++    if (attrs == INVALID_FILE_ATTRIBUTES) {
++        g_free(full);
++        errno = ENOENT;
++        return -1;
++    }
++
++    if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
++        ret = win32_rmdir(full) == 0 ? 0 : -1;
++    } else {
++        ret = win32_unlink(full) == 0 ? 0 : -1;
++    }
++    g_free(full);
++    return ret;
++}
++
++static int local_fsync(FsContext *ctx, int fid_type,
++                       V9fsFidOpenState *fs, int datasync)
++{
++    if (fid_type == P9_FID_DIR) {
++        return 0; /* Can't fsync a dir on Windows */
++    }
++    if (fid_type != P9_FID_FILE) {
++        errno = EBADF;
++        return -1;
++    }
++    return _commit(fs->fd);
++}
++
++static int local_statfs(FsContext *s, V9fsPath *fs_path,
++                        struct statfs *stbuf)
++{
++    char *path = win32_full_path(s, fs_path->data);
++    ULARGE_INTEGER freeBytesAvailable, totalBytes, totalFreeBytes;
++
++    memset(stbuf, 0, sizeof(*stbuf));
++
++    if (win32_GetDiskFreeSpaceEx(path, &freeBytesAvailable,
++                            &totalBytes, &totalFreeBytes)) {
++        stbuf->f_type = 0x65735546; /* "Fuse" magic - arbitrary */
++        stbuf->f_bsize = 4096;
++        stbuf->f_blocks = totalBytes.QuadPart / 4096;
++        stbuf->f_bfree = totalFreeBytes.QuadPart / 4096;
++        stbuf->f_bavail = freeBytesAvailable.QuadPart / 4096;
++        stbuf->f_files = 0;
++        stbuf->f_ffree = 0;
++        stbuf->f_namelen = MAX_PATH;
++    } else {
++        win32_set_errno();
++        g_free(path);
++        return -1;
++    }
++
++    g_free(path);
++    return 0;
++}
++
++/* ================================================================
++ * Xattr operations - intercepted by macos_compat when enabled
++ * ================================================================ */
++
++static ssize_t local_lgetxattr(FsContext *ctx, V9fsPath *fs_path,
++                               const char *name, void *value, size_t size)
++{
++    /*
++     * macOS compat: intercept Apple xattr requests.
++     * Uses NTFS Alternate Data Streams via 9p-macos-compat.c.
++     */
++    if ((ctx->export_flags & V9FS_SM_MACOS_COMPAT) &&
++        macos_is_apple_xattr(name)) {
++        char *path = win32_full_path(ctx, fs_path->data);
++        char *dirpath = g_path_get_dirname(path);
++        char *fname = g_path_get_basename(path);
++        struct stat stbuf;
++        ssize_t ret;
++
++        normalize_path(dirpath);
++        bool is_dir = false;
++        if (win32_stat(path, &stbuf) == 0) {
++            is_dir = S_ISDIR(stbuf.st_mode);
++        }
++
++        if (macos_is_finderinfo_xattr(name)) {
++            ret = macos_get_finderinfo(dirpath, fname,
++                                       is_dir, value, size);
++        } else {
++            ret = macos_get_resourcefork(dirpath, fname, value, size, 0);
++            if (ret == 0) {
++                ret = -ENODATA;     /* no fork */
++            }
++        }
++
++        g_free(fname);
++        g_free(dirpath);
++        g_free(path);
++        if (ret < 0) {
++            errno = -ret;
++            return -1;
++        }
++        return ret;
++    }
++
++    if (ctx->export_flags & V9FS_SM_MACOS_COMPAT) {
++        g_autofree char *path = win32_full_path(ctx, fs_path->data);
++        g_autofree char *dirpath = g_path_get_dirname(path);
++        g_autofree char *fname = g_path_get_basename(path);
++
++        normalize_path(dirpath);
++        return win32_get_xattr(dirpath, fname, name, value, size);
++    }
++    errno = ENODATA;
++    return -1;
++}
++
++static ssize_t local_llistxattr(FsContext *ctx, V9fsPath *fs_path,
++                                void *value, size_t size)
++{
++    if (ctx->export_flags & V9FS_SM_MACOS_COMPAT) {
++        char *path = win32_full_path(ctx, fs_path->data);
++        char *dirpath = g_path_get_dirname(path);
++        char *fname = g_path_get_basename(path);
++        struct stat stbuf;
++        ssize_t ret;
++
++        normalize_path(dirpath);
++        bool is_dir = false;
++        if (win32_stat(path, &stbuf) == 0) {
++            is_dir = S_ISDIR(stbuf.st_mode);
++        }
++
++        ret = macos_list_xattrs(dirpath, fname,
++                                is_dir, value, size);
++        g_free(fname);
++        g_free(dirpath);
++        g_free(path);
++        return ret;
++    }
++
++    /* No xattr support without macos_compat on Windows */
++    if (value && size > 0) {
++        memset(value, 0, 1);
++    }
++    return 0;
++}
++
++static int local_lsetxattr(FsContext *ctx, V9fsPath *fs_path,
++                           const char *name, void *value,
++                           size_t size, int flags)
++{
++    if ((ctx->export_flags & V9FS_SM_MACOS_COMPAT) &&
++        macos_is_apple_xattr(name)) {
++        char *path = win32_full_path(ctx, fs_path->data);
++        char *dirpath = g_path_get_dirname(path);
++        char *fname = g_path_get_basename(path);
++        int ret;
++
++        normalize_path(dirpath);
++
++        if (macos_is_finderinfo_xattr(name)) {
++            ret = macos_set_finderinfo(dirpath, fname, value, size);
++        } else {
++            ret = macos_set_resourcefork(dirpath, fname, value, size, 0);
++        }
++
++        g_free(fname);
++        g_free(dirpath);
++        g_free(path);
++        if (ret < 0) {
++            errno = -ret;
++            return -1;
++        }
++        return 0;
++    }
++
++    if (ctx->export_flags & V9FS_SM_MACOS_COMPAT) {
++        g_autofree char *path = win32_full_path(ctx, fs_path->data);
++        g_autofree char *dirpath = g_path_get_dirname(path);
++        g_autofree char *fname = g_path_get_basename(path);
++
++        normalize_path(dirpath);
++        return win32_set_xattr(dirpath, fname, name, value, size, flags);
++    }
++    errno = ENOTSUP;
++    return -1;
++}
++
++static int local_lremovexattr(FsContext *ctx, V9fsPath *fs_path,
++                              const char *name)
++{
++    g_autofree char *path = NULL;
++    g_autofree char *dirpath = NULL;
++    g_autofree char *fname = NULL;
++
++    if (!(ctx->export_flags & V9FS_SM_MACOS_COMPAT)) {
++        errno = ENOTSUP;
++        return -1;
++    }
++    path = win32_full_path(ctx, fs_path->data);
++    dirpath = g_path_get_dirname(path);
++    fname = g_path_get_basename(path);
++    normalize_path(dirpath);
++    if (macos_is_apple_xattr(name)) {
++        macos_remove_apple_xattr(dirpath, fname,
++                                 !macos_is_finderinfo_xattr(name));
++        return 0;
++    }
++    return win32_remove_xattr(dirpath, fname, name);
++}
++
++/* ================================================================
++ * Path and rename operations
++ * ================================================================ */
++
++static int local_name_to_path(FsContext *ctx, V9fsPath *dir_path,
++                              const char *name, V9fsPath *target)
++{
++    g_autofree char *converted_name = NULL;
++
++    /* the stored 9P path must match the name on the Windows filesystem */
++    if (ctx->export_flags & V9FS_SM_MACOS_COMPAT) {
++        converted_name = win32_name_to_host(name);
++        name = converted_name;
++    }
++
++    if (dir_path) {
++        const char *d = dir_path->data;
++        size_t dlen = strlen(d);
++        /* Strip trailing slashes from dir to avoid "dir//name" */
++        while (dlen > 1 && d[dlen - 1] == '/') {
++            dlen--;
++        }
++        /* Skip leading slashes from name */
++        while (*name == '/') {
++            name++;
++        }
++        if (v9fs_path_sprintf(target, "%.*s/%s", (int)dlen, d, name) < 0) {
++            return -1;
++        }
++    } else if (name[0] == '/') {
++        /* Absolute path from attach */
++        if (v9fs_path_sprintf(target, "%s", name + 1) < 0) {
++            return -1;
++        }
++    } else {
++        if (v9fs_path_sprintf(target, "%s", name) < 0) {
++            return -1;
++        }
++    }
++
++    /* Resolve any '.' or '..' components in the 9P path */
++    resolve_dotdot(target->data);
++
++    /* Normalize: remove trailing slashes */
++    char *p = target->data;
++    size_t len = strlen(p);
++    while (len > 1 && p[len - 1] == '/') {
++        p[--len] = '\0';
++    }
++    target->size = len + 1;
++
++    return 0;
++}
++
++static int local_rename(FsContext *ctx, const char *oldpath,
++                        const char *newpath)
++{
++    char *old_full = win32_full_path(ctx, oldpath);
++    char *new_full = win32_full_path(ctx, newpath);
++    int ret;
++
++    /*
++     * On Windows, rename() fails if the target exists.
++     * Use MoveFileEx with MOVEFILE_REPLACE_EXISTING.
++     */
++    if (win32_MoveFileEx(old_full, new_full, MOVEFILE_REPLACE_EXISTING)) {
++        ret = 0;
++    } else {
++        win32_set_errno();
++        ret = -1;
++    }
++    g_free(old_full);
++    g_free(new_full);
++    return ret;
++}
++
++static int local_renameat(FsContext *ctx, V9fsPath *olddir,
++                          const char *old_name, V9fsPath *newdir,
++                          const char *new_name)
++{
++    char *old_full = win32_full_path_name(ctx, olddir->data, old_name);
++    char *new_full = win32_full_path_name(ctx, newdir->data, new_name);
++    int ret;
++
++    if (win32_MoveFileEx(old_full, new_full, MOVEFILE_REPLACE_EXISTING)) {
++        ret = 0;
++
++        /* If macos_compat, also rename sidecars (use converted names) */
++        if (ctx->export_flags & V9FS_SM_MACOS_COMPAT) {
++            char *old_dir = g_path_get_dirname(old_full);
++            char *new_dir = g_path_get_dirname(new_full);
++            char *old_base = g_path_get_basename(old_full);
++            char *new_base = g_path_get_basename(new_full);
++            normalize_path(old_dir);
++            normalize_path(new_dir);
++            macos_rename_sidecars(old_dir, old_base, new_dir, new_base);
++            g_free(old_base);
++            g_free(new_base);
++            g_free(old_dir);
++            g_free(new_dir);
++        }
++    } else {
++        win32_set_errno();
++        ret = -1;
++    }
++    g_free(old_full);
++    g_free(new_full);
++    return ret;
++}
++
++static int local_unlinkat(FsContext *ctx, V9fsPath *dir,
++                          const char *name, int flags)
++{
++    char *full = win32_full_path_name(ctx, dir->data, name);
++    int ret;
++
++    if (flags & P9_DOTL_AT_REMOVEDIR) {
++        /*
++         * When macos_compat is enabled, directories may contain hidden
++         * sidecar files/dirs that the guest doesn't know about (e.g.
++         * ._Icon\r for custom folder icons).  Clean these up before
++         * rmdir, otherwise Windows will fail with ENOTEMPTY.
++         * Also remove the directory's own sidecar in the parent.
++         */
++        if (ctx->export_flags & V9FS_SM_MACOS_COMPAT) {
++            /*
++             * Remove sidecar directories (.finf, .rsrc) inside the
++             * directory being deleted.  These are created transparently
++             * by the macos_compat layer to store Finder info and resource
++             * forks.  The guest doesn't see them (they're filtered from
++             * readdir) so it can't delete them, but they prevent rmdir
++             * from succeeding on Windows.
++             *
++             * Each sidecar dir may itself contain leftover entries, so
++             * we do a shallow recursive clean: delete all files inside
++             * each sidecar dir, then rmdir the sidecar dir itself.
++             */
++            wchar_t *wfull = win32_wide_path(full);
++            if (wfull) {
++                _WDIR *d = _wopendir(wfull);
++                if (d) {
++                    struct _wdirent *went;
++                    while ((went = _wreaddir(d)) != NULL) {
++                        char child_utf8[256];
++                        WideCharToMultiByte(CP_UTF8, 0, went->d_name, -1,
++                                            child_utf8, sizeof(child_utf8),
++                                            NULL, NULL);
++                        if (!macos_is_sidecar_dir(child_utf8)) {
++                            continue;
++                        }
++                        /* This is a .finf or .rsrc dir — clean it out */
++                        wchar_t subdir[MAX_PATH + 1];
++                        _snwprintf(subdir, MAX_PATH, L"%s\\%s",
++                                   wfull, went->d_name);
++                        subdir[MAX_PATH] = L'\0';
++                        _WDIR *sd = _wopendir(subdir);
++                        if (sd) {
++                            struct _wdirent *se;
++                            while ((se = _wreaddir(sd)) != NULL) {
++                                if (se->d_name[0] == L'.' &&
++                                    (se->d_name[1] == L'\0' ||
++                                     (se->d_name[1] == L'.' &&
++                                      se->d_name[2] == L'\0'))) {
++                                    continue;
++                                }
++                                wchar_t child[MAX_PATH + 1];
++                                _snwprintf(child, MAX_PATH, L"%s\\%s",
++                                           subdir, se->d_name);
++                                child[MAX_PATH] = L'\0';
++                                SetFileAttributesW(child,
++                                    FILE_ATTRIBUTE_NORMAL);
++                                _wunlink(child);
++                            }
++                            _wclosedir(sd);
++                        }
++                        _wrmdir(subdir);
++                    }
++                    _wclosedir(d);
++                }
++                g_free(wfull);
++            }
++
++            /* Remove the directory's own sidecar in the parent */
++            char *dirpath = g_path_get_dirname(full);
++            char *base = g_path_get_basename(full);
++            normalize_path(dirpath);
++            macos_remove_sidecars(dirpath, base);
++            g_free(base);
++            g_free(dirpath);
++        }
++        ret = win32_rmdir(full) == 0 ? 0 : -1;
++    } else {
++        /* If macos_compat, remove sidecars first (use converted name) */
++        if (ctx->export_flags & V9FS_SM_MACOS_COMPAT) {
++            char *dirpath = g_path_get_dirname(full);
++            char *base = g_path_get_basename(full);
++            normalize_path(dirpath);
++            macos_remove_sidecars(dirpath, base);
++            g_free(base);
++            g_free(dirpath);
++        }
++        ret = win32_unlink(full) == 0 ? 0 : -1;
++    }
++    g_free(full);
++
++    if (ret < 0) {
++        /* Convert Windows errno to what the guest expects */
++        DWORD err = GetLastError();
++        if (err == ERROR_DIR_NOT_EMPTY) {
++            errno = ENOTEMPTY;
++        }
++        ret = -1;
++    }
++    return ret;
++}
++
++static bool local_has_valid_file_handle(int fid_type, V9fsFidOpenState *fs)
++{
++    return
++        (fid_type == P9_FID_FILE && fs->fd != -1) ||
++        (fid_type == P9_FID_DIR && fs->dir.stream != NULL);
++}
++
++/* ================================================================
++ * Export the FileOperations table
++ * ================================================================ */
++
++FileOperations local_ops = {
++    .parse_opts = local_parse_opts,
++    .init  = local_init,
++    .cleanup = local_cleanup,
++    .lstat = local_lstat,
++    .readlink = local_readlink,
++    .close = local_close,
++    .closedir = local_closedir,
++    .open = local_open,
++    .opendir = local_opendir,
++    .rewinddir = local_rewinddir,
++    .telldir = local_telldir,
++    .readdir = local_readdir,
++    .seekdir = local_seekdir,
++    .preadv = local_preadv,
++    .pwritev = local_pwritev,
++    .chmod = local_chmod,
++    .mknod = local_mknod,
++    .mkdir = local_mkdir,
++    .fstat = local_fstat,
++    .open2 = local_open2,
++    .symlink = local_symlink,
++    .link = local_link,
++    .truncate = local_truncate,
++    .rename = local_rename,
++    .chown = local_chown,
++    .utimensat = local_utimensat,
++    .remove = local_remove,
++    .fsync = local_fsync,
++    .statfs = local_statfs,
++    .lgetxattr = local_lgetxattr,
++    .llistxattr = local_llistxattr,
++    .lsetxattr = local_lsetxattr,
++    .lremovexattr = local_lremovexattr,
++    .name_to_path = local_name_to_path,
++    .renameat  = local_renameat,
++    .unlinkat = local_unlinkat,
++    .has_valid_file_handle = local_has_valid_file_handle,
++    .ftruncate = local_ftruncate,
++    .futimens = local_futimens,
++};
++
++#endif /* _WIN32 */
+diff --git a/hw/9pfs/9p-local.c b/hw/9pfs/9p-local.c
+index aa48306..b177113 100644
+--- a/hw/9pfs/9p-local.c
++++ b/hw/9pfs/9p-local.c
+@@ -20,6 +20,7 @@
+ #include "9p-local.h"
+ #include "9p-xattr.h"
+ #include "9p-util.h"
++#include "9p-macos-compat.h"
+ #include "fsdev/qemu-fsdev.h"   /* local_ops */
+ #include <arpa/inet.h>
+ #include <pwd.h>
+@@ -556,6 +557,12 @@ static bool local_is_mapped_file_metadata(FsContext *fs_ctx, const char *name)
+         !strcmp(name, VIRTFS_META_DIR) || !strcmp(name, VIRTFS_META_ROOT_FILE);
+ }
+ 
++static bool local_is_macos_hidden(FsContext *fs_ctx, const char *name)
++{
++    return (fs_ctx->export_flags & V9FS_SM_MACOS_COMPAT) &&
++           macos_is_sidecar_dir(name);
++}
++
+ static struct dirent *local_readdir(FsContext *ctx, V9fsFidOpenState *fs)
+ {
+     struct dirent *entry;
+@@ -585,6 +592,11 @@ again:
+         entry->d_type = DT_UNKNOWN;
+     }
+ 
++    /* Hide .finf and .rsrc sidecar directories from Mac OS guest */
++    if (local_is_macos_hidden(ctx, entry->d_name)) {
++        goto again;
++    }
++
+     return entry;
+ }
+ 
+@@ -775,8 +787,11 @@ static int local_fid_fd(int fid_type, V9fsFidOpenState *fs)
+ {
+     if (fid_type == P9_FID_DIR) {
+         return dirfd(fs->dir.stream);
+-    } else {
++    } else if (fid_type == P9_FID_FILE) {
+         return fs->fd;
++    } else {
++        errno = EBADF;
++        return -1;
+     }
+ }
+ 
+@@ -1154,6 +1169,19 @@ static int local_unlinkat_common(FsContext *ctx, int dirfd, const char *name,
+         }
+     }
+ 
++    /* Sidecars (.finf/<n>, .rsrc/<n>) go with the file. */
++    if (ctx->export_flags & V9FS_SM_MACOS_COMPAT) {
++        if (macos_is_sidecar_dir(name)) {
++            errno = EINVAL;
++            return -1;
++        }
++        ret = qemu_unlinkat(dirfd, name, flags);
++        if (ret == 0) {
++            macos_remove_sidecars(dirfd, name);
++        }
++        return ret;
++    }
++
+     return qemu_unlinkat(dirfd, name, flags);
+ }
+ 
+@@ -1213,36 +1241,171 @@ static int local_statfs(FsContext *s, V9fsPath *fs_path, struct statfs *stbuf)
+     return ret;
+ }
+ 
++static bool local_is_macos_xattr(FsContext *ctx, const char *name)
++{
++    return (ctx->export_flags & V9FS_SM_MACOS_COMPAT) &&
++           macos_is_apple_xattr(name);
++}
++
++/* Opens the parent of @path; *fname receives the last path element. */
++static int local_macos_parent(FsContext *ctx, const char *path, char **fname)
++{
++    g_autofree char *dirpath = g_path_get_dirname(path);
++    int dirfd = local_opendir_nofollow(ctx, dirpath);
++
++    if (dirfd != -1) {
++        *fname = g_path_get_basename(path);
++    }
++    return dirfd;
++}
++
++/* The compat layer returns -errno; callers expect -1 with errno set. */
++static ssize_t local_macos_ret(ssize_t ret)
++{
++    if (ret < 0) {
++        errno = -ret;
++        return -1;
++    }
++    return ret;
++}
++
+ static ssize_t local_lgetxattr(FsContext *ctx, V9fsPath *fs_path,
+                                const char *name, void *value, size_t size)
+ {
+     char *path = fs_path->data;
++    g_autofree char *fname = NULL;
++    struct stat stbuf;
++    ssize_t ret;
++    int dirfd;
++
++    if (!local_is_macos_xattr(ctx, name)) {
++        return v9fs_get_xattr(ctx, path, name, value, size);
++    }
+ 
+-    return v9fs_get_xattr(ctx, path, name, value, size);
++    dirfd = local_macos_parent(ctx, path, &fname);
++    if (dirfd == -1) {
++        return -1;
++    }
++    if (macos_is_finderinfo_xattr(name)) {
++        bool is_dir = qemu_fstatat(dirfd, fname, &stbuf,
++                                   AT_SYMLINK_NOFOLLOW) == 0 &&
++                      S_ISDIR(stbuf.st_mode);
++        ret = macos_get_finderinfo(dirfd, fname, is_dir, value, size);
++    } else {
++        ret = macos_get_resourcefork(dirfd, fname, value, size, 0);
++        if (ret == 0) {
++            ret = -ENODATA;
++        }
++    }
++    close_preserve_errno(dirfd);
++    return local_macos_ret(ret);
+ }
+ 
++/*
++ * Host xattr names minus the Apple ones, followed by the Apple names the
++ * guest uses (FinderInfo always, ResourceFork only if present).
++ */
+ static ssize_t local_llistxattr(FsContext *ctx, V9fsPath *fs_path,
+                                 void *value, size_t size)
+ {
++    static const char fi_name[] = "com.apple.FinderInfo";
++    static const char rf_name[] = "com.apple.ResourceFork";
+     char *path = fs_path->data;
++    g_autofree char *fname = NULL;
++    g_autofree char *host = NULL;
++    g_autoptr(GByteArray) out = NULL;
++    ssize_t hlen, off;
++    int dirfd;
+ 
+-    return v9fs_list_xattr(ctx, path, value, size);
++    if (!(ctx->export_flags & V9FS_SM_MACOS_COMPAT)) {
++        return v9fs_list_xattr(ctx, path, value, size);
++    }
++
++    hlen = v9fs_list_xattr(ctx, path, NULL, 0);
++    if (hlen > 0) {
++        host = g_malloc(hlen);
++        hlen = v9fs_list_xattr(ctx, path, host, hlen);
++    }
++    if (hlen < 0) {
++        if (errno != ENOTSUP && errno != ENODATA) {
++            return -1;
++        }
++        hlen = 0;
++    }
++
++    out = g_byte_array_new();
++    for (off = 0; off < hlen; off += strlen(host + off) + 1) {
++        if (!macos_is_apple_xattr(host + off)) {
++            g_byte_array_append(out, (guint8 *)host + off,
++                                strlen(host + off) + 1);
++        }
++    }
++    g_byte_array_append(out, (const guint8 *)fi_name, sizeof(fi_name));
++
++    dirfd = local_macos_parent(ctx, path, &fname);
++    if (dirfd != -1) {
++        if (macos_resourcefork_size(dirfd, fname) > 0) {
++            g_byte_array_append(out, (const guint8 *)rf_name,
++                                sizeof(rf_name));
++        }
++        close_preserve_errno(dirfd);
++    }
++
++    if (!value) {
++        return out->len;
++    }
++    if (size < out->len) {
++        errno = ERANGE;
++        return -1;
++    }
++    memcpy(value, out->data, out->len);
++    return out->len;
+ }
+ 
+ static int local_lsetxattr(FsContext *ctx, V9fsPath *fs_path, const char *name,
+                            void *value, size_t size, int flags)
+ {
+     char *path = fs_path->data;
++    g_autofree char *fname = NULL;
++    ssize_t ret;
++    int dirfd;
+ 
+-    return v9fs_set_xattr(ctx, path, name, value, size, flags);
++    if (!local_is_macos_xattr(ctx, name)) {
++        return v9fs_set_xattr(ctx, path, name, value, size, flags);
++    }
++
++    dirfd = local_macos_parent(ctx, path, &fname);
++    if (dirfd == -1) {
++        return -1;
++    }
++    if (macos_is_finderinfo_xattr(name)) {
++        ret = macos_set_finderinfo(dirfd, fname, value, size);
++    } else {
++        ret = macos_set_resourcefork(dirfd, fname, value, size, 0);
++    }
++    close_preserve_errno(dirfd);
++    return local_macos_ret(ret) < 0 ? -1 : 0;
+ }
+ 
+ static int local_lremovexattr(FsContext *ctx, V9fsPath *fs_path,
+                               const char *name)
+ {
+     char *path = fs_path->data;
++    g_autofree char *fname = NULL;
++    int dirfd;
+ 
+-    return v9fs_remove_xattr(ctx, path, name);
++    if (!local_is_macos_xattr(ctx, name)) {
++        return v9fs_remove_xattr(ctx, path, name);
++    }
++
++    dirfd = local_macos_parent(ctx, path, &fname);
++    if (dirfd == -1) {
++        return -1;
++    }
++    macos_remove_apple_xattr(dirfd, fname,
++                             macos_is_resourcefork_xattr(name));
++    close_preserve_errno(dirfd);
++    return 0;
+ }
+ 
+ static int local_name_to_path(FsContext *ctx, V9fsPath *dir_path,
+@@ -1254,6 +1417,12 @@ static int local_name_to_path(FsContext *ctx, V9fsPath *dir_path,
+         return -1;
+     }
+ 
++    /* macOS compat: reject attempts to walk into sidecar directories */
++    if (local_is_macos_hidden(ctx, name)) {
++        errno = EINVAL;
++        return -1;
++    }
++
+     if (dir_path) {
+         if (!strcmp(name, ".")) {
+             /* "." relative to "foo/bar" is "foo/bar" */
+@@ -1308,6 +1477,13 @@ static int local_renameat(FsContext *ctx, V9fsPath *olddir,
+         return -1;
+     }
+ 
++    /* macOS compat: block renaming sidecar dirs, rename sidecars with file */
++    if ((ctx->export_flags & V9FS_SM_MACOS_COMPAT) &&
++        (macos_is_sidecar_dir(old_name) || macos_is_sidecar_dir(new_name))) {
++        errno = EINVAL;
++        return -1;
++    }
++
+     odirfd = local_opendir_nofollow(ctx, olddir->data);
+     if (odirfd == -1) {
+         return -1;
+@@ -1324,6 +1500,11 @@ static int local_renameat(FsContext *ctx, V9fsPath *olddir,
+         goto out;
+     }
+ 
++    /* macOS compat: also rename associated sidecar files */
++    if (ctx->export_flags & V9FS_SM_MACOS_COMPAT) {
++        macos_rename_sidecars(odirfd, old_name, ndirfd, new_name);
++    }
++
+     if (ctx->export_flags & V9FS_SM_MAPPED_FILE) {
+         int omap_dirfd, nmap_dirfd;
+ 
+@@ -1404,6 +1585,12 @@ static int local_unlinkat(FsContext *ctx, V9fsPath *dir,
+         return -1;
+     }
+ 
++    /* macOS compat: don't allow guest to delete sidecar directories */
++    if (local_is_macos_hidden(ctx, name)) {
++        errno = EINVAL;
++        return -1;
++    }
++
+     dirfd = local_opendir_nofollow(ctx, dir->data);
+     if (dirfd == -1) {
+         return -1;
+@@ -1495,6 +1682,12 @@ static int local_init(FsContext *ctx, Error **errp)
+     ctx->export_flags |= V9FS_PATHNAME_FSCONTEXT;
+ 
+     ctx->private = data;
++
++    if (ctx->export_flags & V9FS_SM_MACOS_COMPAT) {
++        info_report("9pfs: macOS compatibility mode enabled for '%s'",
++                    ctx->fs_root);
++    }
++
+     return 0;
+ 
+ err:
+@@ -1527,6 +1720,15 @@ static int local_parse_opts(QemuOpts *opts, FsDriverEntry *fse, Error **errp)
+     const char *path = qemu_opt_get(opts, "path");
+     const char *multidevs = qemu_opt_get(opts, "multidevs");
+ 
++    uint64_t val = qemu_opt_get_number(opts, "max_xattr",
++                                       V9FS_MAX_XATTR_DEFAULT);
++    if (val > UINT32_MAX) {
++        error_setg(errp, "max_xattr value '%s' too large",
++                   qemu_opt_get(opts, "max_xattr"));
++        return -1;
++    }
++    fse->max_xattr = val;
++
+     if (!sec_model) {
+         error_setg(errp, "security_model property not set");
+         error_append_security_model_hint(errp);
+@@ -1548,6 +1750,17 @@ static int local_parse_opts(QemuOpts *opts, FsDriverEntry *fse, Error **errp)
+         return -1;
+     }
+ 
++    /*
++     * macOS compatibility mode: handle FinderInfo, resource forks,
++     * type/creator codes, and hide sidecar directories from the guest.
++     */
++    if (qemu_opt_get_bool(opts, "macos_compat", false)) {
++        fse->export_flags |= V9FS_SM_MACOS_COMPAT;
++        if (!sec_model || strcmp(sec_model, "none") != 0) {
++            warn_report("macos_compat works best with security_model=none");
++        }
++    }
++
+     if (multidevs) {
+         if (!strcmp(multidevs, "remap")) {
+             fse->export_flags &= ~V9FS_FORBID_MULTIDEVS;
+diff --git a/hw/9pfs/9p-macos-compat.c b/hw/9pfs/9p-macos-compat.c
+new file mode 100644
+index 0000000..eadc120
+--- /dev/null
++++ b/hw/9pfs/9p-macos-compat.c
+@@ -0,0 +1,1477 @@
++/*
++ * 9p-macos-compat.c - Mac OS 9 compatibility layer for QEMU 9pfs
++ *
++ * Provides transparent Mac OS metadata handling on host filesystems.
++ * Supports Linux (xattrs), macOS (native xattrs), and Windows (NTFS ADS).
++ *
++ * Extension-to-type/creator table derived from Basilisk II (Christian Bauer,
++ * GNU GPL v2). See extfs_windows.cpp in the Basilisk II source tree.
++ *
++ * Copyright (c) 2025
++ * License: GNU GPL v2 or later
++ */
++
++#include "qemu/osdep.h"
++#include "9p-macos-compat.h"
++
++#include <string.h>
++#include <errno.h>
++
++#ifdef _WIN32
++#include <windows.h>
++#include <io.h>
++#include <direct.h>
++#include <sys/stat.h>
++#else
++#include <fcntl.h>
++#include <unistd.h>
++#include <sys/stat.h>
++#include <sys/xattr.h>
++#endif
++
++/*
++ * =========================================================================
++ *  Extension-to-Type/Creator mapping table
++ *
++ *  Derived from Basilisk II's e2t_translation[] in extfs_windows.cpp.
++ *  All FourCC values are stored big-endian (network byte order).
++ * =========================================================================
++ */
++
++#ifndef _WIN32
++#ifndef O_PATH
++#define O_PATH 010000000
++#endif
++#endif
++
++#define F(a, b, c, d) MAC_FOURCC(a, b, c, d)
++
++const MacExtMapping mac_ext_table[] = {
++    /* Archives / compression */
++    { ".Z",     F('Z','I','V','M'), F('L','Z','I','V') },
++    { ".gz",    F('G','z','i','p'), F('G','z','i','p') },
++    { ".hqx",   F('T','E','X','T'), F('S','I','T','x') },
++    { ".bin",   F('T','E','X','T'), F('S','I','T','x') },
++    { ".sit",   F('S','I','T','!'), F('S','I','T','x') },
++    { ".tar",   F('T','A','R','F'), F('T','A','R',' ') },
++    { ".uu",    F('T','E','X','T'), F('S','I','T','x') },
++    { ".uue",   F('T','E','X','T'), F('S','I','T','x') },
++    { ".zip",   F('Z','I','P',' '), F('Z','I','P',' ') },
++
++    /* Documents */
++    { ".pdf",   F('P','D','F',' '), F('C','A','R','O') },
++    { ".ps",    F('T','E','X','T'), F('t','t','x','t') },
++    { ".htm",   F('T','E','X','T'), F('M','O','S','S') },
++    { ".html",  F('T','E','X','T'), F('M','O','S','S') },
++    { ".txt",   F('T','E','X','T'), F('t','t','x','t') },
++    { ".rtf",   F('T','E','X','T'), F('M','S','W','D') },
++
++    /* Source code */
++    { ".c",     F('T','E','X','T'), F('R','*','c','h') },
++    { ".C",     F('T','E','X','T'), F('R','*','c','h') },
++    { ".cc",    F('T','E','X','T'), F('R','*','c','h') },
++    { ".cpp",   F('T','E','X','T'), F('R','*','c','h') },
++    { ".cxx",   F('T','E','X','T'), F('R','*','c','h') },
++    { ".h",     F('T','E','X','T'), F('R','*','c','h') },
++    { ".hh",    F('T','E','X','T'), F('R','*','c','h') },
++    { ".hpp",   F('T','E','X','T'), F('R','*','c','h') },
++    { ".hxx",   F('T','E','X','T'), F('R','*','c','h') },
++    { ".s",     F('T','E','X','T'), F('R','*','c','h') },
++    { ".S",     F('T','E','X','T'), F('R','*','c','h') },
++    { ".asm",   F('T','E','X','T'), F('R','*','c','h') },
++    { ".p",     F('T','E','X','T'), F('R','*','c','h') },
++    { ".pas",   F('T','E','X','T'), F('R','*','c','h') },
++    { ".java",  F('T','E','X','T'), F('R','*','c','h') },
++    { ".py",    F('T','E','X','T'), F('R','*','c','h') },
++    { ".pl",    F('T','E','X','T'), F('R','*','c','h') },
++    { ".rb",    F('T','E','X','T'), F('R','*','c','h') },
++    { ".sh",    F('T','E','X','T'), F('R','*','c','h') },
++    { ".r",     F('T','E','X','T'), F('R','*','c','h') },
++
++    /* Config/data */
++    { ".xml",   F('T','E','X','T'), F('R','*','c','h') },
++    { ".json",  F('T','E','X','T'), F('R','*','c','h') },
++    { ".csv",   F('T','E','X','T'), F('R','*','c','h') },
++    { ".cfg",   F('T','E','X','T'), F('t','t','x','t') },
++    { ".ini",   F('T','E','X','T'), F('t','t','x','t') },
++    { ".log",   F('T','E','X','T'), F('t','t','x','t') },
++
++    /* Images */
++    { ".jpg",   F('J','P','E','G'), F('o','g','l','e') },
++    { ".jpeg",  F('J','P','E','G'), F('o','g','l','e') },
++    { ".gif",   F('G','I','F','f'), F('o','g','l','e') },
++    { ".png",   F('P','N','G','f'), F('o','g','l','e') },
++    { ".tif",   F('T','I','F','F'), F('o','g','l','e') },
++    { ".tiff",  F('T','I','F','F'), F('o','g','l','e') },
++    { ".bmp",   F('B','M','P','f'), F('o','g','l','e') },
++    { ".psd",   F('8','B','P','S'), F('8','B','I','M') },
++
++    /* Audio */
++    { ".wav",   F('W','A','V','E'), F('T','V','O','D') },
++    { ".aif",   F('A','I','F','F'), F('T','V','O','D') },
++    { ".aiff",  F('A','I','F','F'), F('T','V','O','D') },
++    { ".mp3",   F('M','P','G','3'), F('T','V','O','D') },
++
++    /* Video */
++    { ".mov",   F('M','o','o','V'), F('T','V','O','D') },
++    { ".mpg",   F('M','P','E','G'), F('T','V','O','D') },
++    { ".mpeg",  F('M','P','E','G'), F('T','V','O','D') },
++    { ".avi",   F('V','f','W',' '), F('T','V','O','D') },
++};
++
++const size_t mac_ext_table_size =
++    sizeof(mac_ext_table) / sizeof(mac_ext_table[0]);
++
++#undef F
++
++/*
++ * =========================================================================
++ *  Shared helpers (platform-independent)
++ * =========================================================================
++ */
++
++/*
++ * Case-insensitive extension match.
++ * Returns true if @name ends with @ext (case-insensitive).
++ */
++static bool ext_match(const char *name, const char *ext)
++{
++    size_t nlen = strlen(name);
++    size_t elen = strlen(ext);
++
++    if (nlen < elen) {
++        return false;
++    }
++    return strcasecmp(name + nlen - elen, ext) == 0;
++}
++
++/*
++ * Look up type/creator by file extension.
++ * Returns pointer to matching table entry, or NULL if no match.
++ */
++static const MacExtMapping *lookup_ext(const char *name)
++{
++    size_t i;
++
++    for (i = 0; i < mac_ext_table_size; i++) {
++        if (ext_match(name, mac_ext_table[i].ext)) {
++            return &mac_ext_table[i];
++        }
++    }
++    return NULL;
++}
++
++/*
++ * Synthesize a default FinderInfo block.
++ * Sets kHasBeenInited flag, location = -1 (no position).
++ * For files, fills type/creator from extension table if possible.
++ */
++static void synth_finderinfo(const char *name, bool is_dir, uint8_t *buf)
++{
++    memset(buf, 0, FINDERINFO_SIZE);
++
++    /* Set default Finder flags: kHasBeenInited */
++    mac_put_be16(buf + FINFO_FDFLAGS_OFF, FINDER_FLAG_HAS_BEEN_INITED);
++
++    /* Set fdLocation to (0xFFFF, 0xFFFF) = "no position" */
++    mac_put_be32(buf + FINFO_FDLOCATION_OFF, 0xFFFFFFFF);
++
++    if (!is_dir) {
++        const MacExtMapping *m = lookup_ext(name);
++        if (m) {
++            mac_put_be32(buf + FINFO_FDTYPE_OFF, m->type);
++            mac_put_be32(buf + FINFO_FDCREATOR_OFF, m->creator);
++        }
++        /* If no extension match, type/creator remain 0x00000000 which is
++         * valid — Finder will show a generic document icon. */
++    }
++}
++
++
++/*
++ * =========================================================================
++ *  Platform-specific internal helpers
++ * =========================================================================
++ */
++
++#ifdef _WIN32
++
++/*
++ * ===== WINDOWS: NTFS Alternate Data Streams =====
++ *
++ * On Windows/NTFS, xattr-like metadata is stored as ADS:
++ *   file.txt:com.apple.FinderInfo         → 32-byte FinderInfo
++ *   file.txt:com.apple.ResourceFork       → binary resource fork
++ *
++ * We also support Basilisk II sidecar dirs (.finf, .rsrc) as fallback,
++ * using standard Win32 file operations.
++ *
++ * Note: ADS names use the bare Apple names (no "user." prefix) since
++ * NTFS stream names are arbitrary strings, not namespaced like Linux xattrs.
++ * The "user." prefix is stripped when mapping from the 9P xattr name.
++ */
++
++/* ADS stream names (without the "user." prefix used on Linux) */
++#define ADS_FINDERINFO    "com.apple.FinderInfo"
++#define ADS_RESOURCEFORK  "com.apple.ResourceFork"
++
++/*
++ * =========================================================================
++ *  UTF-8 → UTF-16 wide-char helpers
++ *
++ *  All Win32 file operations must use the wide ("W") APIs so that UTF-8
++ *  encoded filenames (e.g. from Mac Roman conversion) are handled correctly.
++ *  The ANSI ("A") APIs interpret bytes using the system codepage
++ *  (typically Windows-1252), which silently corrupts multi-byte UTF-8.
++ * =========================================================================
++ */
++
++/*
++ * Convert a UTF-8 string to a newly allocated wide-char (UTF-16) string.
++ * The caller must g_free() the returned pointer.
++ * Returns NULL on failure.
++ */
++static wchar_t *utf8_to_wstr(const char *utf8)
++{
++    int wlen;
++    wchar_t *wstr;
++
++    if (!utf8) {
++        return NULL;
++    }
++
++    wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
++    if (wlen <= 0) {
++        return NULL;
++    }
++
++    wstr = g_new(wchar_t, wlen);
++    if (MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wstr, wlen) <= 0) {
++        g_free(wstr);
++        return NULL;
++    }
++
++    return wstr;
++}
++
++/*
++ * Wide-char wrappers around Win32 APIs.
++ * Each takes a UTF-8 path, converts to UTF-16, and calls the W variant.
++ */
++static HANDLE compat_CreateFile(const char *path, DWORD access,
++                                DWORD share, DWORD creation, DWORD flags)
++{
++    wchar_t *wpath = utf8_to_wstr(path);
++    HANDLE h;
++
++    if (!wpath) {
++        SetLastError(ERROR_INVALID_NAME);
++        return INVALID_HANDLE_VALUE;
++    }
++
++    h = CreateFileW(wpath, access, share, NULL, creation, flags, NULL);
++    g_free(wpath);
++    return h;
++}
++
++static BOOL compat_DeleteFile(const char *path)
++{
++    wchar_t *wpath = utf8_to_wstr(path);
++    BOOL ret;
++
++    if (!wpath) {
++        return FALSE;
++    }
++
++    ret = DeleteFileW(wpath);
++    g_free(wpath);
++    return ret;
++}
++
++static BOOL compat_CreateDirectory(const char *path)
++{
++    wchar_t *wpath = utf8_to_wstr(path);
++    BOOL ret;
++
++    if (!wpath) {
++        return FALSE;
++    }
++
++    ret = CreateDirectoryW(wpath, NULL);
++    g_free(wpath);
++    return ret;
++}
++
++static DWORD compat_GetFileAttributes(const char *path)
++{
++    wchar_t *wpath = utf8_to_wstr(path);
++    DWORD ret;
++
++    if (!wpath) {
++        return INVALID_FILE_ATTRIBUTES;
++    }
++
++    ret = GetFileAttributesW(wpath);
++    g_free(wpath);
++    return ret;
++}
++
++static BOOL compat_MoveFileEx(const char *old_path, const char *new_path,
++                              DWORD flags)
++{
++    wchar_t *wold = utf8_to_wstr(old_path);
++    wchar_t *wnew = utf8_to_wstr(new_path);
++    BOOL ret;
++
++    if (!wold || !wnew) {
++        g_free(wold);
++        g_free(wnew);
++        return FALSE;
++    }
++
++    ret = MoveFileExW(wold, wnew, flags);
++    g_free(wold);
++    g_free(wnew);
++    return ret;
++}
++
++/*
++ * Build a full path to a file's ADS.
++ * Given parent_path="C:\share\subdir", name="file.txt",
++ * stream="com.apple.FinderInfo", produces:
++ *   "C:\share\subdir\file.txt:com.apple.FinderInfo"
++ *
++ * Returns a g_malloc'd string, or NULL if allocation fails.
++ * The caller must g_free() the result.
++ */
++static char *build_ads_path(const char *parent_path, const char *name,
++                            const char *stream)
++{
++    return g_strdup_printf("%s/%s:%s", parent_path, name, stream);
++}
++
++/*
++ * Build a regular file path (no ADS).
++ * Returns a g_malloc'd string. Caller must g_free().
++ */
++static char *build_file_path(const char *parent_path, const char *name)
++{
++    return g_strdup_printf("%s/%s", parent_path, name);
++}
++
++/*
++ * Build a sidecar file path: parent_path/sidecar_dir/name
++ * Returns a g_malloc'd string. Caller must g_free().
++ */
++static char *build_sidecar_path(const char *parent_path,
++                                const char *sidecar_dir,
++                                const char *name)
++{
++    return g_strdup_printf("%s/%s/%s", parent_path, sidecar_dir, name);
++}
++
++/*
++ * Get the full filesystem path from a dirfd.
++ *
++ * On Windows, our "dirfd" is actually an opaque handle or a path index.
++ * QEMU's Windows 9pfs backend uses get_full_path_win32() internally.
++ * We replicate a simplified version: the caller passes the parent path
++ * directly through our API (see the _win32 public function signatures).
++ *
++ * For Windows, we change the internal API to accept (const char *dirpath)
++ * instead of (int dirfd). The public functions below handle the mapping.
++ */
++
++/*
++ * Read an NTFS ADS.
++ * Returns bytes read, or -1 on error (sets errno).
++ */
++static ssize_t ads_read(const char *parent_path, const char *name,
++                        const char *stream, void *buf, size_t bufsz)
++{
++    g_autofree char *ads_path = build_ads_path(parent_path, name, stream);
++    HANDLE h;
++    DWORD bytes_read = 0;
++
++    h = compat_CreateFile(ads_path, GENERIC_READ, FILE_SHARE_READ,
++                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
++    if (h == INVALID_HANDLE_VALUE) {
++        DWORD err = GetLastError();
++        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
++            errno = ENODATA;
++        } else {
++            errno = EIO;
++        }
++        return -1;
++    }
++
++    if (!ReadFile(h, buf, (DWORD)bufsz, &bytes_read, NULL)) {
++        CloseHandle(h);
++        errno = EIO;
++        return -1;
++    }
++
++    CloseHandle(h);
++    return (ssize_t)bytes_read;
++}
++
++/*
++ * Write an NTFS ADS.
++ * Returns 0 on success, -1 on error (sets errno).
++ */
++static int ads_write(const char *parent_path, const char *name,
++                     const char *stream, const void *buf, size_t size)
++{
++    g_autofree char *ads_path = build_ads_path(parent_path, name, stream);
++    HANDLE h;
++    DWORD bytes_written = 0;
++
++    h = compat_CreateFile(ads_path, GENERIC_WRITE, 0,
++                          CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL);
++    if (h == INVALID_HANDLE_VALUE) {
++        errno = EIO;
++        return -1;
++    }
++
++    if (size > 0) {
++        if (!WriteFile(h, buf, (DWORD)size, &bytes_written, NULL) ||
++            bytes_written != (DWORD)size) {
++            CloseHandle(h);
++            errno = EIO;
++            return -1;
++        }
++    }
++
++    CloseHandle(h);
++    return 0;
++}
++
++/*
++ * Delete an NTFS ADS by opening it and calling DeleteFile.
++ * Ignores "not found" errors.
++ */
++static void ads_delete(const char *parent_path, const char *name,
++                       const char *stream)
++{
++    g_autofree char *ads_path = build_ads_path(parent_path, name, stream);
++    compat_DeleteFile(ads_path); /* ignore errors */
++}
++
++/*
++ * Get the size of an ADS.
++ * Returns size >= 0, or -1 if the stream doesn't exist.
++ */
++static ssize_t ads_size(const char *parent_path, const char *name,
++                        const char *stream)
++{
++    g_autofree char *ads_path = build_ads_path(parent_path, name, stream);
++    HANDLE h;
++    LARGE_INTEGER size;
++
++    h = compat_CreateFile(ads_path, GENERIC_READ, FILE_SHARE_READ,
++                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
++    if (h == INVALID_HANDLE_VALUE) {
++        return -1;
++    }
++
++    if (!GetFileSizeEx(h, &size)) {
++        CloseHandle(h);
++        return -1;
++    }
++
++    CloseHandle(h);
++    return (ssize_t)size.QuadPart;
++}
++
++/*
++ * Sidecar helpers for Windows using standard Win32 API.
++ */
++
++static ssize_t sidecar_read_win32(const char *parent_path,
++                                  const char *sidecar_dir,
++                                  const char *name,
++                                  void *buf, size_t bufsz, off_t offset)
++{
++    g_autofree char *path = build_sidecar_path(parent_path, sidecar_dir, name);
++    HANDLE h;
++    DWORD bytes_read = 0;
++    LARGE_INTEGER li;
++
++    h = compat_CreateFile(path, GENERIC_READ, FILE_SHARE_READ,
++                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
++    if (h == INVALID_HANDLE_VALUE) {
++        return -1;
++    }
++
++    if (offset > 0) {
++        li.QuadPart = offset;
++        if (!SetFilePointerEx(h, li, NULL, FILE_BEGIN)) {
++            CloseHandle(h);
++            return -1;
++        }
++    }
++
++    if (!ReadFile(h, buf, (DWORD)bufsz, &bytes_read, NULL)) {
++        CloseHandle(h);
++        return -1;
++    }
++
++    CloseHandle(h);
++    return (ssize_t)bytes_read;
++}
++
++static ssize_t sidecar_write_win32(const char *parent_path,
++                                   const char *sidecar_dir,
++                                   const char *name,
++                                   const void *buf, size_t size,
++                                   off_t offset, bool truncate)
++{
++    g_autofree char *dirpath = build_file_path(parent_path, sidecar_dir);
++    g_autofree char *path = build_sidecar_path(parent_path, sidecar_dir, name);
++    HANDLE h;
++    DWORD bytes_written = 0;
++    LARGE_INTEGER li;
++    DWORD create_flag;
++
++    /* Ensure sidecar directory exists */
++    compat_CreateDirectory(dirpath); /* ignore EEXIST */
++
++    create_flag = truncate ? CREATE_ALWAYS : OPEN_ALWAYS;
++    h = compat_CreateFile(path, GENERIC_WRITE, 0,
++                          create_flag, FILE_ATTRIBUTE_NORMAL);
++    if (h == INVALID_HANDLE_VALUE) {
++        return -1;
++    }
++
++    if (offset > 0) {
++        li.QuadPart = offset;
++        if (!SetFilePointerEx(h, li, NULL, FILE_BEGIN)) {
++            CloseHandle(h);
++            return -1;
++        }
++    }
++
++    if (size > 0) {
++        if (!WriteFile(h, buf, (DWORD)size, &bytes_written, NULL)) {
++            CloseHandle(h);
++            return -1;
++        }
++    }
++
++    CloseHandle(h);
++    return (ssize_t)bytes_written;
++}
++
++static void sidecar_unlink_win32(const char *parent_path,
++                                 const char *sidecar_dir,
++                                 const char *name)
++{
++    g_autofree char *path = build_sidecar_path(parent_path, sidecar_dir, name);
++    compat_DeleteFile(path); /* ignore errors */
++}
++
++static void sidecar_rename_win32(const char *old_parent, const char *oldname,
++                                 const char *new_parent, const char *newname,
++                                 const char *sidecar_dir)
++{
++    g_autofree char *old_path =
++        build_sidecar_path(old_parent, sidecar_dir, oldname);
++    g_autofree char *new_dirpath = build_file_path(new_parent, sidecar_dir);
++    g_autofree char *new_path =
++        build_sidecar_path(new_parent, sidecar_dir, newname);
++
++    /* Check that source exists */
++    if (compat_GetFileAttributes(old_path) == INVALID_FILE_ATTRIBUTES) {
++        return;
++    }
++
++    /* Ensure target sidecar dir exists */
++    compat_CreateDirectory(new_dirpath);
++
++    /* MOVEFILE_REPLACE_EXISTING handles overwrites */
++    compat_MoveFileEx(old_path, new_path, MOVEFILE_REPLACE_EXISTING);
++}
++
++static ssize_t sidecar_size_win32(const char *parent_path,
++                                  const char *sidecar_dir,
++                                  const char *name)
++{
++    g_autofree char *path = build_sidecar_path(parent_path, sidecar_dir, name);
++    HANDLE h;
++    LARGE_INTEGER size;
++
++    h = compat_CreateFile(path, GENERIC_READ, FILE_SHARE_READ,
++                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
++    if (h == INVALID_HANDLE_VALUE) {
++        return -1;
++    }
++
++    if (!GetFileSizeEx(h, &size)) {
++        CloseHandle(h);
++        return -1;
++    }
++
++    CloseHandle(h);
++    return (ssize_t)size.QuadPart;
++}
++
++
++#else /* !_WIN32  ===== POSIX / Linux / macOS ===== */
++
++/*
++ * Open a sidecar directory entry.
++ * Given @dirfd (parent of the actual file) and @name (the filename),
++ * open <dirfd>/<sidecar_dir>/<name> with @flags.
++ *
++ * Returns fd on success, -1 on failure (errno set).
++ */
++static int open_sidecar(int dirfd, const char *sidecar_dir,
++                        const char *name, int flags, mode_t mode)
++{
++    int scdir_fd, fd;
++
++    scdir_fd = openat(dirfd, sidecar_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
++    if (scdir_fd < 0) {
++        return -1;
++    }
++
++    fd = openat(scdir_fd, name, flags | O_NOFOLLOW, mode);
++    close(scdir_fd);
++    return fd;
++}
++
++/*
++ * Ensure a sidecar directory exists, then open/create the sidecar file.
++ * Creates the sidecar directory if needed.
++ */
++static int open_sidecar_create(int dirfd, const char *sidecar_dir,
++                               const char *name, int flags, mode_t mode)
++{
++    int scdir_fd, fd, ret;
++
++    /* Create the sidecar directory if it doesn't exist */
++    ret = mkdirat(dirfd, sidecar_dir, 0755);
++    if (ret < 0 && errno != EEXIST) {
++        return -1;
++    }
++
++    scdir_fd = openat(dirfd, sidecar_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
++    if (scdir_fd < 0) {
++        return -1;
++    }
++
++    fd = openat(scdir_fd, name, flags | O_NOFOLLOW, mode);
++    close(scdir_fd);
++    return fd;
++}
++
++/*
++ * Try to get an xattr via fgetxattr on a file opened relative to dirfd.
++ * Returns xattr size on success, -1 on error (errno set).
++ */
++static ssize_t getxattr_at(int dirfd, const char *name,
++                           const char *xattr_name,
++                           void *value, size_t size)
++{
++    int fd;
++    ssize_t ret;
++
++    fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW);
++    if (fd < 0) {
++#ifdef __linux__
++        /* Try O_PATH for special files or permission issues */
++        char proc_path[64];
++        fd = openat(dirfd, name, O_PATH | O_NOFOLLOW);
++        if (fd < 0) {
++            return -1;
++        }
++        snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
++        ret = getxattr(proc_path, xattr_name, value, size);
++        close(fd);
++        return ret;
++#else
++        return -1;
++#endif
++    }
++
++#ifdef __APPLE__
++    ret = fgetxattr(fd, xattr_name, value, size, 0, 0);
++#else
++    ret = fgetxattr(fd, xattr_name, value, size);
++#endif
++    close(fd);
++    return ret;
++}
++
++/*
++ * Try to set an xattr on a file relative to dirfd.
++ */
++static int setxattr_at(int dirfd, const char *name,
++                       const char *xattr_name,
++                       const void *value, size_t size, int flags)
++{
++    int fd, ret;
++
++    fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW);
++    if (fd < 0) {
++#ifdef __linux__
++        char proc_path[64];
++        fd = openat(dirfd, name, O_PATH | O_NOFOLLOW);
++        if (fd < 0) {
++            return -1;
++        }
++        snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
++        ret = setxattr(proc_path, xattr_name, value, size, flags);
++        close(fd);
++        return ret;
++#else
++        return -1;
++#endif
++    }
++
++#ifdef __APPLE__
++    ret = fsetxattr(fd, xattr_name, value, size, 0, flags);
++#else
++    ret = fsetxattr(fd, xattr_name, value, size, flags);
++#endif
++    close(fd);
++    return ret;
++}
++
++/*
++ * Remove an xattr from a file relative to dirfd, ignoring errors.
++ */
++static void removexattr_at(int dirfd, const char *name,
++                           const char *xattr_name)
++{
++    int fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW);
++
++    if (fd < 0) {
++        return;
++    }
++#ifdef __APPLE__
++    fremovexattr(fd, xattr_name, 0);
++#else
++    fremovexattr(fd, xattr_name);
++#endif
++    close(fd);
++}
++
++/*
++ * Unlink a sidecar file, ignoring ENOENT.
++ */
++static void unlink_sidecar(int dirfd, const char *sidecar_dir,
++                           const char *name)
++{
++    int scdir_fd;
++
++    scdir_fd = openat(dirfd, sidecar_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
++    if (scdir_fd < 0) {
++        return;
++    }
++    unlinkat(scdir_fd, name, 0);  /* ignore errors */
++    close(scdir_fd);
++}
++
++/*
++ * Rename a sidecar file. Both source and target sidecar dirs must be
++ * under their respective parent dirs. Creates target sidecar dir if needed.
++ */
++static void rename_sidecar(int olddirfd, const char *oldname,
++                           int newdirfd, const char *newname,
++                           const char *sidecar_dir)
++{
++    int old_scdir, new_scdir;
++
++    old_scdir = openat(olddirfd, sidecar_dir,
++                       O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
++    if (old_scdir < 0) {
++        return;  /* no sidecar dir = nothing to rename */
++    }
++
++    /* Ensure target sidecar dir exists */
++    mkdirat(newdirfd, sidecar_dir, 0755);  /* ignore EEXIST */
++
++    new_scdir = openat(newdirfd, sidecar_dir,
++                       O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
++    if (new_scdir < 0) {
++        close(old_scdir);
++        return;
++    }
++
++    renameat(old_scdir, oldname, new_scdir, newname);  /* ignore errors */
++    close(new_scdir);
++    close(old_scdir);
++}
++
++#endif /* _WIN32 */
++
++
++/*
++ * =========================================================================
++ *  Public API: FinderInfo
++ * =========================================================================
++ */
++
++#ifdef _WIN32
++
++int macos_get_finderinfo(const char *dirpath, const char *name, bool is_dir,
++                         void *buf, size_t buflen)
++{
++    ssize_t ret;
++
++    /* Size query: return how many bytes we would produce */
++    if (buf == NULL || buflen == 0) {
++        return FINDERINFO_SIZE;
++    }
++
++    if (buflen < FINDERINFO_SIZE) {
++        return -EINVAL;
++    }
++
++    /* Strategy 1: NTFS ADS */
++    ret = ads_read(dirpath, name, ADS_FINDERINFO, buf, FINDERINFO_SIZE);
++    if (ret == FINDERINFO_SIZE) {
++        return FINDERINFO_SIZE;
++    }
++
++    /* Strategy 2: Basilisk II sidecar .finf/<name> */
++    ret = sidecar_read_win32(dirpath, SIDECAR_FINF_DIR, name,
++                             buf, FINDERINFO_SIZE, 0);
++    if (ret >= 16) {
++        if (ret < FINDERINFO_SIZE) {
++            memset((uint8_t *)buf + ret, 0, FINDERINFO_SIZE - ret);
++        }
++        return FINDERINFO_SIZE;
++    }
++
++    /* Strategy 3: Synthesize from extension */
++    synth_finderinfo(name, is_dir, (uint8_t *)buf);
++    return FINDERINFO_SIZE;
++}
++
++int macos_set_finderinfo(const char *dirpath, const char *name,
++                         const void *buf, size_t buflen)
++{
++    if (buflen < FINDERINFO_SIZE) {
++        return -EINVAL;
++    }
++
++    /* Strategy 1: NTFS ADS */
++    if (ads_write(dirpath, name, ADS_FINDERINFO,
++                  buf, FINDERINFO_SIZE) == 0) {
++        sidecar_unlink_win32(dirpath, SIDECAR_FINF_DIR, name);
++        return 0;
++    }
++
++    /* Strategy 2: Sidecar .finf/<name> */
++    if (sidecar_write_win32(dirpath, SIDECAR_FINF_DIR, name,
++                            buf, FINDERINFO_SIZE, 0, true) ==
++        FINDERINFO_SIZE) {
++        return 0;
++    }
++
++    return -EIO;
++}
++
++#else /* POSIX */
++
++int macos_get_finderinfo(int dirfd, const char *name, bool is_dir,
++                         void *buf, size_t buflen)
++{
++    ssize_t ret;
++    int fd;
++
++    /* Size query: return how many bytes we would produce */
++    if (buf == NULL || buflen == 0) {
++        return FINDERINFO_SIZE;
++    }
++
++    if (buflen < FINDERINFO_SIZE) {
++        return -EINVAL;
++    }
++
++    /*
++     * Strategy 1: Try native xattr on the actual file.
++     */
++    ret = getxattr_at(dirfd, name, XATTR_FINDERINFO_NAME,
++                      buf, FINDERINFO_SIZE);
++    if (ret == FINDERINFO_SIZE) {
++        return FINDERINFO_SIZE;
++    }
++    /* If ret > 0 but != FINDERINFO_SIZE, data is corrupt — fall through */
++
++    /*
++     * Strategy 2: Try Basilisk II sidecar file .finf/<n>
++     */
++    fd = open_sidecar(dirfd, SIDECAR_FINF_DIR, name, O_RDONLY, 0);
++    if (fd >= 0) {
++        ret = read(fd, buf, FINDERINFO_SIZE);
++        close(fd);
++        if (ret >= 16) {
++            /* Pad remainder with zeros if sidecar was short */
++            if (ret < FINDERINFO_SIZE) {
++                memset((uint8_t *)buf + ret, 0, FINDERINFO_SIZE - ret);
++            }
++            return FINDERINFO_SIZE;
++        }
++        /* Sidecar exists but is too small/empty — fall through */
++    }
++
++    /*
++     * Strategy 3: Synthesize from file extension + defaults.
++     */
++    synth_finderinfo(name, is_dir, (uint8_t *)buf);
++    return FINDERINFO_SIZE;
++}
++
++int macos_set_finderinfo(int dirfd, const char *name,
++                         const void *buf, size_t buflen)
++{
++    int ret, fd;
++
++    if (buflen < FINDERINFO_SIZE) {
++        return -EINVAL;
++    }
++
++    /*
++     * Strategy 1: Try to store as xattr.
++     */
++    ret = setxattr_at(dirfd, name, XATTR_FINDERINFO_NAME,
++                      buf, FINDERINFO_SIZE, 0);
++    if (ret == 0) {
++        return 0;
++    }
++
++    /*
++     * Strategy 2: Fall back to sidecar file .finf/<n>
++     * This handles filesystems that don't support xattrs (e.g. FAT, tmpfs).
++     */
++    fd = open_sidecar_create(dirfd, SIDECAR_FINF_DIR, name,
++                             O_WRONLY | O_CREAT | O_TRUNC,
++                             S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
++    if (fd < 0) {
++        return -errno;
++    }
++
++    ret = write(fd, buf, FINDERINFO_SIZE);
++    close(fd);
++
++    if (ret != FINDERINFO_SIZE) {
++        return (ret < 0) ? -errno : -EIO;
++    }
++    return 0;
++}
++
++#endif /* _WIN32 */
++
++/*
++ * =========================================================================
++ *  Public API: Resource fork
++ * =========================================================================
++ */
++
++#ifdef _WIN32
++
++ssize_t macos_get_resourcefork(const char *dirpath, const char *name,
++                               void *buf, size_t buflen, off_t offset)
++{
++    /*
++     * Size query: if buf is NULL or buflen is 0, just return the total size.
++     */
++    if (buf == NULL || buflen == 0) {
++        return macos_resourcefork_size(dirpath, name);
++    }
++
++    /*
++     * Strategy 1: NTFS ADS.
++     * ADS supports random access, but we use a simple size-check + read.
++     */
++    ssize_t total = ads_size(dirpath, name, ADS_RESOURCEFORK);
++    if (total > 0) {
++        if (offset >= total) {
++            return 0;
++        }
++        /*
++         * For offset reads from ADS, we need to open with seek support.
++         */
++        g_autofree char *ads_path =
++            build_ads_path(dirpath, name, ADS_RESOURCEFORK);
++        HANDLE h = compat_CreateFile(ads_path, GENERIC_READ,
++                                     FILE_SHARE_READ,
++                                     OPEN_EXISTING,
++                                     FILE_ATTRIBUTE_NORMAL);
++        if (h != INVALID_HANDLE_VALUE) {
++            LARGE_INTEGER li;
++            li.QuadPart = offset;
++            SetFilePointerEx(h, li, NULL, FILE_BEGIN);
++            DWORD bytes_read = 0;
++            DWORD to_read = (DWORD)buflen;
++            if ((ssize_t)(offset + to_read) > total) {
++                to_read = (DWORD)(total - offset);
++            }
++            ReadFile(h, buf, to_read, &bytes_read, NULL);
++            CloseHandle(h);
++            return (ssize_t)bytes_read;
++        }
++    }
++
++    /* Strategy 2: Sidecar .rsrc/<name> */
++    ssize_t ret = sidecar_read_win32(dirpath, SIDECAR_RSRC_DIR, name,
++                                     buf, buflen, offset);
++    if (ret >= 0) {
++        return ret;
++    }
++
++    return 0; /* no resource fork */
++}
++
++ssize_t macos_set_resourcefork(const char *dirpath, const char *name,
++                               const void *buf, size_t buflen, off_t offset)
++{
++    ssize_t ret;
++
++    /* A whole fork goes to the ADS (any size); the sidecar copy goes. */
++    if (offset == 0 &&
++        ads_write(dirpath, name, ADS_RESOURCEFORK, buf, buflen) == 0) {
++        sidecar_unlink_win32(dirpath, SIDECAR_RSRC_DIR, name);
++        return buflen;
++    }
++
++    /* No ADS (e.g. FAT): sidecar .rsrc/<name> */
++    ret = sidecar_write_win32(dirpath, SIDECAR_RSRC_DIR, name,
++                              buf, buflen, offset, (offset == 0));
++    if (ret >= 0) {
++        if (offset == 0) {
++            ads_delete(dirpath, name, ADS_RESOURCEFORK);
++        }
++        return ret;
++    }
++
++    return -EIO;
++}
++
++ssize_t macos_resourcefork_size(const char *dirpath, const char *name)
++{
++    /* Try ADS first */
++    ssize_t ret = ads_size(dirpath, name, ADS_RESOURCEFORK);
++    if (ret > 0) {
++        return ret;
++    }
++
++    /* Try sidecar */
++    ret = sidecar_size_win32(dirpath, SIDECAR_RSRC_DIR, name);
++    if (ret > 0) {
++        return ret;
++    }
++
++    /* No resource fork found — that's not an error, just empty */
++    return 0;
++}
++
++#else /* POSIX */
++
++ssize_t macos_get_resourcefork(int dirfd, const char *name,
++                               void *buf, size_t buflen, off_t offset)
++{
++    ssize_t total_size, ret;
++    uint8_t *xattr_buf;
++    int fd;
++
++    /*
++     * Size query: if buf is NULL, just return the total size.
++     */
++    if (buf == NULL || buflen == 0) {
++        return macos_resourcefork_size(dirfd, name);
++    }
++
++    /*
++     * Strategy 1: xattr. We must read the whole thing to extract a range.
++     * First, query the size.
++     */
++    total_size = getxattr_at(dirfd, name, XATTR_RESOURCEFORK_NAME, NULL, 0);
++    if (total_size > 0) {
++        if (offset >= total_size) {
++            return 0;  /* past end */
++        }
++        xattr_buf = malloc(total_size);
++        if (!xattr_buf) {
++            return -ENOMEM;
++        }
++        ret = getxattr_at(dirfd, name, XATTR_RESOURCEFORK_NAME,
++                          xattr_buf, total_size);
++        if (ret > 0) {
++            ssize_t avail = ret - offset;
++            if (avail <= 0) {
++                free(xattr_buf);
++                return 0;
++            }
++            if ((size_t)avail > buflen) {
++                avail = buflen;
++            }
++            memcpy(buf, xattr_buf + offset, avail);
++            free(xattr_buf);
++            return avail;
++        }
++        free(xattr_buf);
++        /* xattr disappeared between size query and read — fall through */
++    }
++
++    /*
++     * Strategy 2: Sidecar file .rsrc/<n>
++     */
++    fd = open_sidecar(dirfd, SIDECAR_RSRC_DIR, name, O_RDONLY, 0);
++    if (fd >= 0) {
++        ret = pread(fd, buf, buflen, offset);
++        close(fd);
++        return (ret < 0) ? -errno : ret;
++    }
++
++    /* No resource fork */
++    return 0;
++}
++
++ssize_t macos_set_resourcefork(int dirfd, const char *name,
++                               const void *buf, size_t buflen, off_t offset)
++{
++    ssize_t ret;
++    int fd;
++
++    /*
++     * A whole fork replaces both stores, so a stale copy in the other one
++     * can never shadow it. macOS keeps forks of any size natively.
++     */
++    if (offset == 0) {
++        if (buflen == 0) {
++            macos_remove_apple_xattr(dirfd, name, true);
++            return 0;
++        }
++#ifndef __APPLE__
++        if (buflen <= RSRC_XATTR_MAX_SIZE)
++#endif
++        {
++#ifdef __APPLE__
++            /* macOS writes a fork in place: a longer old one keeps its tail */
++            removexattr_at(dirfd, name, XATTR_RESOURCEFORK_NAME);
++#endif
++            if (setxattr_at(dirfd, name, XATTR_RESOURCEFORK_NAME,
++                            buf, buflen, 0) == 0) {
++                unlink_sidecar(dirfd, SIDECAR_RSRC_DIR, name);
++                return buflen;
++            }
++        }
++        removexattr_at(dirfd, name, XATTR_RESOURCEFORK_NAME);
++    }
++
++    fd = open_sidecar_create(dirfd, SIDECAR_RSRC_DIR, name,
++                             O_WRONLY | O_CREAT | (offset == 0 ? O_TRUNC : 0),
++                             S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
++    if (fd < 0) {
++        return -errno;
++    }
++
++    ret = pwrite(fd, buf, buflen, offset);
++    if (ret < 0) {
++        ret = -errno;
++    }
++    close(fd);
++    return ret;
++}
++
++void macos_remove_apple_xattr(int dirfd, const char *name, bool fork)
++{
++    if (fork) {
++        removexattr_at(dirfd, name, XATTR_RESOURCEFORK_NAME);
++        unlink_sidecar(dirfd, SIDECAR_RSRC_DIR, name);
++    } else {
++        removexattr_at(dirfd, name, XATTR_FINDERINFO_NAME);
++        unlink_sidecar(dirfd, SIDECAR_FINF_DIR, name);
++    }
++}
++
++ssize_t macos_resourcefork_size(int dirfd, const char *name)
++{
++    ssize_t ret;
++    struct stat st;
++    int fd;
++
++    /* Try xattr first */
++    ret = getxattr_at(dirfd, name, XATTR_RESOURCEFORK_NAME, NULL, 0);
++    if (ret > 0) {
++        return ret;
++    }
++
++    /* Try sidecar */
++    fd = open_sidecar(dirfd, SIDECAR_RSRC_DIR, name, O_RDONLY, 0);
++    if (fd >= 0) {
++        if (fstat(fd, &st) == 0) {
++            close(fd);
++            return st.st_size;
++        }
++        close(fd);
++    }
++
++    return 0;
++}
++
++#endif /* _WIN32 */
++
++
++/*
++ * =========================================================================
++ *  Public API: Sidecar management
++ * =========================================================================
++ */
++
++#ifdef _WIN32
++
++void macos_remove_sidecars(const char *dirpath, const char *name)
++{
++    sidecar_unlink_win32(dirpath, SIDECAR_FINF_DIR, name);
++    sidecar_unlink_win32(dirpath, SIDECAR_RSRC_DIR, name);
++
++    /* Also remove ADS streams (they travel with the file on rename,
++     * but need explicit cleanup on delete) */
++    ads_delete(dirpath, name, ADS_FINDERINFO);
++    ads_delete(dirpath, name, ADS_RESOURCEFORK);
++}
++
++void macos_rename_sidecars(const char *old_parent, const char *oldname,
++                           const char *new_parent, const char *newname)
++{
++    sidecar_rename_win32(old_parent, oldname, new_parent, newname,
++                         SIDECAR_FINF_DIR);
++    sidecar_rename_win32(old_parent, oldname, new_parent, newname,
++                         SIDECAR_RSRC_DIR);
++    /* Note: ADS streams travel with the file on NTFS rename, so
++     * no explicit ADS rename is needed. */
++}
++
++#else /* POSIX */
++
++void macos_remove_sidecars(int dirfd, const char *name)
++{
++    unlink_sidecar(dirfd, SIDECAR_FINF_DIR, name);
++    unlink_sidecar(dirfd, SIDECAR_RSRC_DIR, name);
++}
++
++void macos_rename_sidecars(int olddirfd, const char *oldname,
++                           int newdirfd, const char *newname)
++{
++    rename_sidecar(olddirfd, oldname, newdirfd, newname, SIDECAR_FINF_DIR);
++    rename_sidecar(olddirfd, oldname, newdirfd, newname, SIDECAR_RSRC_DIR);
++}
++
++#endif /* _WIN32 */
++
++
++/*
++ * =========================================================================
++ *  Public API: Directory filtering (platform-independent)
++ * =========================================================================
++ */
++
++bool macos_is_sidecar_dir(const char *name)
++{
++    return strcmp(name, SIDECAR_FINF_DIR) == 0 ||
++           strcmp(name, SIDECAR_RSRC_DIR) == 0;
++}
++
++
++/*
++ * =========================================================================
++ *  Public API: Xattr namespace helpers (platform-independent)
++ * =========================================================================
++ */
++
++bool macos_is_apple_xattr(const char *name)
++{
++    return strcmp(name, XATTR_FINDERINFO_NAME) == 0 ||
++           strcmp(name, XATTR_RESOURCEFORK_NAME) == 0 ||
++           strcmp(name, "com.apple.FinderInfo") == 0 ||
++           strcmp(name, "com.apple.ResourceFork") == 0;
++}
++
++bool macos_is_finderinfo_xattr(const char *name)
++{
++    return strcmp(name, XATTR_FINDERINFO_NAME) == 0 ||
++           strcmp(name, "com.apple.FinderInfo") == 0;
++}
++
++bool macos_is_resourcefork_xattr(const char *name)
++{
++    return strcmp(name, XATTR_RESOURCEFORK_NAME) == 0 ||
++           strcmp(name, "com.apple.ResourceFork") == 0;
++}
++
++/*
++ * This function needs platform-specific resource fork size check.
++ * We use a macro to call the correct resourcefork_size variant.
++ */
++#ifdef _WIN32
++
++ssize_t macos_list_xattrs(const char *dirpath, const char *name,
++                          bool is_dir, void *buf, size_t buflen)
++{
++    g_autoptr(GString) out = g_string_new(NULL);
++    g_autofree char *path = build_file_path(dirpath, name);
++    g_autofree wchar_t *wpath = utf8_to_wstr(path);
++    WIN32_FIND_STREAM_DATA sd;
++    HANDLE h;
++
++    g_string_append_len(out, XATTR_FINDERINFO_NAME,
++                        sizeof(XATTR_FINDERINFO_NAME));
++    if (macos_resourcefork_size(dirpath, name) > 0) {
++        g_string_append_len(out, XATTR_RESOURCEFORK_NAME,
++                            sizeof(XATTR_RESOURCEFORK_NAME));
++    }
++
++    /* other xattrs are streams ":<name>:$DATA" */
++    h = wpath ? FindFirstStreamW(wpath, FindStreamInfoStandard, &sd, 0)
++              : INVALID_HANDLE_VALUE;
++    if (h != INVALID_HANDLE_VALUE) {
++        do {
++            char s[MAX_PATH + 36];
++            char *end;
++
++            if (!WideCharToMultiByte(CP_UTF8, 0, sd.cStreamName, -1,
++                                     s, sizeof(s), NULL, NULL) ||
++                s[0] != ':' || !(end = strstr(s + 1, ":$DATA")) ||
++                end == s + 1) {
++                continue;
++            }
++            *end = '\0';
++            if (macos_is_apple_xattr(s + 1)) {
++                continue;
++            }
++            g_string_append_len(out, s + 1, end - s);
++        } while (FindNextStreamW(h, &sd));
++        FindClose(h);
++    }
++
++    if (!buf) {
++        return out->len;
++    }
++    if (buflen < out->len) {
++        errno = ERANGE;
++        return -1;
++    }
++    memcpy(buf, out->str, out->len);
++    return out->len;
++}
++
++/* Drop FinderInfo or the resource fork from both stores. */
++void macos_remove_apple_xattr(const char *dirpath, const char *name,
++                              bool fork)
++{
++    if (fork) {
++        ads_delete(dirpath, name, ADS_RESOURCEFORK);
++        sidecar_unlink_win32(dirpath, SIDECAR_RSRC_DIR, name);
++    } else {
++        ads_delete(dirpath, name, ADS_FINDERINFO);
++        sidecar_unlink_win32(dirpath, SIDECAR_FINF_DIR, name);
++    }
++}
++
++/* Other xattrs live in a stream of the same name. */
++#define P9_XATTR_CREATE     1
++#define P9_XATTR_REPLACE    2
++
++static bool stream_name_ok(const char *xname)
++{
++    return xname[0] && !strpbrk(xname, ":/\\");
++}
++
++ssize_t win32_get_xattr(const char *dirpath, const char *name,
++                        const char *xname, void *buf, size_t buflen)
++{
++    ssize_t size;
++
++    if (!stream_name_ok(xname)) {
++        errno = ENODATA;
++        return -1;
++    }
++    size = ads_size(dirpath, name, xname);
++    if (size < 0) {
++        errno = ENODATA;
++        return -1;
++    }
++    if (!buf || !buflen) {
++        return size;
++    }
++    if (buflen < (size_t)size) {
++        errno = ERANGE;
++        return -1;
++    }
++    return ads_read(dirpath, name, xname, buf, size);
++}
++
++int win32_set_xattr(const char *dirpath, const char *name, const char *xname,
++                    const void *buf, size_t size, int flags)
++{
++    bool exists;
++
++    if (!stream_name_ok(xname)) {
++        errno = ENOTSUP;
++        return -1;
++    }
++    exists = ads_size(dirpath, name, xname) >= 0;
++    if ((flags & P9_XATTR_CREATE) && exists) {
++        errno = EEXIST;
++        return -1;
++    }
++    if ((flags & P9_XATTR_REPLACE) && !exists) {
++        errno = ENODATA;
++        return -1;
++    }
++    return ads_write(dirpath, name, xname, buf, size);
++}
++
++int win32_remove_xattr(const char *dirpath, const char *name,
++                       const char *xname)
++{
++    if (!stream_name_ok(xname) || ads_size(dirpath, name, xname) < 0) {
++        errno = ENODATA;
++        return -1;
++    }
++    ads_delete(dirpath, name, xname);
++    return 0;
++}
++
++#else /* POSIX */
++
++ssize_t macos_list_xattrs(int dirfd, const char *name, bool is_dir,
++                          void *buf, size_t buflen)
++{
++    /*
++     * We always advertise FinderInfo (it can always be synthesized).
++     * We only advertise ResourceFork if one actually exists.
++     */
++    size_t fi_len = strlen(XATTR_FINDERINFO_NAME) + 1;  /* incl. NUL */
++    size_t rf_len = strlen(XATTR_RESOURCEFORK_NAME) + 1;
++    size_t total = fi_len;
++    bool has_rsrc = false;
++
++    if (macos_resourcefork_size(dirfd, name) > 0) {
++        has_rsrc = true;
++        total += rf_len;
++    }
++
++    if (!buf) {
++        return total;
++    }
++
++    if (buflen < total) {
++        errno = ERANGE;
++        return -1;
++    }
++
++    memcpy(buf, XATTR_FINDERINFO_NAME, fi_len);
++    if (has_rsrc) {
++        memcpy((char *)buf + fi_len, XATTR_RESOURCEFORK_NAME, rf_len);
++    }
++
++    return total;
++}
++
++#endif /* _WIN32 */
+diff --git a/hw/9pfs/9p-macos-compat.h b/hw/9pfs/9p-macos-compat.h
+new file mode 100644
+index 0000000..ca314dd
+--- /dev/null
++++ b/hw/9pfs/9p-macos-compat.h
+@@ -0,0 +1,280 @@
++/*
++ * 9p-macos-compat.h - Mac OS 9 compatibility layer for QEMU 9pfs
++ *
++ * Provides transparent handling of Mac OS filesystem metadata
++ * (FinderInfo, resource forks, type/creator codes) on host filesystems.
++ *
++ * Designed to work with classicvirtio guest driver for Mac OS 9.
++ *
++ * Platform support:
++ *   Linux/macOS: xattrs (user.com.apple.FinderInfo, user.com.apple.ResourceFork)
++ *   Windows:     NTFS Alternate Data Streams (file:com.apple.FinderInfo, etc.)
++ *   All:         Sidecar files (.finf/<n>, .rsrc/<n>) as fallback
++ *   All:         Synthesis from file extension (FinderInfo only, read-only)
++ *
++ * Copyright (c) 2025
++ * License: GNU GPL v2 or later
++ */
++
++#ifndef QEMU_9P_MACOS_COMPAT_H
++#define QEMU_9P_MACOS_COMPAT_H
++
++#include <stdint.h>
++#include <stddef.h>
++#include <stdbool.h>
++#include <sys/types.h>
++
++/*
++ * Mac OS FinderInfo is 32 bytes (FInfo 16 bytes + FXInfo 16 bytes).
++ *
++ * File FInfo layout:
++ *   [0..3]   fdType      - file type code (e.g. 'TEXT')
++ *   [4..7]   fdCreator   - creator code (e.g. 'ttxt')
++ *   [8..9]   fdFlags     - Finder flags
++ *   [10..13] fdLocation  - icon position in window
++ *   [14..15] fdFldr      - folder ID
++ *
++ * Bytes 16..31 are FXInfo (extended finder info), usually zeroed.
++ */
++#define FINDERINFO_SIZE             32
++
++/* Offsets within FinderInfo for files */
++#define FINFO_FDTYPE_OFF            0
++#define FINFO_FDCREATOR_OFF         4
++#define FINFO_FDFLAGS_OFF           8
++#define FINFO_FDLOCATION_OFF        10
++#define FINFO_FDFLDR_OFF            14
++
++/* Default Finder flags: kHasBeenInited (0x0100) */
++#define FINDER_FLAG_HAS_BEEN_INITED 0x0100
++
++/*
++ * Xattr names. On macOS, these are native system xattrs without prefix.
++ * On Linux, the "user." prefix makes them accessible to unprivileged users
++ * on filesystems that support xattrs (ext4, xfs, btrfs).
++ * On Windows, the "user." prefix is part of the 9P protocol name but the
++ * NTFS ADS stream uses the bare name (com.apple.FinderInfo).
++ */
++#ifdef __APPLE__
++#define XATTR_FINDERINFO_NAME       "com.apple.FinderInfo"
++#define XATTR_RESOURCEFORK_NAME     "com.apple.ResourceFork"
++#else
++#define XATTR_FINDERINFO_NAME       "user.com.apple.FinderInfo"
++#define XATTR_RESOURCEFORK_NAME     "user.com.apple.ResourceFork"
++#endif
++
++/*
++ * Sidecar directory names (Basilisk II / SheepShaver convention).
++ * Created as subdirectories alongside the actual files.
++ * Used as fallback on all platforms when primary storage fails.
++ */
++#define SIDECAR_FINF_DIR            ".finf"
++#define SIDECAR_RSRC_DIR            ".rsrc"
++
++/*
++ * Maximum resource fork size to store in xattrs/ADS-as-primary.
++ * ext4 limits xattr value size to ~64KB by default.
++ * NTFS ADS has no practical size limit, but we keep the same
++ * threshold for consistency with sidecar fallback behavior.
++ */
++#define RSRC_XATTR_MAX_SIZE         (60 * 1024)
++
++/*
++ * Extension-to-type/creator mapping.
++ * Derived from Basilisk II's e2t_translation table (extfs_windows.cpp).
++ */
++typedef struct MacExtMapping {
++    const char *ext;        /* file extension including dot, e.g. ".jpg" */
++    uint32_t type;          /* Mac OS file type, big-endian fourcc */
++    uint32_t creator;       /* Mac OS creator code, big-endian fourcc */
++} MacExtMapping;
++
++extern const MacExtMapping mac_ext_table[];
++extern const size_t mac_ext_table_size;
++
++/* Build a big-endian FourCC from four characters (macro for use in initializers) */
++#define MAC_FOURCC(a, b, c, d) \
++    (((uint32_t)(unsigned char)(a) << 24) | \
++     ((uint32_t)(unsigned char)(b) << 16) | \
++     ((uint32_t)(unsigned char)(c) << 8)  | \
++     ((uint32_t)(unsigned char)(d)))
++
++/* Write big-endian uint32 into a byte buffer */
++static inline void mac_put_be32(void *buf, uint32_t val)
++{
++    uint8_t *p = (uint8_t *)buf;
++    p[0] = (val >> 24) & 0xff;
++    p[1] = (val >> 16) & 0xff;
++    p[2] = (val >> 8) & 0xff;
++    p[3] = val & 0xff;
++}
++
++/* Write big-endian uint16 into a byte buffer */
++static inline void mac_put_be16(void *buf, uint16_t val)
++{
++    uint8_t *p = (uint8_t *)buf;
++    p[0] = (val >> 8) & 0xff;
++    p[1] = val & 0xff;
++}
++
++/* Read big-endian uint32 from a byte buffer */
++static inline uint32_t mac_get_be32(const void *buf)
++{
++    const uint8_t *p = (const uint8_t *)buf;
++    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
++           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
++}
++
++
++/*
++ * =========================================================================
++ *  Platform-conditional API
++ *
++ *  On POSIX (Linux/macOS): functions take (int dirfd, const char *name)
++ *  On Windows:             functions take (const char *dirpath, const char *name)
++ *
++ *  The dirfd/dirpath identifies the parent directory of the target file.
++ *  The name is the filename within that directory.
++ * =========================================================================
++ */
++
++#ifdef _WIN32
++
++/* ========================= FinderInfo ================================= */
++
++int macos_get_finderinfo(const char *dirpath, const char *name, bool is_dir,
++                         void *buf, size_t buflen);
++
++int macos_set_finderinfo(const char *dirpath, const char *name,
++                         const void *buf, size_t buflen);
++
++/* ========================= Resource fork ============================== */
++
++ssize_t macos_get_resourcefork(const char *dirpath, const char *name,
++                               void *buf, size_t buflen, off_t offset);
++
++ssize_t macos_set_resourcefork(const char *dirpath, const char *name,
++                               const void *buf, size_t buflen, off_t offset);
++
++ssize_t macos_resourcefork_size(const char *dirpath, const char *name);
++
++/* ========================= Sidecar management ========================= */
++
++void macos_remove_sidecars(const char *dirpath, const char *name);
++
++void macos_rename_sidecars(const char *old_parent, const char *oldname,
++                           const char *new_parent, const char *newname);
++
++/* ========================= Xattr helpers ============================== */
++
++ssize_t macos_list_xattrs(const char *dirpath, const char *name,
++                          bool is_dir, void *buf, size_t buflen);
++
++void macos_remove_apple_xattr(const char *dirpath, const char *name,
++                              bool fork);
++
++ssize_t win32_get_xattr(const char *dirpath, const char *name,
++                        const char *xname, void *buf, size_t buflen);
++int win32_set_xattr(const char *dirpath, const char *name, const char *xname,
++                    const void *buf, size_t size, int flags);
++int win32_remove_xattr(const char *dirpath, const char *name,
++                       const char *xname);
++
++#else /* POSIX */
++
++/* ========================= FinderInfo ================================= */
++
++/*
++ * Retrieve FinderInfo for a file or directory.
++ *
++ * Search order:
++ *   1. xattr "user.com.apple.FinderInfo" on the host file
++ *   2. Sidecar file  <parentdir>/.finf/<n>
++ *   3. Synthesize from file extension using mac_ext_table (files only)
++ *   4. Return default (zeroed with kHasBeenInited flag set)
++ *
++ * @dirfd:  open fd of the file's parent directory
++ * @name:   filename within that directory
++ * @is_dir: true if the entry is a directory
++ * @buf:    output buffer (must be >= FINDERINFO_SIZE bytes)
++ * @buflen: size of buf
++ *
++ * Returns FINDERINFO_SIZE on success, -errno on error.
++ */
++int macos_get_finderinfo(int dirfd, const char *name, bool is_dir,
++                         void *buf, size_t buflen);
++
++/*
++ * Store FinderInfo for a file.
++ * Tries xattr first, falls back to sidecar .finf/<n>.
++ * Returns 0 on success, -errno on error.
++ */
++int macos_set_finderinfo(int dirfd, const char *name,
++                         const void *buf, size_t buflen);
++
++/* ========================= Resource fork ============================== */
++
++/*
++ * Read resource fork data starting at @offset.
++ * Tries xattr, then sidecar .rsrc/<n>.
++ * Returns bytes read (0 if no resource fork), or -errno.
++ */
++ssize_t macos_get_resourcefork(int dirfd, const char *name,
++                               void *buf, size_t buflen, off_t offset);
++
++/*
++ * Write resource fork data starting at @offset.
++ * Small forks (<=RSRC_XATTR_MAX_SIZE): tries xattr first.
++ * Larger forks: sidecar file.
++ * Returns bytes written, or -errno.
++ */
++ssize_t macos_set_resourcefork(int dirfd, const char *name,
++                               const void *buf, size_t buflen, off_t offset);
++
++/*
++ * Get total resource fork size without reading it.
++ * Returns size (0 if none), or -errno.
++ */
++ssize_t macos_resourcefork_size(int dirfd, const char *name);
++
++/* ========================= Sidecar management ========================= */
++
++/* Remove .finf/<n> and .rsrc/<n> when a file is deleted. */
++void macos_remove_sidecars(int dirfd, const char *name);
++
++/* Remove FinderInfo (@fork false) or the resource fork from all stores. */
++void macos_remove_apple_xattr(int dirfd, const char *name, bool fork);
++
++/* Rename sidecar files when a file is renamed/moved. */
++void macos_rename_sidecars(int olddirfd, const char *oldname,
++                           int newdirfd, const char *newname);
++
++/* ========================= Xattr helpers ============================== */
++
++/*
++ * Append virtual Apple xattr names to a listing buffer.
++ * Always reports FinderInfo; reports ResourceFork only if one exists.
++ * If @buf is NULL, returns required buffer size.
++ * Returns bytes written/needed, or -errno.
++ */
++ssize_t macos_list_xattrs(int dirfd, const char *name, bool is_dir,
++                          void *buf, size_t buflen);
++
++#endif /* _WIN32 */
++
++
++/* ======== Platform-independent helpers (always available) ============= */
++
++/* Returns true if @name is ".finf" or ".rsrc" (should be hidden from guest). */
++bool macos_is_sidecar_dir(const char *name);
++
++/* Returns true if xattr name is FinderInfo or ResourceFork (with or without "user." prefix). */
++bool macos_is_apple_xattr(const char *name);
++
++/* Returns true if xattr name is FinderInfo (with or without "user." prefix). */
++bool macos_is_finderinfo_xattr(const char *name);
++
++/* Returns true if xattr name is ResourceFork (with or without "user." prefix). */
++bool macos_is_resourcefork_xattr(const char *name);
++
++#endif /* QEMU_9P_MACOS_COMPAT_H */
+diff --git a/hw/9pfs/9p-macroman.h b/hw/9pfs/9p-macroman.h
+new file mode 100644
+index 0000000..50f3179
+--- /dev/null
++++ b/hw/9pfs/9p-macroman.h
+@@ -0,0 +1,366 @@
++/*
++ * 9p-macroman.h - Mac Roman <-> UTF-8 filename encoding conversion
++ *
++ * The classic Mac OS (System 7, Mac OS 8/9) uses Mac Roman encoding for
++ * filenames. The classicvirtio 9P driver sends raw Mac Roman bytes.
++ * Windows NTFS stores filenames as UTF-16 internally, and the MinGW CRT
++ * presents them as UTF-8 via the narrow-char APIs.
++ *
++ * Without conversion, filenames with characters 0x80-0xFF get mangled
++ * on the round-trip: guest creates "MacBench® 5.0" (Mac Roman 0xA8 = ®),
++ * Windows stores the raw byte 0xA8, which is NOT valid UTF-8. On readback,
++ * the name comes back garbled and resource forks / FinderInfo can no longer
++ * be matched to their files.
++ *
++ * Additionally, Mac OS allows characters in filenames that Windows forbids:
++ * control characters (notably 0x0D carriage return, used in the classic
++ * "Icon\r" file for custom folder icons), and the characters " * < > ? |
++ * which are legal on Mac but not Windows.  These are escaped using Unicode
++ * Private Use Area codepoints (U+F001-F027), compatible with Apple's SFM
++ * (Services for Macintosh) mapping — the same mapping macOS's own SMB
++ * client uses.
++ *
++ * This header provides bidirectional conversion:
++ *   macroman_to_utf8() - for guest->host paths (create, rename, open)
++ *   utf8_to_macroman() - for host->guest paths (readdir)
++ *
++ * Copyright (c) 2025
++ * License: GNU GPL v2 or later
++ */
++
++#ifndef QEMU_9P_MACROMAN_H
++#define QEMU_9P_MACROMAN_H
++
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++#include "qemu/osdep.h"
++
++/*
++ * Mac Roman to Unicode mapping table for bytes 0x80-0xFF.
++ * Bytes 0x00-0x7F are identical to ASCII/UTF-8.
++ */
++static const uint16_t macroman_to_unicode[128] = {
++    /* 0x80 */ 0x00C4, 0x00C5, 0x00C7, 0x00C9, 0x00D1, 0x00D6, 0x00DC, 0x00E1,
++    /* 0x88 */ 0x00E0, 0x00E2, 0x00E4, 0x00E3, 0x00E5, 0x00E7, 0x00E9, 0x00E8,
++    /* 0x90 */ 0x00EA, 0x00EB, 0x00ED, 0x00EC, 0x00EE, 0x00EF, 0x00F1, 0x00F3,
++    /* 0x98 */ 0x00F2, 0x00F4, 0x00F6, 0x00F5, 0x00FA, 0x00F9, 0x00FB, 0x00FC,
++    /* 0xA0 */ 0x2020, 0x00B0, 0x00A2, 0x00A3, 0x00A7, 0x2022, 0x00B6, 0x00DF,
++    /* 0xA8 */ 0x00AE, 0x00A9, 0x2122, 0x00B4, 0x00A8, 0x2260, 0x00C6, 0x00D8,
++    /* 0xB0 */ 0x221E, 0x00B1, 0x2264, 0x2265, 0x00A5, 0x00B5, 0x2202, 0x2211,
++    /* 0xB8 */ 0x220F, 0x03C0, 0x222B, 0x00AA, 0x00BA, 0x03A9, 0x00E6, 0x00F8,
++    /* 0xC0 */ 0x00BF, 0x00A1, 0x00AC, 0x221A, 0x0192, 0x2248, 0x2206, 0x00AB,
++    /* 0xC8 */ 0x00BB, 0x2026, 0x00A0, 0x00C0, 0x00C3, 0x00D5, 0x0152, 0x0153,
++    /* 0xD0 */ 0x2013, 0x2014, 0x201C, 0x201D, 0x2018, 0x2019, 0x00F7, 0x25CA,
++    /* 0xD8 */ 0x00FF, 0x0178, 0x2044, 0x20AC, 0x2039, 0x203A, 0xFB01, 0xFB02,
++    /* 0xE0 */ 0x2021, 0x00B7, 0x201A, 0x201E, 0x2030, 0x00C2, 0x00CA, 0x00C1,
++    /* 0xE8 */ 0x00CB, 0x00C8, 0x00CD, 0x00CE, 0x00CF, 0x00CC, 0x00D3, 0x00D4,
++    /* 0xF0 */ 0xF8FF, 0x00D2, 0x00DA, 0x00DB, 0x00D9, 0x0131, 0x02C6, 0x02DC,
++    /* 0xF8 */ 0x00AF, 0x02D8, 0x02D9, 0x02DA, 0x00B8, 0x02DD, 0x02DB, 0x02C7,
++};
++
++/*
++ * =========================================================================
++ *  Windows Filename Character Escaping (SFM-compatible)
++ *
++ *  Windows NTFS forbids control characters (0x00-0x1F) and " * : < > ? | \
++ *  in filenames.  Mac OS allows all of these except ':' (its path separator).
++ *  The most important case is 0x0D (carriage return) in the classic Mac
++ *  "Icon\r" file used for custom folder icons.
++ *
++ *  We escape these using Unicode Private Use Area codepoints, following
++ *  Apple's SFM (Services for Macintosh) mapping.  This is the same mapping
++ *  macOS's own SMB client uses, so escaped filenames will look correct if
++ *  the share is ever accessed from a Mac host too.
++ *
++ *  Mapping:
++ *    0x01-0x1F  ->  U+F001-U+F01F  (control characters)
++ *    0x22 "     ->  U+F020
++ *    0x2A *     ->  U+F021
++ *    0x3A :     ->  U+F022
++ *    0x3C <     ->  U+F023
++ *    0x3E >     ->  U+F024
++ *    0x3F ?     ->  U+F025
++ *    0x5C \     ->  U+F026
++ *    0x7C |     ->  U+F027
++ *    trailing space  ->  U+F028
++ *    trailing period ->  U+F029
++ *
++ *  ':' is legal in Mac OS X names; on NTFS it would name a stream.
++ * =========================================================================
++ */
++
++/*
++ * Map an ASCII byte to its SFM Private Use Area escape codepoint.
++ * Returns the PUA codepoint if the character needs escaping, or 0 if not.
++ */
++static inline uint16_t win32_escape_char(uint8_t ch)
++{
++    if (ch >= 0x01 && ch <= 0x1F) {
++        return 0xF000 + ch;         /* U+F001 - U+F01F */
++    }
++    switch (ch) {
++    case '"':  return 0xF020;
++    case '*':  return 0xF021;
++    case ':':  return 0xF022;
++    case '<':  return 0xF023;
++    case '>':  return 0xF024;
++    case '?':  return 0xF025;
++    case '\\': return 0xF026;
++    case '|':  return 0xF027;
++    default:   return 0;
++    }
++}
++
++/*
++ * Check if a Unicode codepoint is an SFM PUA escape.
++ * Returns the original ASCII byte (1-0x7C), or 0 if not an SFM escape.
++ */
++static inline uint8_t win32_unescape_char(uint16_t cp)
++{
++    if (cp >= 0xF001 && cp <= 0xF01F) {
++        return (uint8_t)(cp - 0xF000);  /* control chars */
++    }
++    switch (cp) {
++    case 0xF020: return '"';
++    case 0xF021: return '*';
++    case 0xF022: return ':';
++    case 0xF023: return '<';
++    case 0xF024: return '>';
++    case 0xF025: return '?';
++    case 0xF026: return '\\';
++    case 0xF027: return '|';
++    case 0xF028: return ' ';
++    case 0xF029: return '.';
++    default:     return 0;
++    }
++}
++
++/*
++ * Encode a single Unicode codepoint as UTF-8.
++ * Returns the number of bytes written (1-3 for BMP characters).
++ * Buffer must have room for at least 3 bytes.
++ */
++static inline int unicode_to_utf8(uint16_t cp, uint8_t *out)
++{
++    if (cp < 0x80) {
++        out[0] = (uint8_t)cp;
++        return 1;
++    } else if (cp < 0x800) {
++        out[0] = 0xC0 | (cp >> 6);
++        out[1] = 0x80 | (cp & 0x3F);
++        return 2;
++    } else {
++        out[0] = 0xE0 | (cp >> 12);
++        out[1] = 0x80 | ((cp >> 6) & 0x3F);
++        out[2] = 0x80 | (cp & 0x3F);
++        return 3;
++    }
++}
++
++/*
++ * Convert a Mac Roman encoded string to UTF-8 for use on Windows.
++ * Returns a newly allocated string (caller must g_free).
++ *
++ * Mac Roman bytes 0x00-0x7F pass through unchanged (they are ASCII),
++ * EXCEPT characters that are illegal in Windows filenames — these are
++ * escaped to SFM Private Use Area codepoints (3 UTF-8 bytes each).
++ *
++ * Bytes 0x80-0xFF are mapped via the table to Unicode, then encoded as UTF-8.
++ * Worst case expansion is 3x (every byte maps to a 3-byte UTF-8 sequence).
++ */
++static inline char *macroman_to_utf8(const char *macroman)
++{
++    const uint8_t *src = (const uint8_t *)macroman;
++    size_t srclen = strlen(macroman);
++    /* Worst case: every byte becomes 3 UTF-8 bytes */
++    uint8_t *buf = g_malloc(srclen * 3 + 1);
++    uint8_t *dst = buf;
++
++    for (size_t i = 0; i < srclen; i++) {
++        uint8_t ch = src[i];
++        if (ch < 0x80) {
++            /* ASCII range — check for Windows-illegal characters */
++            uint16_t esc = win32_escape_char(ch);
++            if (esc) {
++                /* Escape to SFM PUA codepoint (always 3 UTF-8 bytes) */
++                dst += unicode_to_utf8(esc, dst);
++            } else {
++                *dst++ = ch;
++            }
++        } else {
++            /* Mac Roman high byte — convert to Unicode */
++            uint16_t cp = macroman_to_unicode[ch - 0x80];
++            dst += unicode_to_utf8(cp, dst);
++        }
++    }
++    *dst = '\0';
++    return (char *)buf;
++}
++
++/*
++ * Decode one UTF-8 character from src, return the Unicode codepoint.
++ * Advances *pos by the number of bytes consumed.
++ * Returns 0xFFFD (replacement character) on invalid sequences.
++ */
++static inline uint16_t utf8_decode_one(const uint8_t *src, size_t len,
++                                       size_t *pos)
++{
++    size_t i = *pos;
++    uint8_t ch = src[i];
++
++    if (ch < 0x80) {
++        *pos = i + 1;
++        return ch;
++    } else if ((ch & 0xE0) == 0xC0 && i + 1 < len) {
++        uint16_t cp = ((ch & 0x1F) << 6) | (src[i + 1] & 0x3F);
++        *pos = i + 2;
++        return cp;
++    } else if ((ch & 0xF0) == 0xE0 && i + 2 < len) {
++        uint16_t cp = ((ch & 0x0F) << 12) |
++                      ((src[i + 1] & 0x3F) << 6) |
++                      (src[i + 2] & 0x3F);
++        *pos = i + 3;
++        return cp;
++    } else {
++        /* Invalid or 4-byte sequence (beyond BMP) — skip one byte */
++        *pos = i + 1;
++        return 0xFFFD;
++    }
++}
++
++/*
++ * Convert a UTF-8 string (from Windows filesystem) to Mac Roman encoding.
++ * Returns a newly allocated string (caller must g_free).
++ *
++ * SFM Private Use Area codepoints (U+F001-F027) are unescaped back to
++ * the original ASCII bytes that were escaped during macroman_to_utf8().
++ *
++ * Unicode codepoints that have a Mac Roman mapping are converted.
++ * Codepoints without a mapping are replaced with '?' (0x3F).
++ * ASCII (0x00-0x7F) passes through unchanged.
++ */
++static inline char *utf8_to_macroman(const char *utf8)
++{
++    const uint8_t *src = (const uint8_t *)utf8;
++    size_t srclen = strlen(utf8);
++    /* Output can never be longer than input (UTF-8 is always >= Mac Roman) */
++    uint8_t *buf = g_malloc(srclen + 1);
++    uint8_t *dst = buf;
++    size_t pos = 0;
++
++    while (pos < srclen) {
++        uint16_t cp = utf8_decode_one(src, srclen, &pos);
++
++        if (cp < 0x80) {
++            /* ASCII — pass through */
++            *dst++ = (uint8_t)cp;
++        } else {
++            /* Check if this is an SFM PUA escape first */
++            uint8_t unesc = win32_unescape_char(cp);
++            if (unesc) {
++                *dst++ = unesc;
++                continue;
++            }
++            /* Search the Mac Roman table for this codepoint */
++            uint8_t found = 0;
++            for (int j = 0; j < 128; j++) {
++                if (macroman_to_unicode[j] == cp) {
++                    *dst++ = (uint8_t)(j + 0x80);
++                    found = 1;
++                    break;
++                }
++            }
++            if (!found) {
++                *dst++ = '?';  /* No Mac Roman equivalent */
++            }
++        }
++    }
++    *dst = '\0';
++    return (char *)buf;
++}
++
++/*
++ * Check if a string contains any bytes that need encoding conversion.
++ * This includes non-ASCII bytes (0x80-0xFF) for Mac Roman conversion,
++ * and Windows-illegal characters that need SFM escaping.
++ */
++static inline bool needs_encoding_conversion(const char *s)
++{
++    for (const uint8_t *p = (const uint8_t *)s; *p; p++) {
++        if (*p >= 0x80) {
++            return true;
++        }
++        if (win32_escape_char(*p)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/*
++ * A guest name as stored on Windows: UTF-8 in the composed form (NFC)
++ * Windows uses, with characters NTFS rejects, and a trailing space or
++ * period, mapped to their SFM codepoints. A name that is not valid UTF-8
++ * is taken as Mac Roman.
++ */
++static inline char *win32_name_to_host(const char *name)
++{
++    g_autofree char *u = NULL;
++    GString *out;
++    const char *p;
++    uint8_t b[3];
++    uint16_t esc;
++
++    if (!strcmp(name, ".") || !strcmp(name, "..")) {
++        return g_strdup(name);
++    }
++    if (g_utf8_validate(name, -1, NULL)) {
++        u = g_utf8_normalize(name, -1, G_NORMALIZE_DEFAULT_COMPOSE);
++    } else {
++        u = macroman_to_utf8(name);
++    }
++    if (!u) {
++        u = g_strdup(name);
++    }
++    out = g_string_new(NULL);
++    for (p = u; *p; p++) {
++        esc = (uint8_t)*p < 0x80 ? win32_escape_char(*p) : 0;
++        if (!esc && p[1] == '\0' && (*p == ' ' || *p == '.')) {
++            esc = *p == ' ' ? 0xF028 : 0xF029;
++        }
++        if (esc) {
++            g_string_append_len(out, (char *)b, unicode_to_utf8(esc, b));
++        } else {
++            g_string_append_c(out, *p);
++        }
++    }
++    return g_string_free(out, FALSE);
++}
++
++/* The name a guest sees for a Windows name: SFM codepoints mapped back. */
++static inline char *win32_name_to_guest(const char *host)
++{
++    GString *out;
++    const char *p, *next;
++    gunichar c;
++    uint8_t ch;
++
++    if (!g_utf8_validate(host, -1, NULL)) {
++        return g_strdup(host);
++    }
++    out = g_string_new(NULL);
++    for (p = host; *p; p = next) {
++        next = g_utf8_next_char(p);
++        c = g_utf8_get_char(p);
++        ch = c <= 0xFFFF ? win32_unescape_char(c) : 0;
++        if (ch) {
++            g_string_append_c(out, ch);
++        } else {
++            g_string_append_len(out, p, next - p);
++        }
++    }
++    return g_string_free(out, FALSE);
++}
++
++#endif /* QEMU_9P_MACROMAN_H */
+diff --git a/hw/9pfs/9p-synth.c b/hw/9pfs/9p-synth.c
+index b3743f6..3c57cff 100644
+--- a/hw/9pfs/9p-synth.c
++++ b/hw/9pfs/9p-synth.c
+@@ -146,8 +146,10 @@ static void synth_fill_statbuf(V9fsSynthNode *node, struct stat *stbuf)
+     stbuf->st_gid = 0;
+     stbuf->st_rdev = 0;
+     stbuf->st_size = 0;
++#ifndef _WIN32
+     stbuf->st_blksize = 0;
+     stbuf->st_blocks = 0;
++#endif
+     stbuf->st_atime = 0;
+     stbuf->st_mtime = 0;
+     stbuf->st_ctime = 0;
+@@ -230,9 +232,13 @@ static void synth_direntry(V9fsSynthNode *node,
+     entry->d_ino = node->attr->inode;
+ #ifdef CONFIG_DARWIN
+     entry->d_seekoff = off + 1;
++#else
++#ifdef _WIN32
++    entry->d_namlen = (unsigned short)(off + 1);
+ #else
+     entry->d_off = off + 1;
+ #endif
++#endif
+ }
+ 
+ static struct dirent *synth_get_dentry(V9fsSynthNode *dir,
+diff --git a/hw/9pfs/9p-util-win32.c b/hw/9pfs/9p-util-win32.c
+new file mode 100644
+index 0000000..c72f36d
+--- /dev/null
++++ b/hw/9pfs/9p-util-win32.c
+@@ -0,0 +1,51 @@
++/*
++ * 9p utilities (Windows Implementation)
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or later.
++ * See the COPYING file in the top-level directory.
++ */
++
++#include "qemu/osdep.h"
++#include <dirent.h>
++#include "9p-util.h"
++
++/*
++ * On Windows, the dirfd-based xattr functions are not used.
++ * The macos_compat layer in 9p-local-win32.c handles Apple xattrs
++ * using NTFS Alternate Data Streams via path-based APIs.
++ *
++ * These stubs satisfy the linker for code paths that reference them.
++ */
++
++ssize_t fgetxattrat_nofollow(int dirfd, const char *filename, const char *name,
++                             void *value, size_t size)
++{
++    errno = ENOTSUP;
++    return -1;
++}
++
++ssize_t flistxattrat_nofollow(int dirfd, const char *filename,
++                              char *list, size_t size)
++{
++    return 0;
++}
++
++ssize_t fremovexattrat_nofollow(int dirfd, const char *filename,
++                                const char *name)
++{
++    errno = ENOTSUP;
++    return -1;
++}
++
++int fsetxattrat_nofollow(int dirfd, const char *filename, const char *name,
++                         void *value, size_t size, int flags)
++{
++    errno = ENOTSUP;
++    return -1;
++}
++
++int qemu_mknodat(int dirfd, const char *filename, mode_t mode, dev_t dev)
++{
++    errno = ENOTSUP;
++    return -1;
++}
+diff --git a/hw/9pfs/9p-util.h b/hw/9pfs/9p-util.h
+index 8dfa803..0098340 100644
+--- a/hw/9pfs/9p-util.h
++++ b/hw/9pfs/9p-util.h
+@@ -14,6 +14,109 @@
+ #define QEMU_9P_UTIL_H
+ 
+ #include "qemu/error-report.h"
++#include <dirent.h>
++
++#ifdef _WIN32
++/*
++ * Windows/MinGW compatibility: define POSIX constants and types
++ * that are missing from the MinGW headers.
++ */
++#ifndef O_DIRECTORY
++#define O_DIRECTORY 0
++#endif
++#ifndef O_NOFOLLOW
++#define O_NOFOLLOW  0
++#endif
++#ifndef O_NOCTTY
++#define O_NOCTTY    0
++#endif
++#ifndef O_NONBLOCK
++#define O_NONBLOCK  0
++#endif
++#ifndef O_NOATIME
++#define O_NOATIME   0
++#endif
++#ifndef O_PATH
++#define O_PATH      0
++#endif
++#ifndef O_DSYNC
++#define O_DSYNC     0
++#endif
++#ifndef O_SYNC
++#define O_SYNC      0
++#endif
++#ifndef O_ASYNC
++#define O_ASYNC     0
++#endif
++#ifndef FASYNC
++#define FASYNC      0
++#endif
++#ifndef O_DIRECT
++#define O_DIRECT    0
++#endif
++#ifndef O_LARGEFILE
++#define O_LARGEFILE 0
++#endif
++#ifndef O_CLOEXEC
++#define O_CLOEXEC   0
++#endif
++#ifndef XATTR_CREATE
++#define XATTR_CREATE    0x1
++#endif
++#ifndef XATTR_REPLACE
++#define XATTR_REPLACE   0x2
++#endif
++#ifndef S_IFLNK
++#define S_IFLNK  0xA000
++#endif
++#ifndef S_IFSOCK
++#define S_IFSOCK 0xC000
++#endif
++#ifndef S_ISLNK
++#define S_ISLNK(m)  (((m) & S_IFMT) == S_IFLNK)
++#endif
++#ifndef S_ISSOCK
++#define S_ISSOCK(m) (((m) & S_IFMT) == S_IFSOCK)
++#endif
++/* setuid/setgid/sticky bits */
++#ifndef S_ISUID
++#define S_ISUID 04000
++#endif
++#ifndef S_ISGID
++#define S_ISGID 02000
++#endif
++#ifndef S_ISVTX
++#define S_ISVTX 01000
++#endif
++/* AT_* constants */
++#ifndef AT_REMOVEDIR
++#define AT_REMOVEDIR        0x200
++#endif
++#ifndef AT_SYMLINK_NOFOLLOW
++#define AT_SYMLINK_NOFOLLOW 0x100
++#endif
++/* utimensat constants */
++#ifndef UTIME_NOW
++#define UTIME_NOW  ((1L << 30) - 1L)
++#endif
++#ifndef UTIME_OMIT
++#define UTIME_OMIT ((1L << 30) - 2L)
++#endif
++/* major/minor/makedev - Windows has no device number encoding */
++#ifndef major
++#define major(dev) 0
++#endif
++#ifndef minor
++#define minor(dev) ((unsigned int)(dev))
++#endif
++#ifndef makedev
++#define makedev(ma, mi) ((dev_t)(mi))
++#endif
++/* xattr size limit */
++#ifndef XATTR_SIZE_MAX
++#define XATTR_SIZE_MAX 65536
++#endif
++#endif /* _WIN32 */
+ 
+ #ifdef O_PATH
+ #define O_PATH_9P_UTIL O_PATH
+@@ -26,9 +129,13 @@
+  * FreeBSD does not have these flags, so we can only emulate their intended
+  * behaviour (racily).
+  */
++#ifndef XATTR_CREATE
+ #define XATTR_CREATE    0x1
++#endif
++#ifndef XATTR_REPLACE
+ #define XATTR_REPLACE   0x2
+ #endif
++#endif
+ 
+ #if !defined(CONFIG_LINUX)
+ 
+@@ -64,6 +171,12 @@ static inline uint64_t host_dev_to_dotl_dev(dev_t dev)
+ {
+ #ifdef CONFIG_LINUX
+     return dev;
++#elif defined(_WIN32)
++    /*
++     * Windows dev_t is simple (no major/minor encoding).
++     * Return it via makedev_dotl with dev as minor, 0 as major.
++     */
++    return makedev_dotl(0, (uint32_t)dev);
+ #else
+     return makedev_dotl(major(dev), minor(dev));
+ #endif
+@@ -88,11 +201,44 @@ static inline int errno_to_dotl(int err) {
+         err = 40; /* ==ELOOP on Linux */
+     } else if (err == ENOATTR) {
+         err = 61; /* ==ENODATA on Linux */
++    } else if (err == ENODATA) {
++        err = 61; /* ==ENODATA on Linux */
+     } else if (err == ENOTSUP) {
+         err = 95; /* ==EOPNOTSUPP on Linux */
+     } else if (err == EOPNOTSUPP) {
+         err = 95; /* ==EOPNOTSUPP on Linux */
+     }
++#elif defined(_WIN32)
++    /*
++     * Windows/MinGW errno values mostly match Linux for common errors.
++     * Translate the ones that differ.
++     */
++    switch (err) {
++    case EPERM:         err = 1; break;
++    case ENOENT:        err = 2; break;
++    case EIO:           err = 5; break;
++    case ENXIO:         err = 6; break;
++    case EBADF:         err = 9; break;
++    case ENOMEM:        err = 12; break;
++    case EACCES:        err = 13; break;
++    case EBUSY:         err = 16; break;
++    case EEXIST:        err = 17; break;
++    case ENODEV:        err = 19; break;
++    case ENOTDIR:       err = 20; break;
++    case EISDIR:        err = 21; break;
++    case EINVAL:        err = 22; break;
++    case EMFILE:        err = 24; break;
++    case ENOSPC:        err = 28; break;
++    case ENAMETOOLONG:  err = 36; break;
++    case ENOTEMPTY:     err = 39; break;
++#ifdef ENODATA
++    case ENODATA:       err = 61; break; /* UCRT defines as 120 */
++#endif
++#ifdef ENOTSUP
++    case ENOTSUP:       err = 95; break;
++#endif
++    default: break; /* hope for the best */
++    }
+ #else
+ #error Missing errno translation to Linux for this host system
+ #endif
+@@ -101,10 +247,15 @@ static inline int errno_to_dotl(int err) {
+ 
+ #ifdef CONFIG_DARWIN
+ #define qemu_fgetxattr(...) fgetxattr(__VA_ARGS__, 0, 0)
++#elif defined(_WIN32)
++/* No fgetxattr on Windows; the macos_compat layer handles xattrs */
++#define qemu_fgetxattr(fd, name, value, size) (-1)
+ #else
+ #define qemu_fgetxattr fgetxattr
+ #endif
+ 
++#ifndef _WIN32
++/* POSIX *at() functions - not available on Windows */
+ #define qemu_openat     openat
+ #define qemu_fstat      fstat
+ #define qemu_fstatat    fstatat
+@@ -113,6 +264,7 @@ static inline int errno_to_dotl(int err) {
+ #define qemu_utimensat  utimensat
+ #define qemu_unlinkat   unlinkat
+ #define qemu_futimens   futimens
++#endif
+ 
+ static inline void close_preserve_errno(int fd)
+ {
+@@ -121,6 +273,7 @@ static inline void close_preserve_errno(int fd)
+     errno = serrno;
+ }
+ 
++#ifndef _WIN32
+ /**
+  * close_if_special_file() - Close @fd if neither regular file nor directory.
+  *
+@@ -210,6 +363,7 @@ again:
+     }
+     return fd;
+ }
++#endif /* !_WIN32 */
+ 
+ #ifdef CONFIG_FREEBSD
+ ssize_t fgetxattr(int dirfd, const char *name, void *value, size_t size);
+@@ -229,15 +383,62 @@ ssize_t fremovexattrat_nofollow(int dirfd, const char *filename,
+  * so ensure it is manually injected earlier and call here when
+  * needed.
+  */
++
++/* Ensure DT_* constants are available on all platforms */
++#ifndef DT_UNKNOWN
++#define DT_UNKNOWN 0
++#endif
++#ifndef DT_DIR
++#define DT_DIR 4
++#endif
++#ifndef DT_REG
++#define DT_REG 8
++#endif
++
+ static inline off_t qemu_dirent_off(struct dirent *dent)
+ {
+ #ifdef CONFIG_DARWIN
+     return dent->d_seekoff;
++#elif defined(_WIN32)
++    /*
++     * Windows/MinGW dirent has no d_off or d_seekoff.
++     * We store the telldir() value (snapshot position) in d_namlen,
++     * which is unused by QEMU on Windows (we use strlen(d_name) instead).
++     * d_ino is reserved for the real NTFS file index (inode equivalent)
++     * which is needed for correct 9P QID path generation.
++     * See local_readdir in 9p-local-win32.c.
++     */
++    return (off_t)dent->d_namlen;
+ #else
+     return dent->d_off;
+ #endif
+ }
+ 
++/**
++ * qemu_dirent_type() - Return the d_type for a directory entry.
++ *
++ * On most POSIX systems, struct dirent has a d_type member.
++ * On Windows/MinGW, struct dirent lacks d_type.  Our directory
++ * snapshot code (9p-local-win32.c) stores the type in d_reclen
++ * instead, since that field is unused on Windows.
++ *
++ * Returns DT_DIR, DT_REG, or DT_UNKNOWN.
++ */
++static inline unsigned char qemu_dirent_type(struct dirent *dent)
++{
++#ifdef _WIN32
++    /*
++     * MinGW struct dirent has no d_type.  Our Win32 snapshot code
++     * stores the file type (DT_DIR / DT_REG) in d_reclen.
++     */
++    return (unsigned char)dent->d_reclen;
++#elif defined(_DIRENT_HAVE_D_TYPE) || defined(CONFIG_DARWIN)
++    return dent->d_type;
++#else
++    return DT_UNKNOWN;
++#endif
++}
++
+ /**
+  * qemu_dirent_dup() - Duplicate directory entry @dent.
+  *
+diff --git a/hw/9pfs/9p-win32-compat.h b/hw/9pfs/9p-win32-compat.h
+new file mode 100644
+index 0000000..5939282
+--- /dev/null
++++ b/hw/9pfs/9p-win32-compat.h
+@@ -0,0 +1,163 @@
++/*
++ * 9p Win32 compatibility definitions
++ *
++ * Provides missing POSIX definitions for building 9pfs on Windows/MinGW.
++ *
++ * Copyright (c) 2025
++ * License: GNU GPL v2 or later
++ */
++
++#ifndef QEMU_9P_WIN32_COMPAT_H
++#define QEMU_9P_WIN32_COMPAT_H
++
++#ifdef _WIN32
++
++#include <sys/types.h>
++#include <sys/stat.h>
++
++/*
++ * POSIX open flags not available on Windows.
++ * Define as zero so they compile but have no effect.
++ */
++#ifndef O_NOCTTY
++#define O_NOCTTY    0
++#endif
++#ifndef O_NONBLOCK
++#define O_NONBLOCK  0
++#endif
++#ifndef O_DSYNC
++#define O_DSYNC     0
++#endif
++#ifndef O_DIRECT
++#define O_DIRECT    0
++#endif
++#ifndef O_NOFOLLOW
++#define O_NOFOLLOW  0
++#endif
++#ifndef O_NOATIME
++#define O_NOATIME   0
++#endif
++#ifndef O_SYNC
++#define O_SYNC      0
++#endif
++#ifndef O_ASYNC
++#define O_ASYNC     0
++#endif
++#ifndef O_DIRECTORY
++#define O_DIRECTORY 0
++#endif
++#ifndef O_PATH
++#define O_PATH      0
++#endif
++#ifndef O_LARGEFILE
++#define O_LARGEFILE 0
++#endif
++#ifndef O_CLOEXEC
++#define O_CLOEXEC   0
++#endif
++
++/*
++ * POSIX types not available on Windows
++ */
++#ifndef uid_t
++typedef unsigned int uid_t;
++#endif
++#ifndef gid_t
++typedef unsigned int gid_t;
++#endif
++
++/*
++ * AT_* constants for unlinkat/renameat
++ */
++#ifndef AT_REMOVEDIR
++#define AT_REMOVEDIR        0x200
++#endif
++#ifndef AT_SYMLINK_NOFOLLOW
++#define AT_SYMLINK_NOFOLLOW 0x100
++#endif
++#ifndef AT_FDCWD
++#define AT_FDCWD            -100
++#endif
++
++/*
++ * POSIX symlink mode bits
++ */
++#ifndef S_IFLNK
++#define S_IFLNK     0xA000
++#endif
++#ifndef S_IFSOCK
++#define S_IFSOCK     0xC000
++#endif
++#ifndef S_ISLNK
++#define S_ISLNK(m)  (((m) & S_IFMT) == S_IFLNK)
++#endif
++#ifndef S_ISSOCK
++#define S_ISSOCK(m) (((m) & S_IFMT) == S_IFSOCK)
++#endif
++
++/*
++ * Xattr-related constants
++ */
++#ifndef ENOATTR
++#define ENOATTR     ENODATA
++#endif
++#ifndef ENODATA
++#define ENODATA     61
++#endif
++#ifndef ENOTSUP
++#define ENOTSUP     95
++#endif
++#ifndef EOPNOTSUPP
++#define EOPNOTSUPP  95
++#endif
++
++/*
++ * dirent d_type constants (MinGW does not define these).
++ */
++#ifndef DT_UNKNOWN
++#define DT_UNKNOWN  0
++#endif
++#ifndef DT_DIR
++#define DT_DIR      4
++#endif
++#ifndef DT_REG
++#define DT_REG      8
++#endif
++#ifndef DT_LNK
++#define DT_LNK     10
++#endif
++
++/*
++ * statfs structure for Windows.
++ * Only the fields that the 9P protocol needs are populated.
++ */
++struct statfs {
++    long f_type;
++    long f_bsize;
++    long long f_blocks;
++    long long f_bfree;
++    long long f_bavail;
++    long long f_files;
++    long long f_ffree;
++    long f_namelen;
++};
++
++/*
++ * timespec may or may not be defined in MinGW.
++ * The QEMU osdep.h usually handles this.
++ */
++
++/*
++ * iovec for scatter/gather I/O
++ * MinGW should have this via QEMU's osdep.h
++ */
++
++/*
++ * Errno translation: Windows errno values differ from Linux.
++ * The 9P protocol sends Linux errno values to guests.
++ * NOTE: errno_to_dotl() is defined in 9p-util.h, which is the
++ * canonical location used throughout the 9pfs codebase.
++ */
++
++#endif /* _WIN32 */
++#endif /* QEMU_9P_WIN32_COMPAT_H */
+diff --git a/hw/9pfs/9p-xattr-user.c b/hw/9pfs/9p-xattr-user.c
+index 535677e..c2cfe79 100644
+--- a/hw/9pfs/9p-xattr-user.c
++++ b/hw/9pfs/9p-xattr-user.c
+@@ -112,3 +112,11 @@ XattrOperations passthrough_user_xattr = {
+     .listxattr = pt_listxattr,
+     .removexattr = pt_removexattr,
+ };
++
++XattrOperations passthrough_apple_xattr = {
++    .name = "com.apple.",
++    .getxattr = pt_getxattr,
++    .setxattr = pt_setxattr,
++    .listxattr = pt_listxattr,
++    .removexattr = pt_removexattr,
++};
+diff --git a/hw/9pfs/9p-xattr.c b/hw/9pfs/9p-xattr.c
+index 9ae69dd..516d5cd 100644
+--- a/hw/9pfs/9p-xattr.c
++++ b/hw/9pfs/9p-xattr.c
+@@ -78,6 +78,7 @@ ssize_t v9fs_list_xattr(FsContext *ctx, const char *path,
+     char *orig_value, *orig_value_start;
+     ssize_t xattr_len, parsed_len = 0, attr_len;
+     char *dirpath, *name;
++#ifndef _WIN32
+     int dirfd;
+ 
+     /* Get the actual len */
+@@ -101,6 +102,21 @@ ssize_t v9fs_list_xattr(FsContext *ctx, const char *path,
+     xattr_len = flistxattrat_nofollow(dirfd, name, orig_value, xattr_len);
+     g_free(name);
+     close_preserve_errno(dirfd);
++#else
++    /* On Windows, use the stub flistxattrat_nofollow (returns 0) */
++    dirpath = g_path_get_dirname(path);
++    name = g_path_get_basename(path);
++    xattr_len = flistxattrat_nofollow(-1, name, value, 0);
++    if (xattr_len <= 0) {
++        g_free(name);
++        g_free(dirpath);
++        return xattr_len;
++    }
++    orig_value = g_malloc(xattr_len);
++    xattr_len = flistxattrat_nofollow(-1, name, orig_value, xattr_len);
++    g_free(name);
++    g_free(dirpath);
++#endif
+     if (xattr_len < 0) {
+         g_free(orig_value);
+         return -1;
+@@ -166,6 +182,9 @@ int v9fs_remove_xattr(FsContext *ctx,
+ ssize_t local_getxattr_nofollow(FsContext *ctx, const char *path,
+                                 const char *name, void *value, size_t size)
+ {
++#ifdef _WIN32
++    return fgetxattrat_nofollow(-1, path, name, value, size);
++#else
+     char *dirpath = g_path_get_dirname(path);
+     char *filename = g_path_get_basename(path);
+     int dirfd;
+@@ -182,6 +201,7 @@ out:
+     g_free(dirpath);
+     g_free(filename);
+     return ret;
++#endif
+ }
+ 
+ ssize_t pt_getxattr(FsContext *ctx, const char *path, const char *name,
+@@ -194,6 +214,9 @@ ssize_t local_setxattr_nofollow(FsContext *ctx, const char *path,
+                                 const char *name, void *value, size_t size,
+                                 int flags)
+ {
++#ifdef _WIN32
++    return fsetxattrat_nofollow(-1, path, name, value, size, flags);
++#else
+     char *dirpath = g_path_get_dirname(path);
+     char *filename = g_path_get_basename(path);
+     int dirfd;
+@@ -210,6 +233,7 @@ out:
+     g_free(dirpath);
+     g_free(filename);
+     return ret;
++#endif
+ }
+ 
+ int pt_setxattr(FsContext *ctx, const char *path, const char *name, void *value,
+@@ -221,6 +245,9 @@ int pt_setxattr(FsContext *ctx, const char *path, const char *name, void *value,
+ ssize_t local_removexattr_nofollow(FsContext *ctx, const char *path,
+                                    const char *name)
+ {
++#ifdef _WIN32
++    return fremovexattrat_nofollow(-1, path, name);
++#else
+     char *dirpath = g_path_get_dirname(path);
+     char *filename = g_path_get_basename(path);
+     int dirfd;
+@@ -237,6 +264,7 @@ out:
+     g_free(dirpath);
+     g_free(filename);
+     return ret;
++#endif
+ }
+ 
+ int pt_removexattr(FsContext *ctx, const char *path, const char *name)
+@@ -272,20 +300,28 @@ int notsup_removexattr(FsContext *ctx, const char *path, const char *name)
+ 
+ XattrOperations *mapped_xattr_ops[] = {
+     &mapped_user_xattr,
++#ifndef _WIN32
+     &mapped_pacl_xattr,
+     &mapped_dacl_xattr,
++#endif
+     NULL,
+ };
+ 
+ XattrOperations *passthrough_xattr_ops[] = {
+     &passthrough_user_xattr,
++    &passthrough_apple_xattr,
++#ifndef _WIN32
+     &passthrough_acl_xattr,
++#endif
+     NULL,
+ };
+ 
+ /* for .user none model should be same as passthrough */
+ XattrOperations *none_xattr_ops[] = {
+     &passthrough_user_xattr,
++    &passthrough_apple_xattr,
++#ifndef _WIN32
+     &none_acl_xattr,
++#endif
+     NULL,
+ };
+diff --git a/hw/9pfs/9p-xattr.h b/hw/9pfs/9p-xattr.h
+index 35bcd24..314938d 100644
+--- a/hw/9pfs/9p-xattr.h
++++ b/hw/9pfs/9p-xattr.h
+@@ -38,6 +38,7 @@ ssize_t local_removexattr_nofollow(FsContext *ctx, const char *path,
+ 
+ extern XattrOperations mapped_user_xattr;
+ extern XattrOperations passthrough_user_xattr;
++extern XattrOperations passthrough_apple_xattr;
+ 
+ extern XattrOperations mapped_pacl_xattr;
+ extern XattrOperations mapped_dacl_xattr;
+diff --git a/hw/9pfs/9p.c b/hw/9pfs/9p.c
+index 936e4e9..06a526d 100644
+--- a/hw/9pfs/9p.c
++++ b/hw/9pfs/9p.c
+@@ -265,6 +265,31 @@ static size_t v9fs_string_size(V9fsString *str)
+     return str->size;
+ }
+ 
++static int xattr_fid_count_inc(V9fsPDU *pdu)
++{
++    V9fsState *s = pdu->s;
++
++    if (s->ctx.xattr_fid_limit > 0 &&
++        s->ctx.xattr_fid_count >= s->ctx.xattr_fid_limit) {
++        error_report_once("9pfs: xattr_fid_count limit exceeded "
++                          "(configurable by option 'max_xattr').");
++        return -ENOSPC;
++    }
++    s->ctx.xattr_fid_count++;
++    return 0;
++}
++
++static void xattr_fid_count_decr(V9fsPDU *pdu)
++{
++    V9fsState *s = pdu->s;
++
++    if (s->ctx.xattr_fid_count > 0) {
++        s->ctx.xattr_fid_count--;
++    } else {
++        error_report_once("9pfs: xattr_fid_count underflow detected");
++    }
++}
++
+ /*
+  * returns 0 if fid got re-opened, 1 if not, < 0 on error
+  */
+@@ -397,6 +422,7 @@ static int coroutine_fn free_fid(V9fsPDU *pdu, V9fsFidState *fidp)
+         }
+     } else if (fidp->fid_type == P9_FID_XATTR) {
+         retval = v9fs_xattr_fid_clunk(pdu, fidp);
++        xattr_fid_count_decr(pdu);
+     }
+     v9fs_path_free(&fidp->path);
+     g_free(fidp);
+@@ -634,6 +660,8 @@ static void coroutine_fn virtfs_reset(V9fsPDU *pdu)
+         fidp->clunked = true;
+         put_fid(pdu, fidp);
+     }
++
++    s->ctx.xattr_fid_count = 0;
+ }
+ 
+ #define P9_QID_TYPE_DIR         0x80
+@@ -995,7 +1023,6 @@ static int qid_path_suffixmap(V9fsPDU *pdu, const struct stat *stbuf,
+ static int stat_to_qid(V9fsPDU *pdu, const struct stat *stbuf, V9fsQID *qidp)
+ {
+     int err;
+-    size_t size;
+ 
+     if (pdu->s->ctx.export_flags & V9FS_REMAP_INODES) {
+         /* map inode+device to qid path (fast path) */
+@@ -1008,6 +1035,16 @@ static int stat_to_qid(V9fsPDU *pdu, const struct stat *stbuf, V9fsQID *qidp)
+             return err;
+         }
+     } else {
++#ifdef _WIN32
++        /*
++         * On Windows all files in an export share the same volume, so
++         * skip the multi-device check.  MinGW's st_ino is only 16 bits
++         * (unsigned short) -- far too small for unique QID paths.
++         * win32_stat() stores the low 32 bits of the NTFS file index in
++         * st_rdev (which is unused on Windows).  Use that directly.
++         */
++        qidp->path = (uint64_t)(uint32_t)stbuf->st_rdev;
++#else
+         if (pdu->s->dev_id != stbuf->st_dev) {
+             if (pdu->s->ctx.export_flags & V9FS_FORBID_MULTIDEVS) {
+                 error_report_once(
+@@ -1028,8 +1065,11 @@ static int stat_to_qid(V9fsPDU *pdu, const struct stat *stbuf, V9fsQID *qidp)
+             }
+         }
+         memset(&qidp->path, 0, sizeof(qidp->path));
+-        size = MIN(sizeof(stbuf->st_ino), sizeof(qidp->path));
+-        memcpy(&qidp->path, &stbuf->st_ino, size);
++        {
++            size_t size = MIN(sizeof(stbuf->st_ino), sizeof(qidp->path));
++            memcpy(&qidp->path, &stbuf->st_ino, size);
++        }
++#endif
+     }
+ 
+     qidp->version = stbuf->st_mtime ^ (stbuf->st_size << 8);
+@@ -1368,7 +1408,11 @@ static int32_t blksize_to_iounit(const V9fsPDU *pdu, int32_t blksize)
+ 
+ static int32_t stat_to_iounit(const V9fsPDU *pdu, const struct stat *stbuf)
+ {
++#ifdef _WIN32
++    return blksize_to_iounit(pdu, 4096);
++#else
+     return blksize_to_iounit(pdu, stbuf->st_blksize);
++#endif
+ }
+ 
+ static int stat_to_v9stat_dotl(V9fsPDU *pdu, const struct stat *stbuf,
+@@ -1383,7 +1427,11 @@ static int stat_to_v9stat_dotl(V9fsPDU *pdu, const struct stat *stbuf,
+     v9lstat->st_rdev = host_dev_to_dotl_dev(stbuf->st_rdev);
+     v9lstat->st_size = stbuf->st_size;
+     v9lstat->st_blksize = stat_to_iounit(pdu, stbuf);
++#ifdef _WIN32
++    v9lstat->st_blocks = stbuf->st_size / 512;
++#else
+     v9lstat->st_blocks = stbuf->st_blocks;
++#endif
+     v9lstat->st_atime_sec = stbuf->st_atime;
+     v9lstat->st_mtime_sec = stbuf->st_mtime;
+     v9lstat->st_ctime_sec = stbuf->st_ctime;
+@@ -1391,6 +1439,10 @@ static int stat_to_v9stat_dotl(V9fsPDU *pdu, const struct stat *stbuf,
+     v9lstat->st_atime_nsec = stbuf->st_atimespec.tv_nsec;
+     v9lstat->st_mtime_nsec = stbuf->st_mtimespec.tv_nsec;
+     v9lstat->st_ctime_nsec = stbuf->st_ctimespec.tv_nsec;
++#elif defined(_WIN32)
++    v9lstat->st_atime_nsec = 0;
++    v9lstat->st_mtime_nsec = 0;
++    v9lstat->st_ctime_nsec = 0;
+ #else
+     v9lstat->st_atime_nsec = stbuf->st_atim.tv_nsec;
+     v9lstat->st_mtime_nsec = stbuf->st_mtim.tv_nsec;
+@@ -2610,11 +2662,21 @@ static int coroutine_fn v9fs_do_readdir(V9fsPDU *pdu, V9fsFidState *fidp,
+              * user would get that error anyway when accessing those
+              * files/dirs through other ways.
+              */
++            memset(&qid.path, 0, sizeof(qid.path));
+             size = MIN(sizeof(dent->d_ino), sizeof(qid.path));
+             memcpy(&qid.path, &dent->d_ino, size);
+-            /* Fill the other fields with dummy values */
+-            qid.type = 0;
+             qid.version = 0;
++            /*
++             * Set qid.type from d_type so the client knows whether
++             * this entry is a directory.  On POSIX hosts d_type comes
++             * from the kernel; on Windows our directory snapshot
++             * populates it via GetFileAttributesW.
++             */
++            if (qemu_dirent_type(dent) == DT_DIR) {
++                qid.type = P9_QID_TYPE_DIR;
++            } else {
++                qid.type = 0;
++            }
+         }
+ 
+         off = qemu_dirent_off(dent);
+@@ -2624,7 +2686,7 @@ static int coroutine_fn v9fs_do_readdir(V9fsPDU *pdu, V9fsFidState *fidp,
+         /* 11 = 7 + 4 (7 = start offset, 4 = space for storing count) */
+         len = pdu_marshal(pdu, 11 + count, "Qqbs",
+                           &qid, off,
+-                          dent->d_type, &name);
++                          qemu_dirent_type(dent), &name);
+ 
+         v9fs_string_free(&name);
+ 
+@@ -3707,6 +3769,9 @@ static int v9fs_fill_statfs(V9fsState *s, V9fsPDU *pdu, struct statfs *stbuf)
+     fsid_val = (unsigned int)stbuf->f_fsid.val[0] |
+                (unsigned long long)stbuf->f_fsid.val[1] << 32;
+     f_namelen = NAME_MAX;
++#elif defined(_WIN32)
++    fsid_val = 0;
++    f_namelen = stbuf->f_namelen;
+ #else
+     fsid_val = (unsigned int) stbuf->f_fsid.__val[0] |
+                (unsigned long long)stbuf->f_fsid.__val[1] << 32;
+@@ -4015,6 +4080,11 @@ static void coroutine_fn v9fs_xattrwalk(void *opaque)
+             clunk_fid(s, xattr_fidp->fid);
+             goto out;
+         }
++        err = xattr_fid_count_inc(pdu);
++        if (err < 0) {
++            clunk_fid(s, xattr_fidp->fid);
++            goto out;
++        }
+         /*
+          * Read the xattr value
+          */
+@@ -4048,6 +4118,11 @@ static void coroutine_fn v9fs_xattrwalk(void *opaque)
+             clunk_fid(s, xattr_fidp->fid);
+             goto out;
+         }
++        err = xattr_fid_count_inc(pdu);
++        if (err < 0) {
++            clunk_fid(s, xattr_fidp->fid);
++            goto out;
++        }
+         /*
+          * Read the xattr value
+          */
+@@ -4082,29 +4157,36 @@ out_nofid:
+ }
+ 
+ #if defined(CONFIG_LINUX)
+-/* Currently, only Linux has XATTR_SIZE_MAX */
+-#define P9_XATTR_SIZE_MAX XATTR_SIZE_MAX
++/*
++ * Linux kernel xattrs are limited to 64KB (XATTR_SIZE_MAX), but Mac OS 9
++ * resource forks transported over the 9P xattr channel can be much larger.
++ * The macos-compat backend uses sidecar files for forks exceeding the xattr
++ * limit, so the 9P protocol layer must allow the full 16 MB through.
++ */
++#define P9_XATTR_SIZE_MAX (16 * 1024 * 1024)
+ #elif defined(CONFIG_DARWIN)
+ /*
+- * Darwin doesn't seem to define a maximum xattr size in its user
+- * space header, so manually configure it across platforms as 64k.
+- *
+- * Having no limit at all can lead to QEMU crashing during large g_malloc()
+- * calls. Because QEMU does not currently support macOS guests, the below
+- * preliminary solution only works due to its being a reflection of the limit of
+- * Linux guests.
++ * APFS/HFS+ xattrs on macOS have no 64KB limit.  Mac OS 9 resource forks
++ * (transported over the 9P xattr channel by classicvirtio) can be several
++ * megabytes for complex applications.  The classic Mac Resource Manager
++ * supports forks up to 16 MB.
+  */
+-#define P9_XATTR_SIZE_MAX 65536
++#define P9_XATTR_SIZE_MAX (16 * 1024 * 1024)
+ #elif defined(CONFIG_FREEBSD)
+ /*
+- * FreeBSD similarly doesn't define a maximum xattr size, the limit is
+- * filesystem dependent.  On UFS filesystems it's 2 times the filesystem block
+- * size, typically 32KB.  On ZFS it depends on the value of the xattr property;
+- * with the default value there is no limit, and with xattr=sa it is 64KB.
+- *
+- * So, a limit of 64k seems reasonable here too.
++ * FreeBSD xattr limits vary by filesystem (32KB on UFS, 64KB on ZFS with
++ * xattr=sa, unlimited on ZFS default).  Mac OS 9 resource forks use sidecar
++ * files for larger data, so the 9P protocol layer must allow up to 16 MB.
+  */
+-#define P9_XATTR_SIZE_MAX 65536
++#define P9_XATTR_SIZE_MAX (16 * 1024 * 1024)
++#elif defined(_WIN32)
++/*
++ * On Windows, xattrs are emulated via NTFS Alternate Data Streams or sidecar
++ * files -- neither has a 64KB limit.  Mac OS 9 resource forks (transported
++ * over the 9P xattr channel by classicvirtio) can be several megabytes for
++ * complex applications.  The Mac OS Resource Manager supports forks up to 16 MB.
++ */
++#define P9_XATTR_SIZE_MAX (16 * 1024 * 1024)
+ #else
+ #error Missing definition for P9_XATTR_SIZE_MAX for this host system
+ #endif
+@@ -4156,6 +4238,11 @@ static void coroutine_fn v9fs_xattrcreate(void *opaque)
+         goto out_put_fid;
+     }
+ 
++    err = xattr_fid_count_inc(pdu);
++    if (err < 0) {
++        goto out_put_fid;
++    }
++
+     /* Make the file fid point to xattr */
+     xattr_fidp = file_fidp;
+     xattr_fidp->fid_type = P9_FID_XATTR;
+@@ -4417,6 +4504,9 @@ int v9fs_device_realize_common(V9fsState *s, const V9fsTransport *t,
+ 
+     s->reclaiming = false;
+ 
++    s->ctx.xattr_fid_limit = fse->max_xattr;
++    s->ctx.xattr_fid_count = 0;
++
+     rc = 0;
+ out:
+     if (rc) {
+@@ -4477,6 +4567,10 @@ void v9fs_reset(V9fsState *s)
+ 
+ static void __attribute__((__constructor__)) v9fs_set_fd_limit(void)
+ {
++#ifdef _WIN32
++    open_fd_hw = 512;
++    open_fd_rc = 256;
++#else
+     struct rlimit rlim;
+     if (getrlimit(RLIMIT_NOFILE, &rlim) < 0) {
+         error_report("Failed to get the resource limit");
+@@ -4484,4 +4578,5 @@ static void __attribute__((__constructor__)) v9fs_set_fd_limit(void)
+     }
+     open_fd_hw = rlim.rlim_cur - MIN(400, rlim.rlim_cur / 3);
+     open_fd_rc = rlim.rlim_cur / 2;
++#endif
+ }
+diff --git a/hw/9pfs/9p.h b/hw/9pfs/9p.h
+index b2df659..2c9396b 100644
+--- a/hw/9pfs/9p.h
++++ b/hw/9pfs/9p.h
+@@ -3,7 +3,9 @@
+ 
+ #include <dirent.h>
+ #include <utime.h>
++#ifndef _WIN32
+ #include <sys/resource.h>
++#endif
+ #include "fsdev/file-op-9p.h"
+ #include "fsdev/9p-iov-marshal.h"
+ #include "qemu/thread.h"
+diff --git a/hw/9pfs/meson.build b/hw/9pfs/meson.build
+index 91b51af..953f47c 100644
+--- a/hw/9pfs/meson.build
++++ b/hw/9pfs/meson.build
+@@ -1,24 +1,43 @@
+ fs_ss = ss.source_set()
+-fs_ss.add(files(
+-  '9p-local.c',
+-  '9p-posix-acl.c',
+-  '9p-synth.c',
+-  '9p-util-generic.c',
+-  '9p-xattr-user.c',
+-  '9p-xattr.c',
+-  '9p.c',
+-  'codir.c',
+-  'cofile.c',
+-  'cofs.c',
+-  'coth.c',
+-  'coxattr.c',
+-))
+-if host_os == 'darwin'
+-  fs_ss.add(files('9p-util-darwin.c'))
+-elif host_os == 'freebsd'
+-  fs_ss.add(files('9p-util-freebsd.c'))
+-elif host_os == 'linux'
+-  fs_ss.add(files('9p-util-linux.c'))
++if host_os == 'windows'
++  fs_ss.add(files(
++    '9p-local-win32.c',
++    '9p-macos-compat.c',
++    '9p-synth.c',
++    '9p-util-generic.c',
++    '9p-util-win32.c',
++    '9p-xattr-user.c',
++    '9p-xattr.c',
++    '9p.c',
++    'codir.c',
++    'cofile.c',
++    'cofs.c',
++    'coth.c',
++    'coxattr.c',
++  ))
++else
++  fs_ss.add(files(
++    '9p-local.c',
++    '9p-macos-compat.c',
++    '9p-posix-acl.c',
++    '9p-synth.c',
++    '9p-util-generic.c',
++    '9p-xattr-user.c',
++    '9p-xattr.c',
++    '9p.c',
++    'codir.c',
++    'cofile.c',
++    'cofs.c',
++    'coth.c',
++    'coxattr.c',
++  ))
++  if host_os == 'darwin'
++    fs_ss.add(files('9p-util-darwin.c'))
++  elif host_os == 'freebsd'
++    fs_ss.add(files('9p-util-freebsd.c'))
++  elif host_os == 'linux'
++    fs_ss.add(files('9p-util-linux.c'))
++  endif
+ endif
+ fs_ss.add(when: 'CONFIG_XEN_BUS', if_true: files('xen-9p-backend.c'))
+ system_ss.add_all(when: 'CONFIG_FSDEV_9P', if_true: fs_ss)
+diff --git a/meson.build b/meson.build
+index 51f5f28..5756b88 100644
+--- a/meson.build
++++ b/meson.build
+@@ -2348,8 +2348,8 @@ dbus_display = get_option('dbus_display') \
+   .allowed()
+ 
+ have_virtfs = get_option('virtfs') \
+-    .require(host_os == 'linux' or host_os == 'darwin' or host_os == 'freebsd',
+-             error_message: 'virtio-9p (virtfs) requires Linux or macOS or FreeBSD') \
++    .require(host_os == 'linux' or host_os == 'darwin' or host_os == 'freebsd' or host_os == 'windows',
++             error_message: 'virtio-9p (virtfs) requires Linux or macOS or FreeBSD or Windows') \
+     .require(host_os != 'darwin' or cc.has_function('pthread_fchdir_np'),
+              error_message: 'virtio-9p (virtfs) on macOS requires the presence of pthread_fchdir_np') \
+     .require(host_os != 'linux' or libattr.found(),

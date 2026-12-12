@@ -1,5 +1,37 @@
 # Changelog
 
+## 5.5.0 — Storage Expansion, Physical Optical Drives, Windows Parity & 3D/Audio Fixes (2026-12-11)
+
+### Added
+
+- **Additional Hard Drives (`#60`, macOS, Windows, Linux):**
+  - Adds `extraDiskPaths` (`[String]?`, up to `4` extra `.img`, `.dsk`, `.raw`, or `.qcow2` images) in `VMConfig.swift` and `native/src/machine.cpp` across `quadra800`, `powerMacG4`, `powerMacOSX`, and `powerMacG5` (disallowed on `pippin` and `powerMac7500`), attaching `.qcow2` images as `format=qcow2` and raw images as `format=raw` on non-colliding SCSI, IDE, Virtio, SATA, or USB storage slots.
+  - Wires **Additional Hard Drives** management (**Add Disk Image…** / **Remove** while shut down) into **Get Info → Sharing & Storage** (`SettingsDialog.swift` and `native/src/app.cpp`) and displays attached extra drives in **Media…** (`MediaDrawerView.swift`) and **About This Mac** (`HomeView.swift`).
+- **Physical CD/DVD Drive Passthrough (`#61`, macOS, Windows, Linux):**
+  - Adds `HostOpticalDrive` (`IOKit` `/dev/rdiskN` detection in `MediaController.swift`) and `Model::detectHostOpticalDrives()` / `Model::isHostOpticalPath()` (Win32 `DRIVE_CDROM` `\\.\D:` and Linux `/dev/sr*` / `/dev/cdrom` in `native/src/machine.cpp`) with validation, CLI args, and live QMP `blockdev-change-medium` (`host_device` on macOS/Windows, `host_cdrom` on Linux).
+  - Wires physical CD/DVD drive selection into **Media…** across macOS (`MediaDrawerView.swift`) and Windows/Linux (`native/src/app.cpp`).
+- **Windows VirtIO-9p Shared Folders (`#59`, Windows):**
+  - Ports Win32 VirtIO-9p filesystem support (`virtio/cat7-9pfs-win32.patch` from `cat7/qemu` `G5-openbios` with `macos_compat=on` SFM character mapping and `.finf`/`.rsrc` sidecars) into QEMU 11 and QEMU 11.1.50 G5, enabling `--enable-virtfs` (`virtio-9p-pci` / `virtio-9p-device`) and **Get Info → Sharing & Storage** folder sharing on Windows across `quadra800`, `powerMacG4`, and `powerMacG5` (`powerMacOSX` remains unsupported).
+
+### Fixed & Improved
+
+- **Windows & Linux Get Info Tabbed Parity, Port Forwarding UI & `PCombo` Dropdowns (`#57`, `#62`, `#63`, Windows, Linux):**
+  - Refactors `App::showEditor()` (`native/src/app.cpp`) for Get Info into a Finder-style tabbed layout (`infoPaneCombo` switching `QStackedWidget` across **General Information**, **Display**, **Network**, **Sharing & Storage**, **Printing**, and **Controls** for Pippin) matching macOS `SettingsDialog.swift`, including the full SLIRP **Port Forwarding** rule editor (`networkPortForwards`: TCP/UDP, Host IP, Host Port, Guest Port, Add/Remove).
+  - Replaces `QMenu` in `PCombo::showPopup()` (`native/src/widgets.{h,cpp}`) with `PComboMenu` so single-click / trackpad taps within `350 ms` keep dropdown menus open while press-hold-drag-release still selects immediately, plus a `150 ms` post-hide dismiss cooldown.
+- **Windows DirectSound Audio Stability (`#58`, Windows):**
+  - Adds `audio/classicmac-dsound-stability.patch` and `audio/classicmac-dsound-stability-qemu10.patch` resetting `ds->first_time` and DirectSound play position on `dsound_enable_out`, resyncing `hw->pos_emul` out of the `[ppos, wpos)` underrun dead zone, raising default `dsound` latency from `10 ms` to `50 ms` (`latency=50000`), and wrapping playback with `timeBeginPeriod(1)` / `timeEndPeriod(1)` to eliminate `15.6 ms` Windows timer jitter.
+- **Classic Guest Localtime RTC (`#64`, macOS, Windows, Linux):**
+  - Passes `-rtc base=localtime` in both `QEMURunner.swift` and `native/src/machine.cpp` for `powerMacG4`, `quadra800`, and `pippin` so classic Mac OS matches the host's wall-clock timezone (`powerMacOSX`, `powerMacG5`, and `powerMac7500` retain their existing RTC handling).
+- **ATI Radeon 3D Texture Alpha, Deferred FBO Readbacks & PowerPC Fast FPU (`PRs #65–#67`, macOS, Windows, Linux):**
+  - Fixes R100 `PP_TXFORMAT` `ALPHA_MASK_ENABLE` (bit 28) and `ALPHA_IN_MAP` (bit 6) shader handling (`ati/retroboot-ati-tex-alpha.patch`) so alpha-masked RAVE/OpenGL textures (such as *Bugdom* clover and flowers) render without black squares.
+  - Defers FBO-to-VRAM readbacks until page flip/present or guest CPU VRAM access (`ati/retroboot-ati-{wait-until-idle,2d-sync-range,track-retire,gl-present,lazy-readback}.patch`).
+  - Adds PowerPC fast `fmadd` hot paths, runtime-detected x86-64 FMA3 VMX acceleration (guarded cleanly on Apple Silicon arm64), and lazy single-precision exactness checks (`cpu/retroboot-ppc-{ff-fma-hot,vmx-fma3,ff-lazy-exact}.patch`).
+- **Apple / Bandai Pippin Taos VBL, VIA T2, AppleJack & Multi-Track CD-DA Fixes (`#51`, macOS, Windows, Linux):**
+  - Fixes `TAOS_INT_VBL_BIT` (`GPIO_VSYNC` bit 21 on GrandCentral `GC_IRQ_PLANB` `0x1C`) and `mos6522_read()` VIA T1/T2 IRQ latching (`pippin/hw_display_pippin_taos.c`, `pippin/hw_ppc_mac_pippin.c`, `pippin/qemu-pippin-cuda.patch`), unblocking QuickTime/Cinepak FMV playback and Sound Manager double-buffering (*SD Ultraman*, *Tropic Island*).
+  - Restricts `adb-applejack` `LISTEN R3` negotiation to `0x01`/`0x46` (`pippin/hw_input_adb-applejack.c`) so games omitting `INITaj95` (such as *Super Marathon*) fall back cleanly to native AppleJack controller input.
+  - Adds multi-track `.cue` -> `.iso` + `.iso.cdda` + `.iso.cue` sidecar conversion (`PippinMachine.swift`, `PippinGameCatalog.swift`, `native/src/pippin.cpp`) and QEMU Red Book CD-DA SCSI commands (`READ_TOC` formats `0`/`1`/`2`, `READ_SUB_CHANNEL`, `READ_HEADER`, `PLAY_AUDIO_10`/`12`/`MSF`/`TRACK_INDEX`, `PAUSE_RESUME`, `STOP_PLAY_SCAN`, Mode Page `0x0E` in `pippin/qemu-pippin-scsi-cd.patch`).
+- **User Manual & Screenshots:** Updates all manual chapters (`01`–`13`, `docs/manual/README.md`), `README.md`, and `VERSION` (`5.5.0`), and refreshes isolated Platinum screenshots for `About ClassicMac`, `Get Info → Sharing & Storage`, `Media`, and `Paste Text`.
+
 ## 5.4.1 — ATI Radeon 3D Texture Cache Coherency Fix (2026-12-08)
 
 ### Fixed

@@ -180,15 +180,181 @@ enum PippinMachine {
         return Array(header) == rawSyncHeader
     }
 
+    struct CueTrackInfo: Equatable {
+        let trackNumber: Int
+        let mode: String
+        let isAudio: Bool
+        let sectorSize: Int
+        let fileURL: URL
+        let pregapFrames: Int
+        let index00Frames: Int?
+        let index01Frames: Int
+    }
+
+    private static func parseCueMSF(_ token: String) -> Int? {
+        let parts = token.split(separator: ":")
+        guard parts.count == 3,
+              let mm = Int(parts[0]),
+              let ss = Int(parts[1]),
+              let ff = Int(parts[2]),
+              mm >= 0, (0..<60).contains(ss), (0..<75).contains(ff) else {
+            return nil
+        }
+        return (mm * 60 + ss) * 75 + ff
+    }
+
+    private static func formatCueMSF(_ totalFrames: Int) -> String {
+        let clamped = max(0, totalFrames)
+        let mm = clamped / (60 * 75)
+        let rem = clamped % (60 * 75)
+        let ss = rem / 75
+        let ff = rem % 75
+        return String(format: "%02d:%02d:%02d", mm, ss, ff)
+    }
+
+    private static func extractCueFileToken(from trimmedLine: String) -> String? {
+        if let firstQuote = trimmedLine.firstIndex(of: "\""),
+           let lastQuote = trimmedLine[trimmedLine.index(after: firstQuote)...].firstIndex(of: "\"") {
+            return String(trimmedLine[trimmedLine.index(after: firstQuote)..<lastQuote])
+        }
+        let tokens = trimmedLine.split(whereSeparator: \.isWhitespace)
+        guard tokens.count >= 2 else { return nil }
+        return String(tokens[1])
+    }
+
+    /// Parses all `FILE` / `TRACK` / `INDEX` / `PREGAP` records in a `.cue` descriptor.
+    static func parseCueTracks(at cueURL: URL) throws -> [CueTrackInfo] {
+        let text = try String(contentsOf: cueURL, encoding: .utf8)
+        let baseDir = cueURL.deletingLastPathComponent()
+
+        struct MutableTrack {
+            let trackNumber: Int
+            let mode: String
+            let isAudio: Bool
+            let sectorSize: Int
+            let fileURL: URL
+            var pregapFrames: Int = 0
+            var index00Frames: Int?
+            var index01Frames: Int?
+        }
+
+        var currentFileURL: URL?
+        var parsed: [MutableTrack] = []
+
+        for rawLine in text.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            let upper = trimmed.uppercased()
+
+            if upper.hasPrefix("FILE ") {
+                guard let name = extractCueFileToken(from: trimmed) else { continue }
+                let candidate = baseDir.appendingPathComponent(name)
+                if FileManager.default.isReadableFile(atPath: candidate.path) {
+                    currentFileURL = candidate
+                } else {
+                    throw PippinError.invalidDiscImage("Could not locate the referenced track file \(name) for \(cueURL.lastPathComponent).")
+                }
+                continue
+            }
+
+            if upper.hasPrefix("TRACK ") {
+                let parts = trimmed.split(whereSeparator: \.isWhitespace)
+                guard parts.count >= 3, let num = Int(parts[1]) else { continue }
+                guard let fileURL = currentFileURL else {
+                    throw PippinError.invalidDiscImage("Track \(num) appeared before FILE in \(cueURL.lastPathComponent).")
+                }
+                let mode = String(parts[2]).uppercased()
+                let isAudio = (mode == "AUDIO")
+                let sectorSize: Int
+                if mode.hasSuffix("/2048") {
+                    sectorSize = 2048
+                } else if mode.hasSuffix("/2352") || isAudio {
+                    sectorSize = 2352
+                } else {
+                    throw PippinError.invalidDiscImage("Unsupported CUE track mode \(mode) in \(cueURL.lastPathComponent).")
+                }
+                parsed.append(MutableTrack(
+                    trackNumber: num,
+                    mode: mode,
+                    isAudio: isAudio,
+                    sectorSize: sectorSize,
+                    fileURL: fileURL
+                ))
+                continue
+            }
+
+            guard !parsed.isEmpty else { continue }
+            let lastIdx = parsed.count - 1
+
+            if upper.hasPrefix("PREGAP ") {
+                let parts = trimmed.split(whereSeparator: \.isWhitespace)
+                if parts.count >= 2, let frames = parseCueMSF(String(parts[1])) {
+                    parsed[lastIdx].pregapFrames += frames
+                }
+            } else if upper.hasPrefix("INDEX ") {
+                let parts = trimmed.split(whereSeparator: \.isWhitespace)
+                if parts.count >= 3,
+                   let idxNum = Int(parts[1]),
+                   let frames = parseCueMSF(String(parts[2])) {
+                    if idxNum == 0 {
+                        parsed[lastIdx].index00Frames = frames
+                    } else if idxNum == 1 {
+                        parsed[lastIdx].index01Frames = frames
+                    }
+                }
+            }
+        }
+
+        guard !parsed.isEmpty else {
+            throw PippinError.invalidDiscImage("No tracks found in \(cueURL.lastPathComponent).")
+        }
+
+        return parsed.map { t in
+            CueTrackInfo(
+                trackNumber: t.trackNumber,
+                mode: t.mode,
+                isAudio: t.isAudio,
+                sectorSize: t.sectorSize,
+                fileURL: t.fileURL,
+                pregapFrames: t.pregapFrames,
+                index00Frames: t.index00Frames,
+                index01Frames: t.index01Frames ?? (t.index00Frames ?? 0)
+            )
+        }
+    }
+
+    static func multiTrackCueURL(for sourceURL: URL) -> URL? {
+        let ext = sourceURL.pathExtension.lowercased()
+        if ext == "cue" {
+            return isMultiTrackCue(at: sourceURL) ? sourceURL : nil
+        }
+        if ext == "bin" || ext == "img" || ext == "iso" {
+            let siblingCue = sourceURL.deletingPathExtension().appendingPathExtension("cue")
+            if FileManager.default.isReadableFile(atPath: siblingCue.path),
+               isMultiTrackCue(at: siblingCue) {
+                return siblingCue
+            }
+            let appendedCue = URL(fileURLWithPath: sourceURL.path + ".cue")
+            if FileManager.default.isReadableFile(atPath: appendedCue.path),
+               isMultiTrackCue(at: appendedCue) {
+                return appendedCue
+            }
+        }
+        return nil
+    }
+
+    static func isMultiTrackCue(at cueURL: URL) -> Bool {
+        guard let tracks = try? parseCueTracks(at: cueURL) else { return false }
+        return tracks.count > 1 || tracks.contains(where: \.isAudio)
+    }
+
     /// Resolves a `.cue` descriptor to its referenced `.bin` image path in the same folder.
     static func resolveBinURL(fromCueURL cueURL: URL) throws -> URL {
         let text = try String(contentsOf: cueURL, encoding: .utf8)
         for line in text.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard trimmed.uppercased().hasPrefix("FILE ") else { continue }
-            if let firstQuote = trimmed.firstIndex(of: "\""),
-               let lastQuote = trimmed[trimmed.index(after: firstQuote)...].firstIndex(of: "\"") {
-                let filename = String(trimmed[trimmed.index(after: firstQuote)..<lastQuote])
+            if let filename = extractCueFileToken(from: trimmed) {
                 let candidate = cueURL.deletingLastPathComponent().appendingPathComponent(filename)
                 if FileManager.default.isReadableFile(atPath: candidate.path) {
                     return candidate
@@ -198,9 +364,213 @@ enum PippinMachine {
         throw PippinError.invalidDiscImage("Could not locate the referenced .bin data track for \(cueURL.lastPathComponent).")
     }
 
+    private static func removeCueSidecars(near isoURL: URL) {
+        let fm = FileManager.default
+        let cueURL = URL(fileURLWithPath: isoURL.path + ".cue")
+        let cddaURL = URL(fileURLWithPath: isoURL.path + ".cdda")
+        try? fm.removeItem(at: cueURL)
+        try? fm.removeItem(at: cddaURL)
+    }
+
+    /// Converts a multi-track `.cue` (Mixed Mode data + Red Book CD-DA audio) into `<dest>.iso` (Track 1),
+    /// `<dest>.iso.cdda` (raw 2352-byte PCM audio tracks), and `<dest>.iso.cue`.
+    static func convertMultiTrackCueToISO(
+        from cueURL: URL,
+        to destinationURL: URL,
+        onProgress: ((Int64, Int64) -> Void)? = nil
+    ) throws {
+        let tracks = try parseCueTracks(at: cueURL)
+        let fm = FileManager.default
+        try fm.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        func fileByteSize(_ url: URL) throws -> Int64 {
+            guard let vals = try? url.resourceValues(forKeys: [.fileSizeKey]),
+                  let sz = vals.fileSize else {
+                throw PippinError.invalidDiscImage("Could not read track file size for \(url.lastPathComponent).")
+            }
+            return Int64(sz)
+        }
+
+        // Compute total bytes to process for progress reporting.
+        var totalBytes: Int64 = 0
+        var fileBytesMap: [URL: Int64] = [:]
+        for t in tracks {
+            if fileBytesMap[t.fileURL] == nil {
+                let sz = try fileByteSize(t.fileURL)
+                fileBytesMap[t.fileURL] = sz
+                totalBytes += sz
+            }
+        }
+        var processedBytes: Int64 = 0
+        onProgress?(0, totalBytes)
+
+        // Identify data track (Track 01) and its sector span inside its backing FILE.
+        guard let dataTrackIdx = tracks.firstIndex(where: { !$0.isAudio }) else {
+            throw PippinError.invalidDiscImage("No data track found in \(cueURL.lastPathComponent).")
+        }
+        let dataTrack = tracks[dataTrackIdx]
+        let dataFileBytes = fileBytesMap[dataTrack.fileURL] ?? 0
+        guard dataFileBytes >= Int64(dataTrack.sectorSize), dataFileBytes % Int64(dataTrack.sectorSize) == 0 else {
+            throw PippinError.invalidDiscImage("Unsupported sector alignment in \(dataTrack.fileURL.lastPathComponent).")
+        }
+        let dataFileTotalSectors = Int(dataFileBytes / Int64(dataTrack.sectorSize))
+        let dataStartSector = dataTrack.index01Frames
+        var dataEndSector = dataFileTotalSectors
+        if dataTrackIdx + 1 < tracks.count, tracks[dataTrackIdx + 1].fileURL == dataTrack.fileURL {
+            let nextTrack = tracks[dataTrackIdx + 1]
+            dataEndSector = min(dataFileTotalSectors, nextTrack.index00Frames ?? nextTrack.index01Frames)
+        }
+        guard dataEndSector > dataStartSector else {
+            throw PippinError.invalidDiscImage("Empty data track in \(cueURL.lastPathComponent).")
+        }
+
+        // Write Track 01 (2048 bytes/sector) atomically to destinationURL.
+        let isoTempURL = destinationURL.deletingLastPathComponent()
+            .appendingPathComponent(".\(destinationURL.lastPathComponent).tmp.\(UUID().uuidString)")
+        _ = fm.createFile(atPath: isoTempURL.path, contents: nil)
+        defer { try? fm.removeItem(at: isoTempURL) }
+
+        do {
+            let reader = try FileHandle(forReadingFrom: dataTrack.fileURL)
+            defer { try? reader.close() }
+            try reader.seek(toOffset: UInt64(dataStartSector) * UInt64(dataTrack.sectorSize))
+
+            let writer = try FileHandle(forWritingTo: isoTempURL)
+            var writerOpen = true
+            defer { if writerOpen { try? writer.close() } }
+
+            var remainingSectors = dataEndSector - dataStartSector
+            let batchSectors = 256
+            var detectedPayloadOffset: Int? = (dataTrack.sectorSize == 2048) ? 0 : nil
+
+            while remainingSectors > 0 {
+                let count = min(batchSectors, remainingSectors)
+                let chunk = try reader.read(upToCount: count * dataTrack.sectorSize) ?? Data()
+                guard chunk.count == count * dataTrack.sectorSize else {
+                    throw PippinError.invalidDiscImage("Unexpected EOF reading \(dataTrack.fileURL.lastPathComponent).")
+                }
+                if dataTrack.sectorSize == 2048 {
+                    try writer.write(contentsOf: chunk)
+                } else {
+                    if detectedPayloadOffset == nil {
+                        let modeByte = chunk[chunk.startIndex + 15]
+                        detectedPayloadOffset = (modeByte == 2 || dataTrack.mode.contains("MODE2")) ? 24 : 16
+                    }
+                    let payloadOffset = detectedPayloadOffset!
+                    var outData = Data()
+                    outData.reserveCapacity(count * 2048)
+                    chunk.withUnsafeBytes { rawBuf in
+                        guard let base = rawBuf.baseAddress else { return }
+                        for idx in 0..<count {
+                            outData.append(base.advanced(by: idx * 2352 + payloadOffset)
+                                .assumingMemoryBound(to: UInt8.self), count: 2048)
+                        }
+                    }
+                    try writer.write(contentsOf: outData)
+                }
+                remainingSectors -= count
+                processedBytes += Int64(chunk.count)
+                onProgress?(min(processedBytes, totalBytes), totalBytes)
+            }
+            try writer.close()
+            writerOpen = false
+        }
+
+        // Write CD-DA audio tracks (2352-byte raw PCM) into <dest>.iso.cdda + sidecar <dest>.iso.cue.
+        let cddaURL = URL(fileURLWithPath: destinationURL.path + ".cdda")
+        let sidecarCueURL = URL(fileURLWithPath: destinationURL.path + ".cue")
+        let cddaTempURL = destinationURL.deletingLastPathComponent()
+            .appendingPathComponent(".\(cddaURL.lastPathComponent).tmp.\(UUID().uuidString)")
+        _ = fm.createFile(atPath: cddaTempURL.path, contents: nil)
+        defer { try? fm.removeItem(at: cddaTempURL) }
+
+        var cueLines: [String] = [
+            "FILE \"\(destinationURL.lastPathComponent)\" BINARY",
+            String(format: "  TRACK %02d MODE1/2048", dataTrack.trackNumber),
+            "    INDEX 01 00:00:00"
+        ]
+
+        let audioIndices = tracks.indices.filter { tracks[$0].isAudio }
+        if !audioIndices.isEmpty {
+            cueLines.append("FILE \"\(cddaURL.lastPathComponent)\" BINARY")
+            let cddaWriter = try FileHandle(forWritingTo: cddaTempURL)
+            var cddaOpen = true
+            defer { if cddaOpen { try? cddaWriter.close() } }
+
+            var cddaCursorFrames = 0
+            for idx in audioIndices {
+                let t = tracks[idx]
+                let fBytes = fileBytesMap[t.fileURL] ?? 0
+                guard fBytes % 2352 == 0 else {
+                    throw PippinError.invalidDiscImage("Audio track \(t.trackNumber) in \(t.fileURL.lastPathComponent) is not 2352-byte aligned.")
+                }
+                let fTotalSectors = Int(fBytes / 2352)
+                let startSectorInFile = t.index00Frames ?? t.index01Frames
+                var endSectorInFile = fTotalSectors
+                if idx + 1 < tracks.count, tracks[idx + 1].fileURL == t.fileURL {
+                    let nextT = tracks[idx + 1]
+                    endSectorInFile = min(fTotalSectors, nextT.index00Frames ?? nextT.index01Frames)
+                }
+                let sectorCount = max(0, endSectorInFile - startSectorInFile)
+
+                cueLines.append(String(format: "  TRACK %02d AUDIO", t.trackNumber))
+                if t.pregapFrames > 0 {
+                    cueLines.append("    PREGAP \(formatCueMSF(t.pregapFrames))")
+                }
+                if let i00 = t.index00Frames, i00 < t.index01Frames {
+                    cueLines.append("    INDEX 00 \(formatCueMSF(cddaCursorFrames))")
+                    cueLines.append("    INDEX 01 \(formatCueMSF(cddaCursorFrames + (t.index01Frames - i00)))")
+                } else {
+                    cueLines.append("    INDEX 01 \(formatCueMSF(cddaCursorFrames))")
+                }
+
+                if sectorCount > 0 {
+                    let reader = try FileHandle(forReadingFrom: t.fileURL)
+                    defer { try? reader.close() }
+                    try reader.seek(toOffset: UInt64(startSectorInFile) * 2352)
+                    var left = sectorCount
+                    while left > 0 {
+                        let batch = min(256, left)
+                        let chunk = try reader.read(upToCount: batch * 2352) ?? Data()
+                        guard chunk.count == batch * 2352 else {
+                            throw PippinError.invalidDiscImage("Unexpected EOF reading audio track \(t.trackNumber).")
+                        }
+                        try cddaWriter.write(contentsOf: chunk)
+                        left -= batch
+                        processedBytes += Int64(chunk.count)
+                        onProgress?(min(processedBytes, totalBytes), totalBytes)
+                    }
+                    cddaCursorFrames += sectorCount
+                }
+            }
+            try cddaWriter.close()
+            cddaOpen = false
+        }
+
+        if fm.fileExists(atPath: destinationURL.path) {
+            try fm.removeItem(at: destinationURL)
+        }
+        try fm.moveItem(at: isoTempURL, to: destinationURL)
+        if !audioIndices.isEmpty {
+            if fm.fileExists(atPath: cddaURL.path) { try fm.removeItem(at: cddaURL) }
+            try fm.moveItem(at: cddaTempURL, to: cddaURL)
+            let cueText = cueLines.joined(separator: "\n") + "\n"
+            try cueText.write(to: sidecarCueURL, atomically: true, encoding: .utf8)
+        } else {
+            removeCueSidecars(near: destinationURL)
+        }
+        onProgress?(totalBytes, totalBytes)
+    }
+
     /// Converts a raw 2352-byte Mode 1/2 `.bin` (or `.cue`) disc image into a standard 2048-byte `.iso`.
     /// Already-2048-byte images are copied straight to `destinationURL`.
+    /// Multi-track `.cue` sheets also produce `<destinationURL>.cue` + `<destinationURL>.cdda` CD-DA sidecars.
     static func convertRawBinToISO(from sourceURL: URL, to destinationURL: URL) throws {
+        if let cueURL = multiTrackCueURL(for: sourceURL) {
+            try convertMultiTrackCueToISO(from: cueURL, to: destinationURL)
+            return
+        }
+
         let inputURL = sourceURL.pathExtension.lowercased() == "cue"
             ? try resolveBinURL(fromCueURL: sourceURL)
             : sourceURL
@@ -213,6 +583,7 @@ enum PippinMachine {
                   let size = values.fileSize, size >= 2048, size % 2048 == 0 else {
                 throw PippinError.invalidDiscImage("Unsupported disc image sector format for \(inputURL.lastPathComponent).")
             }
+            removeCueSidecars(near: destinationURL)
             if fm.fileExists(atPath: destinationURL.path) {
                 try fm.removeItem(at: destinationURL)
             }
@@ -261,6 +632,7 @@ enum PippinMachine {
 
         try writer.close()
         writerOpen = false
+        removeCueSidecars(near: destinationURL)
         if fm.fileExists(atPath: destinationURL.path) {
             try fm.removeItem(at: destinationURL)
         }

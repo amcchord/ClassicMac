@@ -12,6 +12,9 @@ struct MediaDrawerView: View {
     @ObservedObject private var controller = MediaController.shared
     @ObservedObject private var recents = MediaRecents.shared
     @State private var recentSelection: String?
+    @State private var opticalDrives: [HostOpticalDrive] = []
+    @State private var selectedOpticalPath = ""
+    @State private var isScanningOpticalDrives = false
 
     private enum StartupMedia: Hashable { case hardDisk, cd, floppy }
 
@@ -70,7 +73,12 @@ struct MediaDrawerView: View {
                     Spacer(minLength: 0)
                 }
                 status
-                PlatinumGroupBox("CD") { drive(.disc, icon: "cd") }
+                PlatinumGroupBox("CD") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        drive(.disc, icon: "cd")
+                        physicalOpticalDriveRow
+                    }
+                }
                 if !config.machineFamily.isOSXFamily && config.machineFamily != .pippin {
                     PlatinumGroupBox("ClassicMac Tools") {
                         VStack(alignment: .leading, spacing: 6) {
@@ -88,6 +96,33 @@ struct MediaDrawerView: View {
                             drive(.floppy, icon: "disk")
                             Text("Floppy images are writable. Eject waits for the Mac to finish writing.")
                                 .platinumText(.detail)
+                        }
+                    }
+                }
+                if config.machineFamily.supportsExtraDisks && !config.effectiveExtraDiskPaths.isEmpty {
+                    PlatinumGroupBox("Additional Hard Drives") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(config.effectiveExtraDiskPaths.enumerated()), id: \.offset) { idx, path in
+                                let exists = FileManager.default.isReadableFile(atPath: path)
+                                let fmt = VMConfig.diskFormat(for: path).uppercased()
+                                HStack(spacing: 8) {
+                                    PlatinumIcon("disk", size: 16, dimmed: !exists)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(URL(fileURLWithPath: path).lastPathComponent)
+                                            .platinumText(exists ? .emphasis : .disabled)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                            .help(path)
+                                        Text("Drive \(idx + 2) · \(fmt)" + (exists ? "" : " · Missing"))
+                                            .platinumText(.detail)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                            }
+                            Text("Additional hard drives are managed in Get Info \u{2192} Sharing & Storage while shut down.")
+                                .platinumText(.detail)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
@@ -120,6 +155,7 @@ struct MediaDrawerView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Platinum.face.color)
+        .onAppear { refreshOpticalDrives() }
         .task(id: "\(config.id):\(isRunning)") {
             guard MediaController.supportsLiveControl(for: config.machineFamily) else { return }
             while !Task.isCancelled {
@@ -235,7 +271,13 @@ struct MediaDrawerView: View {
         let deviceLive = isLive(device)
         let showLiveState = liveEngine && snapshot != nil && (deviceLive || runningDrive != nil)
         let displayedPath = showLiveState ? runningPath : savedPath
-        let available = displayedPath.map { FileManager.default.isReadableFile(atPath: $0) } ?? true
+        let isPhysicalDrive = displayedPath.map { HostOpticalDrive.isHostOpticalPath($0) } ?? false
+        let available = displayedPath.map { path in
+            if HostOpticalDrive.isHostOpticalPath(path) {
+                return opticalDrives.contains(where: { $0.devicePath == path }) || FileManager.default.fileExists(atPath: path)
+            }
+            return FileManager.default.isReadableFile(atPath: path)
+        } ?? true
         let liveBlocked = deviceLive && (isPaused || snapshot == nil)
         let canEject = deviceLive ? (runningDrive?.inserted == true) : (savedPath != nil)
         let isInsertedNow = deviceLive ? (runningPath != nil) : (savedPath != nil)
@@ -243,7 +285,7 @@ struct MediaDrawerView: View {
             PlatinumIcon(icon, size: 16, dimmed: displayedPath == nil)
             VStack(alignment: .leading, spacing: 1) {
                 Text(checking ? "Checking…"
-                     : displayedPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Nothing inserted")
+                     : displayedPath.map { displayName(for: $0) } ?? "Nothing inserted")
                     .platinumText(displayedPath == nil ? .disabled : .emphasis)
                     .lineLimit(1).truncationMode(.middle)
                     .help(displayedPath ?? "")
@@ -257,11 +299,12 @@ struct MediaDrawerView: View {
                     }
                 }
                 if isRunning && ((!deviceLive && (config.machineFamily != .powerMacG4 || device != .tools || snapshot != nil)) || (deviceLive && snapshot != nil && runningPath != savedPath)) {
-                    Text("Next startup: \(savedPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "nothing")")
+                    Text("Next startup: \(savedPath.map { displayName(for: $0) } ?? "nothing")")
                         .platinumText(.detail).lineLimit(1).truncationMode(.middle)
                 }
                 if !available {
-                    Text("This image is missing. Choose it again.").platinumText(.detail)
+                    Text(isPhysicalDrive ? "This physical drive is not connected. Refresh or choose another disc." : "This image is missing. Choose it again.")
+                        .platinumText(.detail)
                 }
             }
             Spacer(minLength: 6)
@@ -274,6 +317,71 @@ struct MediaDrawerView: View {
             }
             PlatinumButton("Eject") { change(device, path: nil) }
                 .disabled(!canEject || busy || liveBlocked)
+        }
+    }
+
+    private var discLiveBlocked: Bool {
+        isLive(.disc) && (isPaused || snapshot == nil)
+    }
+
+    @ViewBuilder
+    private var physicalOpticalDriveRow: some View {
+        HStack(spacing: 8) {
+            if opticalDrives.isEmpty {
+                Text(isScanningOpticalDrives ? "Scanning for physical CD/DVD drives…" : "No physical CD/DVD drive detected.")
+                    .platinumText(.detail)
+                Spacer(minLength: 6)
+                PlatinumButton("Refresh Drives", minWidth: 96) {
+                    refreshOpticalDrives()
+                }
+                .disabled(busy || isScanningOpticalDrives)
+            } else {
+                PlatinumPopUp(
+                    selection: $selectedOpticalPath,
+                    options: opticalDrives.map { ($0.devicePath, $0.label) },
+                    width: 248
+                )
+                .disabled(busy || discLiveBlocked)
+                PlatinumButton("Use Physical Drive") {
+                    if !selectedOpticalPath.isEmpty {
+                        change(.disc, path: selectedOpticalPath)
+                    }
+                }
+                .disabled(selectedOpticalPath.isEmpty || busy || discLiveBlocked)
+                Spacer(minLength: 0)
+                PlatinumButton("Refresh", minWidth: 64) {
+                    refreshOpticalDrives()
+                }
+                .disabled(busy || isScanningOpticalDrives)
+            }
+        }
+    }
+
+    private func displayName(for path: String) -> String {
+        if HostOpticalDrive.isHostOpticalPath(path) {
+            if let match = opticalDrives.first(where: { $0.devicePath == path }) {
+                return match.label
+            }
+            return "Physical Drive (\(URL(fileURLWithPath: path).lastPathComponent))"
+        }
+        return URL(fileURLWithPath: path).lastPathComponent
+    }
+
+    private func refreshOpticalDrives() {
+        guard !isScanningOpticalDrives else { return }
+        isScanningOpticalDrives = true
+        Task {
+            let detected = await Task.detached(priority: .userInitiated) {
+                HostOpticalDrive.detect()
+            }.value
+            opticalDrives = detected
+            if let current = config.cdImagePath,
+               detected.contains(where: { $0.devicePath == current }) {
+                selectedOpticalPath = current
+            } else if !detected.contains(where: { $0.devicePath == selectedOpticalPath }) {
+                selectedOpticalPath = detected.first?.devicePath ?? ""
+            }
+            isScanningOpticalDrives = false
         }
     }
 

@@ -19,7 +19,7 @@
 
 #define TAOS_CHIP_VERSION   0xA5000000U
 #define TAOS_ENABLE_VOUT    (1U << 24)
-#define TAOS_INT_VBL_BIT    (1U << 29)
+#define TAOS_INT_VBL_BIT    (1U << 21) /* GPIO 6 (GPIO_VSYNC) interrupt bit */
 
 #define ATHENS_I2C_ADDR     0x29
 #define BT856_I2C_ADDR      0x44
