@@ -1,0 +1,103 @@
+From: ClassicMac <classicmac@local>
+Subject: [PATCH] hw/display/ati*: R350/RV100 WAIT_UNTIL, DXT1 punch-through alpha, Metal pipeline slots
+
+Inspired by dadanobel/ptolemy (https://github.com/dadanobel/ptolemy,
+src/optics/frontend.c, src/optics/draw.c, GPL-2.0-or-later), adapted for
+ClassicMac's Power Mac G5 engine (cat7/qemu 8aae3e17):
+
+1. R350_WAIT_UNTIL (0x1720) in ati_r350.c and WAIT_UNTIL (0x1720) in ati.c:
+   Return bits 16|17 (WAIT_2D_IDLECLEAN | WAIT_3D_IDLECLEAN = 0x00030000) when
+   the command processor is idle (`!engine_busy`), and register R350_WAIT_UNTIL
+   in `ati_r350_engine_status_reg()` so lockless MMIO status polls never stall.
+2. DXT1 transparent-black alpha in ati_r350_3d.c:
+   Mac OS X Tiger's R300 driver selects ONE (5) for alpha on DXT1 textures
+   whose three-color blocks carry 1-bit punch-through alpha (`pa[3] = 0`).
+   Override `u->sel[0]` from `R300_TX_SEL_ONE` to `R300_TX_SEL_W` on DXT1 so
+   cut-out foliage/decals (e.g. SimCity 4, Doom 3) render transparently instead
+   of inside opaque black boxes. Escape hatch: CLASSICMAC_R350_DXT1_ALPHA=0.
+3. Metal pipeline slot cache in ati_r350_mtl.m:
+   Increase `MTL_PROGSLOTS` from 64 to 256 to eliminate pipeline eviction and
+   recompilation stalls under complex 3D and Quartz Extreme workloads.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+ hw/display/ati.c         |  5 +++++
+ hw/display/ati_r350.c    |  5 +++++
+ hw/display/ati_r350_3d.c | 15 +++++++++++++++
+ hw/display/ati_r350_mtl.m|  2 +-
+ 4 files changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/hw/display/ati.c b/hw/display/ati.c
+--- a/hw/display/ati.c
++++ b/hw/display/ati.c
+@@ -1407,6 +1407,10 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
+             val |= BIT(31) | BIT(16); /* GUI_ACTIVE, CP_CMDSTRM_BUSY */
+         }
+         break;
++    case WAIT_UNTIL:
++        /* WAIT_2D_IDLECLEAN | WAIT_3D_IDLECLEAN when engine is idle */
++        val = qatomic_read(&s->engine_busy) ? 0 : (BIT(16) | BIT(17));
++        break;
+     case CRTC_H_TOTAL_DISP ... CRTC_H_TOTAL_DISP + 3:
+         val = ati_reg_read_offs(s->regs.crtc_h_total_disp,
+                                 addr - CRTC_H_TOTAL_DISP, size);
+diff --git a/hw/display/ati_r350.c b/hw/display/ati_r350.c
+--- a/hw/display/ati_r350.c
++++ b/hw/display/ati_r350.c
+@@ -1939,6 +1939,10 @@ static uint64_t ati_r350_mm_read(void *opaque, hwaddr addr, unsigned size)
+             val |= 1u << 31;
+         }
+         break;
++    case R350_WAIT_UNTIL:
++        /* WAIT_2D_IDLECLEAN | WAIT_3D_IDLECLEAN when engine is idle */
++        val = qatomic_read(&s->engine_busy) ? 0 : 0x00030000u;
++        break;
+     case R350_RB2D_DSTCACHE_CTLSTAT:
+     case R350_RB3D_DSTCACHE_CTLSTAT:
+     case R350_RB3D_ZCACHE_CTLSTAT:
+@@ -4182,6 +4186,7 @@ static bool ati_r350_engine_status_reg(uint32_t base)
+     return base == R350_CP_RB_RPTR || base == R350_CP_RB_WPTR ||
+            base == R350_CP_STAT || base == R350_CP_CSQ_STAT ||
+            base == R350_GUI_STAT ||
++           base == R350_WAIT_UNTIL ||
+            (base >= R350_SCRATCH_REG_BASE && base <= R350_SCRATCH_REG_LAST);
+ }
+ 
+diff --git a/hw/display/ati_r350_3d.c b/hw/display/ati_r350_3d.c
+--- a/hw/display/ati_r350_3d.c
++++ b/hw/display/ati_r350_3d.c
+@@ -4320,6 +4320,22 @@ static void r300_tex_setup(ATIR350State *s, R300DrawState *d, unsigned unit)
+         if (u->dxt && u->sel[ch] < R300_TX_SEL_ZERO) {
+             u->sel[ch] = R300_TX_SEL_W - ch;
+         }
++        /*
++         * DXT1 1-bit punch-through alpha (c0 <= c1, code 3 -> transparent
++         * black): Mac OS X Tiger's R300 driver programs alpha select = ONE
++         * even for punch-through DXT1 textures, leaving cut-outs opaque.
++         * Route ch 0 (alpha) to the decoded W lane unless explicitly disabled.
++         */
++        if (u->dxt == 1 && ch == 0 && u->sel[ch] == R300_TX_SEL_ONE) {
++            static int dxt1_alpha = -1;
++            if (dxt1_alpha < 0) {
++                const char *v = getenv("CLASSICMAC_R350_DXT1_ALPHA");
++                dxt1_alpha = !v || strcmp(v, "0") != 0;
++            }
++            if (dxt1_alpha) {
++                u->sel[ch] = R300_TX_SEL_W;
++            }
++        }
+     }
+     u->clamp_s = filt0 & 7;
+     u->clamp_t = (filt0 >> 3) & 7;
+diff --git a/hw/display/ati_r350_mtl.m b/hw/display/ati_r350_mtl.m
+--- a/hw/display/ati_r350_mtl.m
++++ b/hw/display/ati_r350_mtl.m
+@@ -48,7 +48,7 @@
+ #import <Metal/Metal.h>
+ 
+ /* linked pipelines kept, one per distinct guest fragment program */
+-#define MTL_PROGSLOTS 64
++#define MTL_PROGSLOTS 256
+ /* bytes in one vertex/staging arena; larger requests get their own */
+ #define MTL_ARENA (4 * 1024 * 1024)
+ #define MTL_ARENAS 16

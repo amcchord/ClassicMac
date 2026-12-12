@@ -44,6 +44,7 @@ PATCH_FILES=(
   "$ROOT_DIR/powermac/openbios-classic-macos-8.patch"
   "$ROOT_DIR/ati/openbios-ati-radeon.patch"
   "$ROOT_DIR/powermac/openbios-sound-objects-terminator.patch"
+  "$ROOT_DIR/powermac/openbios-ptolemy-fixes.patch"
 )
 OUTPUT_FILE="${OPENBIOS_OUTPUT:-$ROOT_DIR/screamer/openbios-ppc}"
 OPENBIOS_REPO="${OPENBIOS_REPO:-https://github.com/openbios/openbios.git}"
@@ -151,6 +152,11 @@ fi
 if ! strings "$FIRMWARE" | grep "ATY,Rage6p" >/dev/null; then
   die "Built OpenBIOS is missing the ATI Radeon (ATY,Rage6p) node"
 fi
+for sym in lba-48 altivec data-streams built-in; do
+  if ! strings "$FIRMWARE" | grep "$sym" >/dev/null; then
+    die "Built OpenBIOS is missing $sym"
+  fi
+done
 
 mkdir -p "$(dirname "$OUTPUT_FILE")"
 cp "$FIRMWARE" "$OUTPUT_FILE"

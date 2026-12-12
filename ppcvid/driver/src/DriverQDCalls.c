@@ -1,5 +1,6 @@
 #include "VideoDriverPrivate.h"
 #include "VideoDriverPrototypes.h"
+#include "CursorContract.h"
 #include "DriverQDCalls.h"
 #include "ModeContract.h"
 #include "QemuVga.h"
@@ -233,6 +234,7 @@ GraphicsCoreSetHardwareCursor(VDSetHardwareCursorRec *setHwCursRec)
 {
 	HardwareCursorDescriptorRec descriptor;
 	HardwareCursorInfoRec info;
+	CTabPtr colorTable;
 
 	CHECK_OPEN( controlErr );
 	Trace(GraphicsCoreSetHardwareCursor);
@@ -243,6 +245,16 @@ GraphicsCoreSetHardwareCursor(VDSetHardwareCursorRec *setHwCursRec)
 	BlockZero(&descriptor, sizeof(descriptor));
 	BlockZero(&info, sizeof(info));
 	BlockZero(GLOBAL.cursorPixels, sizeof(GLOBAL.cursorPixels));
+	BlockZero(GLOBAL.cursorColorMap, sizeof(GLOBAL.cursorColorMap));
+
+	/* Mac OS 9's VideoServicesLib requires an explicit color-encoding table
+	 * and ColorTable output buffer (passing numColors=0 is rejected on every
+	 * cursor). Transparent pixels use 0x00000000; inverting cursors (e.g.
+	 * XOR I-beam) are intentionally declined so QuickDraw draws them in
+	 * software, because QEMUCursor alpha-over compositing cannot XOR. */
+	QemuVgaCursorInitEncodings((uint32_t *)GLOBAL.cursorEncodings);
+	colorTable = (CTabPtr)GLOBAL.cursorColorMap;
+	colorTable->ctSize = QEMU_VGA_CURSOR_MAX_COLORS - 1;
 
 	descriptor.majorVersion = kHardwareCursorDescriptorMajorVersion;
 	descriptor.minorVersion = kHardwareCursorDescriptorMinorVersion;
@@ -250,24 +262,31 @@ GraphicsCoreSetHardwareCursor(VDSetHardwareCursorRec *setHwCursRec)
 	descriptor.width = QEMU_EXT_CURSOR_WIDTH;
 	descriptor.bitDepth = 32;
 	descriptor.maskBitDepth = 0;
-	descriptor.numColors = 0;
-	descriptor.colorEncodings = NULL;
+	descriptor.numColors = QEMU_VGA_CURSOR_MAX_COLORS;
+	descriptor.colorEncodings = GLOBAL.cursorEncodings;
 	descriptor.flags = 0;
+	descriptor.supportedSpecialEncodings = kTransparentEncodedPixel;
+	descriptor.specialEncodings[kTransparentEncoding] =
+		QEMU_VGA_CURSOR_TRANSPARENT;
 
 	info.majorVersion = kHardwareCursorInfoMajorVersion;
 	info.minorVersion = kHardwareCursorInfoMinorVersion;
 	info.cursorHeight = QEMU_EXT_CURSOR_HEIGHT;
 	info.cursorWidth = QEMU_EXT_CURSOR_WIDTH;
-	info.colorMap = NULL;
+	info.colorMap = colorTable;
 	info.hardwareCursor = (Ptr)GLOBAL.cursorPixels;
 
 	if (!VSLPrepareCursorForHardwareCursor(setHwCursRec->csCursorRef,
-										 &descriptor, &info)) {
-		GLOBAL.cursorSet = false;
-		return controlErr;
-	}
-	if (info.cursorWidth > QEMU_EXT_CURSOR_WIDTH ||
-		info.cursorHeight > QEMU_EXT_CURSOR_HEIGHT) {
+										 &descriptor, &info) ||
+		!QemuVgaCursorDecodeAndRepack((uint32_t *)GLOBAL.cursorPixels,
+									  info.cursorWidth, info.cursorHeight,
+									  QEMU_EXT_CURSOR_WIDTH,
+									  QEMU_EXT_CURSOR_HEIGHT,
+									  GLOBAL.cursorColorMap)) {
+		if (GLOBAL.cursorVisible) {
+			GLOBAL.cursorVisible = false;
+			QemuVga_DrawCursor(GLOBAL.cursorX, GLOBAL.cursorY, false);
+		}
 		GLOBAL.cursorSet = false;
 		return controlErr;
 	}

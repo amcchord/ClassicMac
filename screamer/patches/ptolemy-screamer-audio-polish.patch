@@ -1,0 +1,301 @@
+From: ClassicMac <classicmac@local>
+Subject: [PATCH] screamer: paced input DBDMA silence completion and host-DAC drift trim
+
+Inspired by dadanobel/ptolemy (https://github.com/dadanobel/ptolemy,
+src/audio.c, GPL-2.0-or-later), adapted for ClassicMac's QEMU 11 Screamer
+device:
+
+1. Input DBDMA silence completion & S0..S3 branch status (property `input-dma`,
+   default on):
+   Previously `pmac_screamer_rx` cleared `DBDMA_STATUS` to 0 and completed
+   immediately as a FIXME workaround. Mac OS 9's sound driver starts an
+   input DBDMA program and stops it by setting status bit s0 (`DBDMA_CONTROL`
+   bits 3:0) so descriptors branch to STOP once the active descriptor finishes,
+   and polls ChannelStatus until ACTIVE drops. Enable opt-in writable `S0..S3`
+   `software_status` bits on Screamer's DBDMA channels (mirroring `qemu-osx`)
+   and pace input descriptors with zeroed PCM silence via `rx_timer`, cleanly
+   handling flush/stop/reset without hanging Mac OS 9's Apple Audio Extension.
+
+2. Host-DAC clock-drift EMA trim (property `drift-trim`, default on):
+   Tracks an exponential moving average of queued output frames vs the
+   configured host pre-roll target (`lead_ms`) and trims host playback
+   consumption by up to +/-500 ppm (at most one 4-byte stereo frame skipped
+   or repeated per host callback, completely inaudible). Guest DMA timing,
+   frame counter (`FRAME_CNT_REG`), descriptor completion, and interrupt
+   cadence stay bit-exact.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+ hw/audio/screamer.c         | 122 +++++++++++++++++++++++++++++++++++++++++---
+ include/hw/audio/screamer.h |  10 ++++
+ 2 files changed, 125 insertions(+), 7 deletions(-)
+
+diff --git a/hw/audio/screamer.c b/hw/audio/screamer.c
+--- a/hw/audio/screamer.c
++++ b/hw/audio/screamer.c
+@@ -207,9 +207,11 @@ static bool screamer_make_room(ScreamerState *s, uint32_t len)
+     return s->bpos + len <= SCREAMER_BUFFER_SIZE;
+ }
+ 
+-/* Hand queued audio to the host, applying a volume change where it was made. */
+-static void screamer_host_write(ScreamerState *s, int avail)
++/* Hand queued audio to the host, applying a volume change where it was made.
++ * Returns the number of bytes actually handed to the host backend. */
++static uint32_t screamer_host_write(ScreamerState *s, int avail)
+ {
++    uint32_t written = 0;
+     while (avail > 0 && s->ppos < s->bpos) {
+         uint32_t end = s->bpos;
+         int len;
+@@ -228,12 +230,27 @@ static void screamer_host_write(ScreamerState *s, int avail)
+         }
+         s->ppos += len;
+         avail -= len;
++        written += len;
+     }
+     if (s->vol_pending && s->ppos >= s->vol_pos) {
+         s->vol_pending = false;
+         screamer_update_volume(s);
+     }
++    if (s->drift_trim && s->paced_dma && s->host_started &&
++        s->trim_ppm != 0 && written >= 4) {
++        s->trim_acc += (int64_t)(written / 4) * s->trim_ppm;
++        if (s->trim_acc >= 1000000 && !s->vol_pending &&
++            s->bpos - s->ppos >= 8) {
++            s->ppos += 4;
++            s->trim_acc -= 1000000;
++        } else if (s->trim_acc <= -1000000 && s->ppos >= 4 &&
++                   (!s->vol_pending || s->ppos > s->vol_pos)) {
++            s->ppos -= 4;
++            s->trim_acc += 1000000;
++        }
++    }
+     s->last_audio_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    return written;
+ }
+ 
+ static void screamer_dma_done(void *opaque)
+@@ -395,12 +412,37 @@ static void pmac_screamer_tx_flush(DBDMA_io *io)
+     }
+ }
+ 
++static void screamer_rx_done(void *opaque)
++{
++    ScreamerState *s = opaque;
++    DBDMA_io *io = s->rx_pending;
++
++    s->rx_pending = NULL;
++    if (!io) {
++        return;
++    }
++    if (io->len) {
++        dma_memory_set(&address_space_memory, io->addr, 0, io->len,
++                       MEMTXATTRS_UNSPECIFIED);
++    }
++    io->len = 0;
++    io->dma_end(io);
++}
++
+ static void pmac_screamer_rx(DBDMA_io *io)
+ {
+     SCREAMER_DPRINTF("DMA RX transfer: addr %" HWADDR_PRIx
+                      " len: %x\n", io->addr, io->len);
+ 
+     ScreamerState *s = io->opaque;
++    if (s->paced_dma && s->input_dma) {
++        uint32_t frames = MAX(io->len / 4, 1u);
++        int64_t play = muldiv64(frames, NANOSECONDS_PER_SECOND, s->rate);
++
++        s->rx_pending = io;
++        timer_mod(s->rx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + play);
++        return;
++    }
+     DBDMAState *dbs = s->dbdma;
+     DBDMA_channel *ch = &dbs->channels[0x12];
+ 
+@@ -412,11 +452,27 @@ static void pmac_screamer_rx(DBDMA_io *io)
+ 
+ static void pmac_screamer_rx_flush(DBDMA_io *io)
+ {
++    ScreamerState *s = io->opaque;
+     DBDMA_channel *ch = io->channel;
+     dbdma_cmd *current = &ch->current;
+     uint16_t cmd;
+ 
+     SCREAMER_DPRINTF("DMA RX flush!\n");
++
++    if (s->rx_pending && s->rx_pending->channel == io->channel) {
++        uint32_t ctrl = ch->regs[DBDMA_CONTROL];
++
++        io = s->rx_pending;
++        timer_del(s->rx_timer);
++        s->rx_pending = NULL;
++        if (((ctrl >> 16) & RUN) && !(ctrl & RUN)) {
++            /* stopped: the command ends here, no interrupt or branch */
++            io->processing = false;
++        } else {
++            io->dma_end(io);                    /* FLUSH while running */
++            return;
++        }
++    }
+ 
+     cmd = le16_to_cpu(current->command) & COMMAND_MASK;
+     if (cmd == OUTPUT_MORE || cmd == OUTPUT_LAST ||
+@@ -430,7 +486,11 @@ static void pmac_screamer_rx_flush(DBDMA_io *io)
+ 
+ void macio_screamer_register_dma(ScreamerState *s, void *dbdma, int txchannel, int rxchannel)
+ {
++    DBDMAState *dbs = dbdma;
++
+     s->dbdma = dbdma;
++    dbs->channels[txchannel].software_status = true;
++    dbs->channels[rxchannel].software_status = true;
+     DBDMA_register_channel(dbdma, txchannel, s->dma_tx_irq,
+                            pmac_screamer_tx, pmac_screamer_tx_flush, s);
+     DBDMA_register_channel(dbdma, rxchannel, s->dma_rx_irq,
+@@ -464,12 +524,18 @@ static void screamerspk_callback(void *opaque, int avail)
+                              MAX(s->host_lead_max_ms, s->host_lead_ms));
+             s->host_started = false;            /* pre-roll the larger lead */
+             s->preroll_ns = now;
++            s->level_ema_q4 = 0;
++            s->trim_ppm = 0;
++            s->trim_acc = 0;
+             trace_screamer_underrun(s->underruns, s->lead_ms, queued);
+         }
+         if (!queued) {
+             if (!s->dma_pending &&
+                 now - s->dma_ns > (int64_t)s->resync_ms * SCALE_MS) {
+                 s->host_started = false;        /* stream ended */
++                s->level_ema_q4 = 0;
++                s->trim_ppm = 0;
++                s->trim_acc = 0;
+             }
+         } else if (s->host_started ||
+                    queued >= s->lead_ms * screamer_bytes_per_ms(s) ||
+@@ -477,16 +539,34 @@ static void screamerspk_callback(void *opaque, int avail)
+                     (!s->host_lead_strict ||
+                      now - s->preroll_ns >= (int64_t)s->lead_ms * SCALE_MS))) {
+-            uint32_t before = s->ppos;
++            uint32_t written;
+ 
+             if (!s->host_started) {
+                 s->host_started = true;
+                 s->host_t0_ns = now;
+                 s->host_frames = 0;
+                 s->preroll_ns = 0;
++                s->level_ema_q4 = 0;
++                s->trim_ppm = 0;
++                s->trim_acc = 0;
+             }
+-            screamer_host_write(s, avail);
+-            s->host_frames += (s->ppos - before) / 4;
+-            trace_screamer_host(avail, queued, s->ppos - before);
++            if (s->drift_trim && s->dma_pending) {
++                uint32_t target = (uint32_t)muldiv64(s->lead_ms, s->rate, 1000);
++                uint32_t queued_frames = queued / 4;
++                int32_t err, trim;
++
++                target = CLAMP(target, 256u, SCREAMER_BUFFER_SIZE / 8);
++                if (!s->level_ema_q4) {
++                    s->level_ema_q4 = (int32_t)(target << 4);
++                }
++                s->level_ema_q4 +=
++                    ((int32_t)(queued_frames << 4) - s->level_ema_q4) / 64;
++                err = (s->level_ema_q4 >> 4) - (int32_t)target;
++                trim = 2 * err;
++                s->trim_ppm = CLAMP(trim, -500, 500);
++            }
++            written = screamer_host_write(s, avail);
++            s->host_frames += written / 4;
++            trace_screamer_host(avail, queued, written);
+             return;
+         } else {
+             return;                             /* pre-roll */
+@@ -596,6 +676,13 @@ static void screamer_reset(DeviceState *dev)
+     s->host_t0_ns = 0;
+     s->host_frames = 0;
+     s->holding = false;
++    s->level_ema_q4 = 0;
++    s->trim_ppm = 0;
++    s->trim_acc = 0;
++    if (s->rx_pending) {
++        timer_del(s->rx_timer);
++        s->rx_pending = NULL;
++    }
+     if (s->dma_pending) {
+         timer_del(s->dma_timer);
+         s->dma_pending = NULL;
+@@ -614,6 +701,7 @@ static void screamer_realizefn(DeviceState *dev, Error **errp)
+         return;
+     }
+     s->dma_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, screamer_dma_done, s);
++    s->rx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, screamer_rx_done, s);
+ }
+ 
+ static void screamer_control_write(ScreamerState *s, uint32_t val)
+@@ -653,6 +741,9 @@ static void screamer_control_write(ScreamerState *s, uint32_t val)
+         s->host_started = false;
+         s->host_t0_ns = 0;
+         s->host_frames = 0;
++        s->level_ema_q4 = 0;
++        s->trim_ppm = 0;
++        s->trim_acc = 0;
+     }
+ 
+     SCREAMER_DPRINTF("basic rate: %d\n", s->rate);
+@@ -817,6 +908,8 @@ static const Property screamer_properties[] = {
+     DEFINE_PROP_UINT32("host-lead-max-ms", ScreamerState, host_lead_max_ms, 120),
+     DEFINE_PROP_UINT32("irq-hold-ms", ScreamerState, irq_hold_ms, 100),
+     DEFINE_PROP_BOOL("host-lead-strict", ScreamerState, host_lead_strict, false),
++    DEFINE_PROP_BOOL("input-dma", ScreamerState, input_dma, true),
++    DEFINE_PROP_BOOL("drift-trim", ScreamerState, drift_trim, true),
+ };
+ 
+ static void screamer_class_init(ObjectClass *oc, const void *data)
+diff --git a/include/hw/audio/screamer.h b/include/hw/audio/screamer.h
+--- a/include/hw/audio/screamer.h
++++ b/include/hw/audio/screamer.h
+@@ -89,6 +89,15 @@ struct ScreamerState {
+     bool host_lead_strict;      /* property host-lead-strict: an idle DMA waits too */
+     int64_t preroll_ns;         /* the current pre-roll began (0: none) */
+ 
++    /* Ptolemy-inspired input DBDMA silence completion & host-DAC drift trim */
++    bool input_dma;             /* property input-dma */
++    QEMUTimer *rx_timer;
++    DBDMA_io *rx_pending;
++    bool drift_trim;            /* property drift-trim */
++    int32_t level_ema_q4;       /* EMA of queued frames (Q28.4) */
++    int32_t trim_ppm;           /* host consume trim (-500..+500 ppm) */
++    int64_t trim_acc;           /* fractional frame accumulator (1e6 = 1 frame) */
++
+     uint32_t idle_stop_ms;      /* stop the host stream after this long */
+     bool voice_active;
+     int64_t last_audio_ns;      /* last guest output (QEMU_CLOCK_VIRTUAL) */
+diff --git a/hw/misc/macio/mac_dbdma.c b/hw/misc/macio/mac_dbdma.c
+--- a/hw/misc/macio/mac_dbdma.c
++++ b/hw/misc/macio/mac_dbdma.c
+@@ -614,6 +614,13 @@ static void dbdma_control_write(DBDMA_channel *ch)
+     status = ch->regs[DBDMA_STATUS];
+     trace_mac_dbdma_control(ch->channel, mask, value, status,
+                             ch->regs[DBDMA_CMDPTR_LO], ch->io.processing);
++
++    if (ch->software_status) {
++        uint32_t sw_mask = mask & 0x000f;
++
++        /* S0..S3 are software condition flags used by conditional branches. */
++        status = (status & ~sw_mask) | (value & sw_mask);
++    }
+ 
+     /* RUN and PAUSE are bits under SW control only
+      * FLUSH and WAKE are set by SW and cleared by HW
+diff --git a/include/hw/ppc/mac_dbdma.h b/include/hw/ppc/mac_dbdma.h
+--- a/include/hw/ppc/mac_dbdma.h
++++ b/include/hw/ppc/mac_dbdma.h
+@@ -169,6 +169,7 @@ typedef struct DBDMA_channel {
+      */
+     int64_t irq_raised_ns;
+     bool irq_serviced;
++    bool software_status; /* Opt-in writable S0..S3 condition flags */
+ } DBDMA_channel;
+ 
+ struct DBDMAState {

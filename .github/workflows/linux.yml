@@ -39,7 +39,7 @@ jobs:
             vendor/qemu/COPYING.LIB
             vendor/qemu/LICENSE
             output/desktop/source-main.tar.gz
-          key: linux-engine-main-${{ hashFiles('ati/*.c', 'ati/*.h', 'ati/*.patch', 'audio/*', 'virtio/*', 'qfb/*', 'screamer/*', 'shared/*', 'pippin/*', 'display/*', 'powermac/*', 'cpu/*', 'timers/*', 'startup/*', 'monitor/*', 'ppcvid/qemu_vga.ndrv', 'scripts/build-qemu.sh', 'desktop/scripts/build-linux.sh') }}
+          key: linux-engine-main-${{ hashFiles('ati/*.c', 'ati/*.h', 'ati/*.patch', 'audio/*', 'net/*', 'virtio/*', 'qfb/*', 'screamer/*', 'screamer/patches/*', 'shared/*', 'pippin/*', 'display/*', 'powermac/*', 'cpu/*', 'timers/*', 'startup/*', 'monitor/*', 'ppcvid/qemu_vga.ndrv', 'scripts/build-qemu.sh', 'desktop/scripts/build-linux.sh') }}
       - name: Install build dependencies
         if: inputs.use_github_runner && steps.cache.outputs.cache-hit != 'true'
         run: |
@@ -98,7 +98,7 @@ jobs:
             vendor/qemu-osx/build/qemu-system-ppc
             vendor/qemu-osx/pc-bios/keymaps
             output/desktop/source-osx.tar.gz
-          key: linux-engine-osx-${{ hashFiles('osx/**', 'scripts/build-osx-qemu.sh') }}
+          key: linux-engine-osx-${{ hashFiles('osx/**', 'net/*', 'audio/classicmac-live-mute-qemu10.patch', 'scripts/build-osx-qemu.sh') }}
       - name: Install build dependencies
         if: inputs.use_github_runner && steps.cache.outputs.cache-hit != 'true'
         run: |
@@ -139,7 +139,7 @@ jobs:
             vendor/qemu-g5/build/qemu-system-ppc64
             vendor/qemu-g5/pc-bios/keymaps
             output/desktop/source-g5.tar.gz
-          key: linux-engine-g5-${{ hashFiles('g5/**', 'audio/classicmac-dsound-stability.patch', 'scripts/build-g5-qemu.sh') }}
+          key: linux-engine-g5-${{ hashFiles('g5/**', 'net/*', 'audio/classicmac-dsound-stability.patch', 'audio/classicmac-live-mute-g5.patch', 'scripts/build-g5-qemu.sh') }}
       - name: Install build dependencies
         if: inputs.use_github_runner && steps.cache.outputs.cache-hit != 'true'
         run: |

@@ -1,0 +1,577 @@
+From: ClassicMac <classicmac@local>
+Subject: [PATCH] OpenBIOS: LBA48 >137GB, IDE boot cache, built-in NIC, ofmem, HFS/HFS+, G4 altivec
+
+Ported from dadanobel/ptolemy's OpenBIOS fork
+(https://github.com/dadanobel/ptolemy, firmware/openbios/, GPL-2.0):
+
+1. LBA48 >137 GB disk support (`config/examples/ppc_config.xml`, `drivers/ide.c`,
+   `drivers/ide.h`):
+   - Enable `CONFIG_IDE_LBA48`.
+   - Widen `ide_drive.sectors` to `unsigned long long`, byte-swap
+     `id->lba_capacity_2` in `ob_ide_fixup_id()`, and use `lba_capacity_2`
+     when LBA48 is supported.
+   - Issue `ob_ide_write_tasklet()` once for `WIN_READ_EXT` inside
+     `ob_ide_pio_data_in()` instead of writing the task file twice, and set
+     `cmd->device_head = IDEHEAD_LBA`.
+   - Publish empty `"lba-48"` property on `keylargo-ata` nodes so Mac OS X's
+     AppleKeyLargoATA driver uses 48-bit addressing past 137 GB.
+2. Sequential ATA read-ahead (`drivers/ide.c`):
+   - 16-sector `ob_ide_boot_read()` cache on fixed-size ATA media for faster
+     Mac OS 9 / Mac OS X boot loading; frees window on `ob_ide_close()`.
+3. Built-in Ethernet properties (`drivers/pci.c`):
+   - Publish empty `"built-in"` property on RTL8139 (Apple machines) and SunGEM
+     Ethernet nodes so Mac OS X marks on-board Ethernet as `IOBuiltin` /
+     primary interface (required by Time Machine and network services), and
+     publish `/aliases` `"enet"` for SunGEM if not already set.
+4. Memory allocator fixes (`libopenbios/ofmem_common.c`):
+   - Fix inverted freelist reuse condition (`<= size + 0x1000`), verify
+     alignment before reusing a freelist entry, advance `next_malloc` from
+     `(char *)d + size` so aligned allocations do not overlap neighbors, guard
+     `find_area()` against unsigned underflow when `reverse && size > max`,
+     and ignore `addr` low bits when `align != 0` in `ofmem_claim()`.
+5. HFS & HFS+ package leak and lookup fixes (`fs/hfs/hfs_fs.c`,
+   `fs/hfsplus/hfsp_fs.c`):
+   - Unmount volume and close underlying disk I/O descriptor on failed open
+     and on close in both HFS and HFS+ packages.
+   - Return failure (`0`) in `hfsp_files_open()` when a non-empty path is not
+     found instead of returning `-1`.
+6. PowerPC G4 CPU device-tree properties (`arch/ppc/qemu/init.c`):
+   - Publish empty `"altivec"` and `"data-streams"` properties on G4 CPU nodes,
+     matching Apple Open Firmware (resolves Classic / Gestalt mismatch warnings).
+
+SPDX-License-Identifier: GPL-2.0
+---
+ arch/ppc/qemu/init.c           |   2 +
+ config/examples/ppc_config.xml |   1 +
+ drivers/ide.c                  |  84 +++++++++++++++++++++++++++++++++++++----
+ drivers/ide.h                  |   2 +-
+ drivers/pci.c                  |  15 ++++++++
+ fs/hfs/hfs_fs.c                |  42 ++++++++++++++++-----
+ fs/hfsplus/hfsp_fs.c           |  47 +++++++++++++++++++----
+ libopenbios/ofmem_common.c     |  33 +++++++++++-----
+ 8 files changed, 192 insertions(+), 34 deletions(-)
+
+diff --git a/arch/ppc/qemu/init.c b/arch/ppc/qemu/init.c
+--- a/arch/ppc/qemu/init.c
++++ b/arch/ppc/qemu/init.c
+@@ -382,6 +382,8 @@ cpu_g4_init(const struct cpudef *cpu)
+ {
+     cpu_generic_init(cpu);
+     cpu_add_pir_property();
++    set_property(get_cur_dev(), "altivec", NULL, 0);
++    set_property(get_cur_dev(), "data-streams", NULL, 0);
+ 
+     fword("finish-device");
+ }
+diff --git a/config/examples/ppc_config.xml b/config/examples/ppc_config.xml
+--- a/config/examples/ppc_config.xml
++++ b/config/examples/ppc_config.xml
+@@ -74,6 +74,7 @@
+   <option name="CONFIG_IDE_FIRST_UNIT" type="integer" value="1"/>
+   <option name="CONFIG_IDE_DEV_NAME" type="string" value="ata"/>
+   <option name="CONFIG_IDE_DEV_TYPE" type="string" value="ata"/>
++  <option name="CONFIG_IDE_LBA48" type="boolean" value="true"/>
+   <option name="CONFIG_DEBUG_IDE" type="boolean" value="false"/>
+   <option name="CONFIG_DRIVER_ADB" type="boolean" value="true"/>
+   <option name="CONFIG_DRIVER_VGA" type="boolean" value="true"/>
+diff --git a/drivers/ide.c b/drivers/ide.c
+--- a/drivers/ide.c
++++ b/drivers/ide.c
+@@ -32,7 +32,14 @@
+ #endif
+ 
+ /* DECLARE data structures for the nodes.  */
+-DECLARE_UNNAMED_NODE( ob_ide, 0, sizeof(struct ide_drive*) );
++enum { IDE_WINDOW = 16 };
++struct ide_instance {
++	struct ide_drive *drive;
++	unsigned long long next, first;
++	unsigned int cached;
++	unsigned char *window;
++};
++DECLARE_UNNAMED_NODE( ob_ide, 0, sizeof(struct ide_instance) );
+ DECLARE_UNNAMED_NODE( ob_ide_ctrl, 0, sizeof(int));
+ 
+ /*
+@@ -400,7 +407,13 @@ ob_ide_pio_data_in(struct ide_drive *drive, struct ata_command *cmd)
+ 		return 1;
+ 	}
+ 
+-	ob_ide_write_registers(drive, cmd);
++	/*
++	 * a 48-bit command is its tasklet: each register written twice
++	 */
++	if (cmd->command == WIN_READ_EXT)
++		ob_ide_write_tasklet(drive, cmd);
++	else
++		ob_ide_write_registers(drive, cmd);
+ 
+ 	/*
+ 	 * now read the data
+@@ -816,11 +829,10 @@ ob_ide_read_ata_lba48(struct ide_drive *drive, unsigned long long block,
+ 	cmd->task[7] = block >> 24;
+ 	cmd->task[8] = (u64) block >> 32;
+ 	cmd->task[9] = (u64) block >> 40;
++	cmd->device_head = IDEHEAD_LBA;
+ 
+ 	cmd->command = WIN_READ_EXT;
+ 
+-	ob_ide_write_tasklet(drive, cmd);
+-
+ 	return ob_ide_pio_data_in(drive, cmd);
+ }
+ /*
+@@ -903,6 +915,7 @@ ob_ide_fixup_id(struct hd_driveid *id)
+ 	ob_ide_fixup_string(id->model, 40);
+ 	id->config = __le16_to_cpu(id->config);
+ 	id->lba_capacity = __le32_to_cpu(id->lba_capacity);
++	id->lba_capacity_2 = __le64_to_cpu(id->lba_capacity_2);
+ 	id->cyls = __le16_to_cpu(id->cyls);
+ 	id->heads = __le16_to_cpu(id->heads);
+ 	id->sectors = __le16_to_cpu(id->sectors);
+@@ -951,6 +964,7 @@ ob_ide_identify_drive(struct ide_drive *drive)
+ #ifdef CONFIG_IDE_LBA48
+ 		if ((id.command_set_2 & 0x0400) && (id.cfs_enable_2 & 0x0400)) {
+ 			drive->addressing = ide_lba48;
++			drive->sectors = id.lba_capacity_2;
+ 			drive->max_sectors = 65535;
+ 		} else
+ #endif
+@@ -1164,13 +1178,56 @@ ob_ide_max_transfer(int *idx)
+ 	PUSH(drive->max_sectors * drive->bs);
+ }
+ 
++/* Buffer adjacent short reads only on fixed-size ATA media served by this read-only node. */
++static int
++ob_ide_boot_read(struct ide_instance *instance, unsigned long long block,
++                 unsigned char *dest, unsigned int count)
++{
++	struct ide_drive *drive = instance->drive;
++	int adjacent = block == instance->next;
++	unsigned int window = IDE_WINDOW;
++	instance->next = ~0ULL;
++	if (adjacent && drive->type == ide_type_ata && drive->addressing != ide_chs &&
++	    drive->bs == 512 && count < IDE_WINDOW && block < drive->sectors) {
++		if (block >= instance->first && block - instance->first < instance->cached) {
++			unsigned int offset = block - instance->first;
++			if (count <= instance->cached - offset) {
++				memcpy(dest, instance->window + 512 * offset, 512 * count);
++				instance->next = block + count;
++				return 0;
++			}
++		}
++		if (window > drive->sectors - block)
++			window = drive->sectors - block;
++		if (window > drive->max_sectors)
++			window = drive->max_sectors;
++		if (window > count) {
++			if (!instance->window)
++				instance->window = malloc(512 * IDE_WINDOW);
++			if (instance->window && !ob_ide_read_sectors(drive, block, instance->window, window)) {
++				instance->first = block;
++				instance->cached = window;
++				instance->next = block + count;
++				memcpy(dest, instance->window, 512 * count);
++				return 0;
++			}
++		}
++	}
++	/* A bad speculative neighbour must not turn a readable request into an error. */
++	instance->cached = 0;
++	if (ob_ide_read_sectors(drive, block, dest, count))
++		return 1;
++	instance->next = block + count;
++	return 0;
++}
++
+ static void
+-ob_ide_read_blocks(int *idx)
++ob_ide_read_blocks(struct ide_instance *instance)
+ {
+ 	cell n = POP(), cnt=n;
+ 	ucell blk = POP();
+ 	unsigned char *dest = (unsigned char *)cell2pointer(POP());
+-	struct ide_drive *drive = *(struct ide_drive **)idx;
++	struct ide_drive *drive = instance->drive;
+ 
+         IDE_DPRINTF("ob_ide_read_blocks %lx block=%ld n=%ld\n",
+                     (unsigned long)dest, (unsigned long)blk, (long)n);
+@@ -1180,7 +1237,7 @@ ob_ide_read_blocks(int *idx)
+ 		if (len > drive->max_sectors)
+ 			len = drive->max_sectors;
+ 
+-		if (ob_ide_read_sectors(drive, blk, dest, len)) {
++		if (ob_ide_boot_read(instance, blk, dest, len)) {
+ 			IDE_DPRINTF("ob_ide_read_blocks: error\n");
+ 			RET(0);
+ 		}
+@@ -1204,7 +1261,7 @@ ob_ide_block_size(int *idx)
+ }
+ 
+ static void
+-ob_ide_open(int *idx)
++ob_ide_open(struct ide_instance *instance)
+ {
+ 	int ret=1;
+ 	phandle_t ph;
+@@ -1213,9 +1270,13 @@ ob_ide_open(int *idx)
+ 	PUSH(find_ih_method("drive", my_self()));
+ 	fword("execute");
+ 	drive = cell2pointer(POP());
+-	*(struct ide_drive **)idx = drive;
++	instance->drive = drive;
++	instance->next = ~0ULL;
++	instance->first = 0;
++	instance->cached = 0;
++	instance->window = NULL;
+ 
+-	IDE_DPRINTF("opening channel %d unit %d\n", idx[1], idx[0]);
++	IDE_DPRINTF("opening drive %d unit %d\n", drive->nr, drive->unit);
+ 	dump_drive(drive);
+ 
+ 	if (drive->type != ide_type_ata)
+@@ -1233,9 +1294,10 @@ ob_ide_open(int *idx)
+ }
+ 
+ static void
+-ob_ide_close(struct ide_drive *drive)
++ob_ide_close(struct ide_instance *instance)
+ {
+ 	selfword("close-deblocker");
++	free(instance->window);
+ }
+ 
+ static void
+@@ -1616,6 +1678,11 @@ int macio_ide_init(const char *path, uint32_t addr, int nb_channels)
+ 		set_property(dnode, "model", ((current_channel == 3) ?
+ 			     "ata-3" : "ata-4"), strlen("ata-*") + 1);
+ 
++		/* Mac OS X's driver for this cell uses 48-bit addresses
++		 * only when the node has this property */
++		if (!is_oldworld())
++			set_property(dnode, "lba-48", "", 0);
++
+ 		set_property(dnode, "AAPL,connector", "ata",
+                              strlen("ata") + 1);
+ 
+diff --git a/drivers/ide.h b/drivers/ide.h
+--- a/drivers/ide.h
++++ b/drivers/ide.h
+@@ -149,7 +149,7 @@ struct ide_drive {
+ 	char		model[41];	/* name */
+ 	int		nr;
+ 
+-	unsigned long	sectors;
++	unsigned long long	sectors;
+ 
+ 	unsigned int	max_sectors;
+ 
+diff --git a/drivers/pci.c b/drivers/pci.c
+--- a/drivers/pci.c
++++ b/drivers/pci.c
+@@ -726,6 +726,7 @@ int rtl8139_config_cb(const pci_config_t *config)
+ 	 * that these buggy drivers work under emulation. */
+ 	if (is_apple()) {
+ 		ob_pci_enable_bus_master(config);
++		set_property(get_cur_dev(), "built-in", "", 0);
+ 	}
+ #endif
+ 
+@@ -734,10 +735,11 @@ int rtl8139_config_cb(const pci_config_t *config)
+ 
+ int sungem_config_cb (const pci_config_t *config)
+ {
+-	phandle_t ph = get_cur_dev();
++	phandle_t ph = get_cur_dev(), aliases;
+ 	uint32_t val, *mmio;
+ 	uint8_t mac[6];
+ 	ucell virt;
++	int len;
+ 
+ #define MAC_ADDR0	(0x6080UL/4)	/* MAC Address 0 Register	*/
+ #define MAC_ADDR1	(0x6084UL/4)	/* MAC Address 1 Register	*/
+@@ -758,8 +760,15 @@ int sungem_config_cb (const pci_config_t *config)
+ 	mac[1] = val & 0xff;
+ 	mac[0] = (val >> 8) & 0xff;
+ 	set_property(ph, "local-mac-address", (char *)mac, 6);
++	set_property(ph, "built-in", "", 0);
+ 	
+ 	ob_pci_unmap(virt, 0x8000);
++
++	aliases = find_dev("/aliases");
++	if (aliases && !get_property(aliases, "enet", &len)) {
++		set_property(aliases, "enet", config->path,
++		             strlen(config->path) + 1);
++	}
+ 	return 0;
+ }
+ 
+diff --git a/fs/hfs/hfs_fs.c b/fs/hfs/hfs_fs.c
+--- a/fs/hfs/hfs_fs.c
++++ b/fs/hfs/hfs_fs.c
+@@ -220,24 +220,38 @@ _search( hfsvol *vol, const char *path, const char *sname, hfsfile **ret_fd )
+ /*	Standard package methods						*/
+ /************************************************************************/
+ 
++static void
++hfs_files_unmount( hfs_info_t *mi )
++{
++	int fd = mi->vol->os_fd;
++
++	hfs_umount(mi->vol);
++	close_io(fd);
++	mi->vol = NULL;
++}
++#define HFS_OPEN_FAIL() do { hfs_files_unmount(mi); RET( 0 ); } while (0)
++
+ /* ( -- success? ) */
+ static void
+ hfs_files_open( hfs_info_t *mi )
+ {
+ 	int fd;
+-	char *path = my_args_copy();
++	char *args = my_args_copy();
++	char *path = args;
+ 
+ 	const char *s;
+ 	char buf[256];
+ 
+ 	fd = open_ih( my_parent() );
+ 	if ( fd == -1 ) {
+-		free( path );
++		free( args );
+ 		RET( 0 );
+ 	}
+ 
+ 	mi->vol = hfs_mount(fd, 0);
+ 	if (!mi->vol) {
++		free( args );
++		close_io(fd);
+ 		RET( 0 );
+ 	}
+ 
+@@ -246,7 +261,7 @@ hfs_files_open( hfs_info_t *mi )
+ 
+ 		/* \\ is an alias for the (blessed) system folder */
+ 		if( hfs_vstat(mi->vol, &ent) < 0 || hfs_setcwd(mi->vol, ent.blessed) ) {
+-			free(path);
++			free(args);
+ 			RET( -1 );
+ 		}
+ 		path += 2;
+@@ -256,8 +271,8 @@ hfs_files_open( hfs_info_t *mi )
+ 
+ 	mi->common = malloc(sizeof(hfscommon));
+ 	if (!mi->common) {
+-		free(path);
+-		RET( 0 );
++		free(args);
++		HFS_OPEN_FAIL();
+ 	}
+ 
+ 	if (strcmp(path, "\\") == 0) {
+@@ -287,8 +302,8 @@ hfs_files_open( hfs_info_t *mi )
+ 		buf[n] = 0;
+ 		if( hfs_chdir(mi->vol, buf) ) {
+ 			free(mi->common);
+-			free(path);
+-			RET( 0 );
++			free(args);
++			HFS_OPEN_FAIL();
+ 		}
+ 	}
+ 
+@@ -305,8 +320,8 @@ hfs_files_open( hfs_info_t *mi )
+ 
+ 		if( !(dir=hfs_opendir(mi->vol, buf)) ) {
+ 			free(mi->common);
+-			free(path);
+-			RET( 0 );
++			free(args);
++			HFS_OPEN_FAIL();
+ 		}
+ 		hfs_setcwd( mi->vol, oldid );
+ 
+@@ -320,7 +335,7 @@ hfs_files_open( hfs_info_t *mi )
+ 			}
+ 		}
+ 		hfs_closedir( dir );
+-		free(path);
++		free(args);
+ 		RET( -1 );
+ 	}
+ 
+@@ -329,15 +344,15 @@ hfs_files_open( hfs_info_t *mi )
+ 		mi->common->file = hfs_open( mi->vol, s );
+ 		if (mi->common->file == NULL) {
+ 			free(mi->common);
+-			free(path);
+-			RET( 0 );
++			free(args);
++			HFS_OPEN_FAIL();
+ 		}
+ 		mi->common->type = FILE;
+-		free(path);
++		free(args);
+ 		RET( -1 );
+ 	}
+ 	mi->common->type = DIR;
+-	free(path);
++	free(args);
+ 	
+ 	RET( -1 );
+ }
+@@ -352,6 +367,7 @@ hfs_files_close( hfs_info_t *mi )
+ 	else if (common->type == DIR)
+ 		hfs_closedir( common->dir );
+ 	free(common);
++	hfs_files_unmount(mi);
+ }
+ 
+ /* ( buf len -- actlen ) */
+diff --git a/fs/hfsplus/hfsp_fs.c b/fs/hfsplus/hfsp_fs.c
+--- a/fs/hfsplus/hfsp_fs.c
++++ b/fs/hfsplus/hfsp_fs.c
+@@ -201,19 +201,22 @@ static void
+ hfsp_files_open( hfsp_info_t *mi )
+ {
+ 	int fd;
+-	char *path = my_args_copy();
++	char *args = my_args_copy();
++	char *path = args;
+ 
+-	if ( ! path )
++	if ( ! args )
+ 		RET( 0 );
+ 
+ 	fd = open_ih( my_parent() );
+ 	if ( fd == -1 ) {
+-		free( path );
++		free( args );
+ 		RET( 0 );
+ 	}
+ 
+ 	mi->vol = malloc( sizeof(volume) );
+ 	if (volume_open(mi->vol, fd)) {
+-		free( path );
++		free( mi->vol );
++		mi->vol = NULL;
++		free( args );
+ 		close_io( fd );
+ 		RET( 0 );
+@@ -233,24 +235,52 @@ hfsp_files_open( hfsp_info_t *mi )
+ 		int *p = (int*)&(mi->vol)->vol.finder_info[0];
+ 		int cnid = p[0];
+ 		/* printk(" p[0] = %x, p[3] = %x, p[5] = %x\n", p[0], p[3], p[5] ); */
+-		if( record_init_cnid(&(mi->hfspfile->rec), &(mi->vol)->catalog, cnid) )
++		if( record_init_cnid(&(mi->hfspfile->rec), &(mi->vol)->catalog, cnid) ) {
++			volume_close(mi->vol);
++			free(mi->vol);
++			mi->vol = NULL;
++			close_io(fd);
++			free(mi->hfspfile);
++			mi->hfspfile = NULL;
++			free(args);
+ 			RET ( 0 );
++		}
+ 		path += 2;
+ 	} else {
+ 		record_init_root( &(mi->hfspfile->rec), &(mi->vol)->catalog );
+ 	}
+ 
+-	if( !search_files(&(mi->hfspfile->rec), 0, match_path, path, mi->hfspfile ) )
++	if( !search_files(&(mi->hfspfile->rec), 0, match_path, path, mi->hfspfile ) ) {
++		free( args );
+ 		RET ( -1 );
+-	
++	}
++
++	/* A path naming a non-existent entry fails; only the bare volume opens without a match. */
++	while( *path == '\\' || *path == '/' )
++		path++;
++	if( *path ) {
++		volume_close(mi->vol);
++		free(mi->vol);
++		mi->vol = NULL;
++		close_io(fd);
++		free(mi->hfspfile);
++		mi->hfspfile = NULL;
++		free(args);
++		RET ( 0 );
++	}
++	free( args );
+ 	RET ( -1 );
+ }
+ 
+ /* ( -- ) */
+ static void
+ hfsp_files_close( hfsp_info_t *mi )
+ {
++	int fd = mi->vol->os_fd;
++
+ 	volume_close(mi->vol);
++	free(mi->vol);
++	close_io(fd);
+ 
+ 	if( mi->hfspfile->path )
+ 		free( mi->hfspfile->path );
+diff --git a/libopenbios/ofmem_common.c b/libopenbios/ofmem_common.c
+--- a/libopenbios/ofmem_common.c
++++ b/libopenbios/ofmem_common.c
+@@ -109,18 +109,20 @@ int ofmem_posix_memalign( void **memptr, size_t alignment, size_t size )
+ 	for( pp=&ofmem->mfree; *pp && (**pp).size < size; pp = &(**pp).next ) {
+ 	}
+ 
+-	/* waste at most 4K by taking an entry from the freelist */
+-	if( *pp && (**pp).size > size + 0x1000 ) {
++	/* waste at most 4K by taking an entry from the freelist; require exact
++	 * alignment so the descriptor stays where free() expects it. */
++	if( *pp && (**pp).size <= size + 0x1000 ) {
+ 		/* Alignment should be on physical not virtual address */
+ 		pa = va2pa((uintptr_t)*pp + sizeof(alloc_desc_t));
+-		pa = align_ptr(pa, alignment);
+-		ret = (void *)pa2va(pa);
++		if( align_ptr(pa, alignment) == pa ) {
++			ret = (void *)pa2va(pa);
+ 
+-		memset( ret, 0, (**pp).size - sizeof(alloc_desc_t) );
+-		*pp = (**pp).next;
++			memset( ret, 0, (**pp).size - sizeof(alloc_desc_t) );
++			*pp = (**pp).next;
+ 
+-		*memptr = ret;
+-		return 0;
++			*memptr = ret;
++			return 0;
++		}
+ 	}
+ 
+ 	top = ofmem_arch_get_heap_top();
+@@ -136,7 +138,8 @@ int ofmem_posix_memalign( void **memptr, size_t alignment, size_t size )
+ 	}
+ 
+ 	d = (alloc_desc_t*)((uintptr_t)ret - sizeof(alloc_desc_t));
+-	ofmem->next_malloc += size;
++	/* Start the next allocation after this aligned block so neighbours never overlap. */
++	ofmem->next_malloc = (char *)d + size;
+ 
+ 	d->next = NULL;
+ 	d->size = size;
+@@ -451,6 +454,8 @@ static ucell find_area( ucell align, ucell size, range_t *r,
+ 		OFMEM_TRACE("warning: bad alignment " FMT_ucellx " rounded up to " FMT_ucellx "\n", old_align, align);
+ 	}
+ 
++	if( reverse && (size > max || max - size < min) )
++		return -1;
+ 	base = reverse ? max - size : min;
+ 	r2 = reverse ? NULL : r;
+ 
+@@ -617,7 +622,7 @@ ucell ofmem_claim( ucell addr, ucell size, ucell align )
+ 	ofmem_t *ofmem = ofmem_arch_get_private();
+ 	ucell virt;
+ 	phys_addr_t phys;
+-	ucell offs = addr & (PAGE_SIZE - 1);
++	ucell offs = align ? 0 : addr & (PAGE_SIZE - 1);
+ 
+ 	OFMEM_TRACE("ofmem_claim " FMT_ucellx " " FMT_ucellx " " FMT_ucellx "\n", addr, size, align );
+ 	virt = phys = 0;

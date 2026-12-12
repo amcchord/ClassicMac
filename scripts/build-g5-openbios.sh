@@ -14,6 +14,9 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VENDOR_DIR="$ROOT_DIR/vendor"
 SOURCE_DIR="$VENDOR_DIR/openbios-g5"
 OUTPUT_FILE="${OPENBIOS_OUTPUT:-$ROOT_DIR/g5/firmware/openbios-ppc64-g5}"
+PATCH_FILES=(
+  "$ROOT_DIR/g5/openbios-ptolemy-fixes.patch"
+)
 OPENBIOS_REPO="${OPENBIOS_REPO:-https://github.com/cat7/openbios.git}"
 OPENBIOS_COMMIT="${OPENBIOS_COMMIT:-de698b8e0edc03800dfe454dc369cc4d67a97866}"
 BUILDER_IMAGE="${OPENBIOS_BUILDER_IMAGE:-ghcr.io/openbios/openbios-builder@sha256:bf806644ccff091323dd56a853866ba09301b1a7fcb91e865fdb289499ef8b38}"
@@ -59,6 +62,12 @@ BUILD_SOURCE="$(mktemp -d "$VENDOR_DIR/openbios-g5-build.XXXXXX")"
 rmdir "$BUILD_SOURCE"
 git -C "$SOURCE_DIR" worktree add --detach "$BUILD_SOURCE" "$OPENBIOS_COMMIT" >/dev/null
 
+for patch in "${PATCH_FILES[@]}"; do
+  [ -f "$patch" ] || die "OpenBIOS patch missing: $patch"
+  log "Applying $(basename "$patch")"
+  git -C "$BUILD_SOURCE" apply "$patch"
+done
+
 log "Building G5 OpenBIOS (banner date: $BUILD_DATE)"
 if [ "${OPENBIOS_USE_NATIVE:-0}" = "1" ]; then
   PATH="$SHIM_DIR:$PATH" \
@@ -92,7 +101,10 @@ fi
 
 FIRMWARE="$BUILD_SOURCE/obj-ppc/openbios-qemu.elf"
 [ -f "$FIRMWARE" ] || die "OpenBIOS build did not produce obj-ppc/openbios-qemu.elf"
-strings "$FIRMWARE" | grep -q "PowerMac7,3" || die "Built OpenBIOS is missing PowerMac7,3 node"
+strings "$FIRMWARE" | grep "PowerMac7,3" >/dev/null || die "Built OpenBIOS is missing PowerMac7,3 node"
+for sym in lba-48 altivec data-streams built-in; do
+  strings "$FIRMWARE" | grep "$sym" >/dev/null || die "Built G5 OpenBIOS is missing $sym"
+done
 
 mkdir -p "$(dirname "$OUTPUT_FILE")"
 cp "$FIRMWARE" "$OUTPUT_FILE"

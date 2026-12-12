@@ -758,6 +758,7 @@ OSStatus QemuVga_SetMode(UInt32 mode, UInt32 depth, UInt32 page)
 	GLOBAL.depth = depth;
 	GLOBAL.curPage = page;
 	GLOBAL.curBaseAddress = FB_START + page * pageSize;
+	GLOBAL.cursorSet = false;
 	
 	return noErr;
 }

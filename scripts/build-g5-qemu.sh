@@ -15,6 +15,9 @@ patches=(
     "$root/g5/classicmac-display-g5.patch"
     "$root/g5/classicmac-g5-vga-resize.patch"
     "$root/g5/classicmac-g5-ati-fixes.patch"
+    "$root/g5/ptolemy-g5-ati-fixes.patch"
+    "$root/net/ptolemy-slirp-web-redirect.patch"
+    "$root/audio/classicmac-live-mute-g5.patch"
 )
 extra_cflags=-O2
 extra_configure_args=()
