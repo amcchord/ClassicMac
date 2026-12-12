@@ -717,6 +717,14 @@ enum PippinGameDownloader {
         onPhase: @escaping @Sendable (Phase) -> Void = { _ in }
     ) async throws -> URL {
         try FileManager.default.createDirectory(at: destISO.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if let cueURL = PippinMachine.multiTrackCueURL(for: sourceURL) {
+            try await Task.detached(priority: .userInitiated) {
+                try PippinMachine.convertMultiTrackCueToISO(from: cueURL, to: destISO) { done, total in
+                    onPhase(.extracting(done: done, total: total))
+                }
+            }.value
+            return destISO
+        }
         let bridge = CBridgeContext { done, total in
             onPhase(.extracting(done: done, total: total))
         }

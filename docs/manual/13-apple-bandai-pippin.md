@@ -156,10 +156,10 @@ Because the Apple / Bandai Pippin has no internal hard drive, every Pippin boots
 
 In **New Mac…** and **Media…**, ClassicMac accepts **`.iso`**, **`.bin`**, **`.cue`**, **`.toast`**, **`.cdr`**, **`.img`**, and **`.raw`** Pippin disc images:
 
-- **Automatic 2352-byte -> 2048-byte conversion (`PippinMachine.convertRawBinToISO`):** Many archival Pippin dumps use raw 2352-byte CD-ROM sectors (`.bin`/`.cue`). When ClassicMac detects the 12-byte sync header (`00 FF FF FF FF FF FF FF FF FF FF 00`) and a file size divisible by `2,352`, it automatically strips sector headers (offset `16` for Mode 1 or offset `24` for Mode 2) into a standard 2048-byte `.iso`.
-  - From **New Mac…**, the converted `.iso` is written into `~/Library/Application Support/ClassicMac/Media/`.
-  - From **Media…**, the converted `.iso` is written inside `<Machine>.classic/Discs/` so your original `.bin`/`.cue` remains untouched.
-- **Sony / Apple SCSI CD-ROM quirk profile:** QEMU attaches the disc to `mesh-scsi.0,scsi-id=3` using a `SONY CD-ROM CDU-8003A` (`ver=1.9a`) identity with Apple `READ_TOC`, Features Page `0x31` (`.App`), `MODE_SELECT`, and `SET_CD_SPEED` quirks (`qemu-pippin-scsi-cd.patch`) required by Pippin's boot ROM and CD driver. Multi-track mixed-mode discs requiring Red Book CD-DA audio tracks are converted to single data-track `.iso` images and do not yet emulate CD-DA audio playback or multi-track TOC entries.
+- **Automatic `.bin`/`.cue` -> `.iso` + `.cdda` sidecar conversion (`PippinMachine.convertRawBinToISO` / `Pippin::convertLocalDisc`):** Many archival Pippin dumps use raw 2352-byte CD-ROM sectors (`.bin`/`.cue`). For single-track data images (`2,352` bytes/sector with `00 FF FF FF FF FF FF FF FF FF FF 00` sync header), ClassicMac strips sector headers (offset `16` for Mode 1 or offset `24` for Mode 2) into a standard 2048-byte `.iso`. For multi-track mixed-mode `.cue` sheets (such as *Racing Days*), ClassicMac splits Track 1 data into `<name>.iso` and writes the full multi-track layout plus raw Red Book CD-DA audio tracks into `<name>.iso.cdda` and `<name>.iso.cue` sidecar files alongside it.
+  - From **New Mac…**, the converted `.iso` (and `.iso.cdda` / `.iso.cue` sidecars when multi-track) is written into `~/Library/Application Support/ClassicMac/Media/`.
+  - From **Media…**, the converted `.iso` (and sidecars when multi-track) is written inside `<Machine>.classic/Discs/` so your original `.bin`/`.cue` remains untouched.
+- **Sony / Apple SCSI CD-ROM + Red Book CD-DA profile:** QEMU attaches the disc to `mesh-scsi.0,scsi-id=3` using a `SONY CD-ROM CDU-8003A` (`ver=1.9a`) identity with Apple `READ_TOC` (formats `0`/`1`/`2` LBA & MSF), `READ_SUB_CHANNEL` (Q-channel track/index/MSF + virtual playback status), `READ_HEADER`, `PLAY_AUDIO_10`/`12`/`MSF`/`TRACK_INDEX`, `PAUSE_RESUME`, `STOP_PLAY_SCAN`, Mode Page `0x0E` (Audio Control), Features Page `0x31` (`.App`), `MODE_SELECT`, and `SET_CD_SPEED` quirks (`qemu-pippin-scsi-cd.patch`) required by Pippin's boot ROM, CD driver, and mixed-mode games. Keep `.iso.cue` and `.iso.cdda` beside `<name>.iso` when moving converted mixed-mode discs.
 
 ### Using the Pippin `Media…` Window
 
@@ -307,9 +307,9 @@ flowchart LR
     CPU["PowerPC 603 @ 66 MHz (TCG 512 MB TB + ppc603-rfi)"] --> ASPEN["Aspen Memory Controller (5-16 MB RAM + 4 MB Kinka ROM)"]
     ASPEN --> GC["GrandCentral MacIO (Edge PIC, DMA, CUDA 50 ms Idle IRQ + ADB Cmd Echo)"]
     GC --> SND["Screamer / AWACS 44.1 kHz Stereo Audio"]
-    GC --> MESH["MESH SCSI Controller -> SONY CDU-8003A (ID 3, Apple Quirks)"]
-    GC --> ADB["ADB Bus -> adb-applejack (Ext Mouse 0x04 / Native 0x46 + Trackball) & adb-keyboard"]
-    ASPEN --> TAOS["Apple Taos Video (NTSC / PAL / VGA, Dirty-Scanline, I2C Hooks)"]
+    GC --> MESH["MESH SCSI Controller -> SONY CDU-8003A (ID 3, Apple + CD-DA Quirks)"]
+    GC --> ADB["ADB Bus -> adb-applejack (Default 0x01 / Native 0x46 + Trackball) & adb-keyboard"]
+    ASPEN --> TAOS["Apple Taos Video (NTSC / PAL / VGA, VBL IRQ 0x1C, Dirty-Scanline, I2C Hooks)"]
     ASPEN --> MEM["Persistence: flash.img (128 KB), nvram.img (8 KB), pram.img (256 B)"]
 ```
 
@@ -376,7 +376,7 @@ Super Marathon (Pippin).classic/
 | **Pointer won't move or game spin is erratic** | AppleJack uses relative trackball deltas (`pointerRelative`); window must capture cursor. | Click inside the Pippin screen to capture the cursor (`Control-Option` releases on macOS; `Escape` / `Ctrl+Alt` on Windows/Linux). When using a gamepad thumbstick, adjust **Speed** or **Sticks** mode in **Controls…**. |
 | **Keyboard keys aren't typing text** | Keys like `W`, `A`, `S`, `D`, `Q`, `E`, `Z`, `X`, `C`, and arrows default to AppleJack buttons. | Click **Controls…** in the running toolbar and uncheck **Map keyboard keys** (or clear individual bindings with `×`) whenever you need full alphanumeric typing inside Pippin OS. |
 | **Corrupted Save Flash or NVRAM state** | A crash or bad save left `flash.img`, `nvram.img`, or `pram.img` in an unwanted state. | Shut down and restore a Checkpoint in **Checkpoints…**, or delete `flash.img` / `nvram.img` / `pram.img` inside the bundle while stopped so ClassicMac recreates clean blank images on next boot. |
-| **Game reports "insert CD-ROM" after booting** | Mixed-mode disc checks for secondary Red Book CD-DA tracks beyond Track 1 data. | ClassicMac currently mounts single-track `.iso` images without multi-track Red Book CD-DA audio emulation. |
+| **Game reports "insert CD-ROM" after booting** | Mixed-mode disc checks for secondary Red Book CD-DA tracks beyond Track 1 data, or sidecar files were separated from `.iso`. | Import or convert from the original `.cue` file so `<name>.iso.cue` and `<name>.iso.cdda` stay next to `<name>.iso`, or mount the `.bin`/`.cue` directly. |
 
 ---
 
