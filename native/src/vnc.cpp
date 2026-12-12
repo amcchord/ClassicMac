@@ -332,6 +332,7 @@ void VNC::close() {
   rects = -1;
   hadFrameRect = false;
   frame = {};
+  ++frameRevision;
   cursorImage = {};
   cursorHotSpot = {};
   hasCursor = false;
@@ -430,6 +431,7 @@ void VNC::parse() {
       }
       frame = QImage(w, h, QImage::Format_RGB32);
       frame.fill(Qt::black);
+      ++frameRevision;
       pos += 24 + int(n);
       QByteArray format(4, 0);
       format += char(32);
@@ -523,6 +525,7 @@ void VNC::parse() {
         if (desktopResizeResult == 0 && frame.size() != QSize(w, h)) {
           frame = QImage(w, h, QImage::Format_RGB32);
           frame.fill(Qt::black);
+          ++frameRevision;
         }
         hadFrameRect = true;
         pos += bytes;
@@ -533,6 +536,7 @@ void VNC::parse() {
         }
         frame = QImage(w, h, QImage::Format_RGB32);
         frame.fill(Qt::black);
+        ++frameRevision;
         hadFrameRect = true;
         pos += 12;
       } else if (encoding == -257) {
@@ -647,6 +651,7 @@ void VNC::parse() {
             }
           }
         }
+        ++frameRevision;
         hadFrameRect = true;
         pos += 12 + int(bytes);
       } else {
@@ -733,6 +738,7 @@ GuestView::GuestView(VNC *client, QWidget *p) : QWidget(p), vnc(client) {
           qOverload<>(&QWidget::update));
   setFocusPolicy(Qt::StrongFocus);
   setMouseTracking(true);
+  setAcceptDrops(true);
   setAccessibleName("Mac screen");
   resizeDebounce.setSingleShot(true);
   resizeDebounce.setInterval(250);
@@ -744,6 +750,11 @@ GuestView::GuestView(VNC *client, QWidget *p) : QWidget(p), vnc(client) {
   fullScreenHintTimer.setInterval(3500);
   connect(&fullScreenHintTimer, &QTimer::timeout, this,
           &GuestView::hideFullScreenHint);
+  transientNoticeTimer.setSingleShot(true);
+  connect(&transientNoticeTimer, &QTimer::timeout, this, [this] {
+    transientNoticeText.clear();
+    update();
+  });
   connect(&resizeDebounce, &QTimer::timeout, this, &GuestView::requestResize);
   connect(&resizeSettled, &QTimer::timeout, this, [this] {
     if (vnc->frame.size() == desiredSize())
@@ -801,6 +812,68 @@ void GuestView::hideFullScreenHint() {
     fullScreenHintVisible = false;
     update();
   }
+}
+void GuestView::showTransientNotice(const QString &text, int durationMs) {
+  transientNoticeText = text;
+  if (text.isEmpty()) {
+    transientNoticeTimer.stop();
+  } else {
+    transientNoticeTimer.start(std::max(500, durationMs));
+  }
+  update();
+}
+void GuestView::dragEnterEvent(QDragEnterEvent *e) {
+  if (e->mimeData() && e->mimeData()->hasUrls()) {
+    for (const QUrl &url : e->mimeData()->urls()) {
+      if (url.isLocalFile() && !url.toLocalFile().isEmpty()) {
+        e->acceptProposedAction();
+        if (!dragHoverActive) {
+          dragHoverActive = true;
+          update();
+        }
+        return;
+      }
+    }
+  }
+  e->ignore();
+}
+void GuestView::dragMoveEvent(QDragMoveEvent *e) {
+  if (e->mimeData() && e->mimeData()->hasUrls()) {
+    e->acceptProposedAction();
+    return;
+  }
+  e->ignore();
+}
+void GuestView::dragLeaveEvent(QDragLeaveEvent *e) {
+  if (dragHoverActive) {
+    dragHoverActive = false;
+    update();
+  }
+  QWidget::dragLeaveEvent(e);
+}
+void GuestView::dropEvent(QDropEvent *e) {
+  if (dragHoverActive) {
+    dragHoverActive = false;
+    update();
+  }
+  if (!e->mimeData() || !e->mimeData()->hasUrls()) {
+    e->ignore();
+    return;
+  }
+  QStringList paths;
+  for (const QUrl &url : e->mimeData()->urls()) {
+    if (url.isLocalFile()) {
+      const QString local = url.toLocalFile();
+      if (!local.isEmpty())
+        paths.append(local);
+    }
+  }
+  if (paths.isEmpty()) {
+    e->ignore();
+    return;
+  }
+  e->acceptProposedAction();
+  emit filesDropped(paths);
 }
 
 QRectF GuestView::screenRect() const {
@@ -1016,10 +1089,32 @@ void GuestView::paintEvent(QPaintEvent *) {
     // nearest-neighbor sampling, especially when the image is letterboxed.
     const auto device = q.deviceTransform();
     const auto target = device.mapRect(screenRect());
+    const int devX = qRound(target.x());
+    const int devY = qRound(target.y());
+    const int devW = std::max(1, qRound(target.width()));
+    const int devH = std::max(1, qRound(target.height()));
+    const int srcW = vnc->frame.width();
+    const int srcH = vnc->frame.height();
+    const bool exactIntegerScale =
+        (devW >= srcW && devH >= srcH && (devW % srcW) == 0 && (devH % srcH) == 0);
     q.setWorldTransform(device.inverted());
-    q.drawImage(QRectF(qRound(target.x()), qRound(target.y()),
-                       qRound(target.width()), qRound(target.height())),
-                vnc->frame);
+    if (fitWindow && !exactIntegerScale) {
+      const QSize dstSize(devW, devH);
+      const qint64 curKey = vnc->frame.cacheKey();
+      if (scaledCache.isNull() || scaledCacheRevision != vnc->frameRevision ||
+          scaledCacheKey != curKey || scaledCacheTargetSize != dstSize) {
+        scaledCache = NativeDisplay::sharpBilinearScale(vnc->frame, dstSize);
+        scaledCacheRevision = vnc->frameRevision;
+        scaledCacheKey = curKey;
+        scaledCacheTargetSize = dstSize;
+      }
+      if (!scaledCache.isNull())
+        q.drawImage(QPoint(devX, devY), scaledCache);
+      else
+        q.drawImage(QRectF(devX, devY, devW, devH), vnc->frame);
+    } else {
+      q.drawImage(QRectF(devX, devY, devW, devH), vnc->frame);
+    }
     q.setWorldTransform(QTransform());
   } else {
     Platinum::Pixels p(width(), height(), 0xff63639c);
@@ -1047,6 +1142,36 @@ void GuestView::paintEvent(QPaintEvent *) {
       box.frame(0, 0, bw, bh, 0xff000000);
       Platinum::text(box, hint, 10, 13, 0xff000000, "small");
       q.drawImage((viewport.width() - bw) / 2, 12, box.image);
+    }
+  }
+  if (!transientNoticeText.isEmpty()) {
+    const QString msg = Platinum::elide(transientNoticeText,
+                                        std::max(80, viewport.width() - 40),
+                                        "small");
+    const int bw = Platinum::textWidth(msg, "small") + 20;
+    const int bh = 20;
+    if (bw <= viewport.width() - 12) {
+      Platinum::Pixels box(bw, bh, Platinum::face);
+      box.frame(0, 0, bw, bh, 0xff000000);
+      Platinum::text(box, msg, 10, 13, 0xff000000, "small");
+      q.drawImage((viewport.width() - bw) / 2,
+                  std::max(12, viewport.height() - bh - 12), box.image);
+    }
+  }
+  if (dragHoverActive) {
+    QPen pen(QColor(0xff333399), 3);
+    q.setPen(pen);
+    q.setBrush(Qt::NoBrush);
+    q.drawRect(viewport.adjusted(2, 2, -2, -2));
+    const QString dropHint = "Drop disc image or files onto Mac";
+    const int bw = Platinum::textWidth(dropHint, "small") + 20;
+    const int bh = 22;
+    if (bw <= viewport.width() - 16) {
+      Platinum::Pixels box(bw, bh, Platinum::face);
+      box.frame(0, 0, bw, bh, 0xff000000);
+      Platinum::text(box, dropHint, 10, 14, 0xff000000, "small");
+      q.drawImage((viewport.width() - bw) / 2, (viewport.height() - bh) / 2,
+                  box.image);
     }
   }
 }
@@ -1170,6 +1295,22 @@ void GuestView::keyPressEvent(QKeyEvent *e) {
        !(e->modifiers() & Qt::ControlModifier))) {
     release();
     emit toggleFullScreen();
+    e->accept();
+    return;
+  }
+  if (e->key() == Qt::Key_S &&
+      (e->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier)) ==
+          (Qt::ControlModifier | Qt::ShiftModifier) &&
+      !(e->modifiers() & Qt::AltModifier)) {
+    emit screenshotRequested();
+    e->accept();
+    return;
+  }
+  if (e->key() == Qt::Key_M &&
+      (e->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier)) ==
+          (Qt::ControlModifier | Qt::ShiftModifier) &&
+      !(e->modifiers() & Qt::AltModifier)) {
+    emit muteToggleRequested();
     e->accept();
     return;
   }

@@ -1,6 +1,8 @@
 #include "engine.h"
 #include "checkpoint.h"
+#include "diagnostics.h"
 #include "printer.h"
+#include "web_proxy.h"
 #include <QDir>
 #include <QMap>
 #include <QPointer>
@@ -385,15 +387,25 @@ Engine::Engine(Model::Machine m, QObject *p)
   });
   connect(&process, &QProcess::readyReadStandardOutput, this, &Engine::read);
   connect(&process, &QProcess::readyReadStandardError, this, [&] {
-    log =
-        (log + QString::fromUtf8(process.readAllStandardError())).right(65536);
+    const QByteArray errChunk = process.readAllStandardError();
+    appendSessionLog(errChunk);
+    log = (log + QString::fromUtf8(errChunk)).right(65536);
   });
   connect(&process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
           this, [&](int code, QProcess::ExitStatus) {
             bootHandoffTimer.stop();
             stopPrintServer();
+            stopWebProxy();
+            appendSessionLog(
+                QString("\n[ClassicMac: process exited with code %1, reason=%2]\n")
+                    .arg(code)
+                    .arg(reason.isEmpty() ? QStringLiteral("none") : reason)
+                    .toUtf8());
+            closeSessionLog();
             running = false;
             paused = false;
+            muted = false;
+            usbTransferDiskPath.clear();
             osxShuttingDown = false;
             vnc.close();
             if (!initializing) {
@@ -453,6 +465,8 @@ Engine::~Engine() { // Application close is refused while a guest is mounted.
   // This path is reached only after a normal exit or explicit Force Off.
   bootHandoffTimer.stop();
   stopPrintServer();
+  stopWebProxy();
+  closeSessionLog();
   if (process.state() != QProcess::NotRunning) {
     process.kill();
     process.waitForFinished(5000);
@@ -464,6 +478,62 @@ void Engine::stopPrintServer() {
     printServer->deleteLater();
     printServer = nullptr;
   }
+}
+void Engine::stopWebProxy() {
+  if (webProxy) {
+    webProxy->stop();
+    webProxy->deleteLater();
+    webProxy = nullptr;
+  }
+}
+void Engine::openSessionLog(const QString &executable) {
+  closeSessionLog();
+  try {
+    Diagnostics::rotateSessionLog(machine.folder);
+    sessionLogFile.setFileName(machine.folder + QStringLiteral("/qemu.log"));
+    if (sessionLogFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+      sessionLogBytes = 0;
+      sessionLogCapped = false;
+      const QByteArray header =
+          QStringLiteral("=== ClassicMac %1 Session Log (%2 UTC) ===\n"
+                         "Family: %3 | Engine: %4\n\n")
+              .arg(QStringLiteral(CLASSICMAC_VERSION),
+                   QDateTime::currentDateTimeUtc().toString(Qt::ISODate),
+                   machine.family(), executable)
+              .toUtf8();
+      appendSessionLog(header);
+    }
+  } catch (...) {
+  }
+}
+void Engine::appendSessionLog(const QByteArray &chunk) {
+  if (!sessionLogFile.isOpen() || chunk.isEmpty() || sessionLogCapped)
+    return;
+  const qint64 remaining = Diagnostics::kMaxSessionLogBytes - sessionLogBytes;
+  if (remaining <= 0) {
+    sessionLogCapped = true;
+    return;
+  }
+  if (chunk.size() <= remaining) {
+    const qint64 written = sessionLogFile.write(chunk);
+    if (written > 0)
+      sessionLogBytes += written;
+  } else {
+    const qint64 written = sessionLogFile.write(chunk.constData(), remaining);
+    if (written > 0)
+      sessionLogBytes += written;
+    sessionLogFile.write("\n[ClassicMac: session log capped at 5 MiB]\n");
+    sessionLogCapped = true;
+  }
+  sessionLogFile.flush();
+}
+void Engine::closeSessionLog() {
+  if (sessionLogFile.isOpen()) {
+    sessionLogFile.flush();
+    sessionLogFile.close();
+  }
+  sessionLogBytes = 0;
+  sessionLogCapped = false;
 }
 void Engine::read() {
   buffer += process.readAllStandardOutput();
@@ -673,11 +743,16 @@ void Engine::start() {
   initializing = true;
   auto guard = qScopeGuard([&] {
     initializing = false;
-    if (!running)
+    if (!running) {
       stopPrintServer();
+      stopWebProxy();
+      closeSessionLog();
+    }
   });
   stopPrintServer();
+  stopWebProxy();
   Model::PrintPorts printPorts;
+  Model::WebProxyPorts webProxyPorts;
   const QString netMode = machine.config["networkMode"].toString(QStringLiteral("user"));
   const bool slirpPrintingActive =
       !machine.config["networking"].toBool() || netMode.isEmpty() || netMode == QLatin1String("user");
@@ -694,8 +769,24 @@ void Engine::start() {
     printPorts.bridgePath = Printer::ensureBridgeSymlink();
 #endif
   }
+  const bool retroProxyActive =
+      machine.config["retroWebProxy"].toBool() &&
+      machine.config["networking"].toBool() &&
+      (netMode.isEmpty() || netMode == QLatin1String("user"));
+  if (retroProxyActive) {
+    webProxy = new WebProxy::Server(this);
+    if (!webProxy->start())
+      fail("Could not start the Retro Web Proxy service.");
+#ifndef Q_OS_WIN
+    webProxyPorts.port = webProxy->port();
+    webProxyPorts.bridgePath = Printer::ensureBridgeSymlink();
+#endif
+  }
+  openSessionLog(executable);
   silentAudioFallback = false;
   audioUnavailable = false;
+  muted = false;
+  usbTransferDiskPath.clear();
   QString audioOverride;
   for (int attempt = 0; attempt < 6; ++attempt) {
     port = 0;
@@ -722,11 +813,22 @@ void Engine::start() {
     reason.clear();
     lastPippinButtons = 0;
     stopping = restarting = forced = osxShuttingDown = false;
-    auto args = Model::qemuArguments(machine, port, audioOverride, printPorts);
+    auto args = Model::qemuArguments(machine, port, audioOverride, printPorts,
+                                     webProxyPorts);
     process.setProgram(binPath);
     process.setArguments(args);
     process.setWorkingDirectory(r + "/bin");
-    process.setProcessEnvironment(Model::hostEnvironment());
+    QProcessEnvironment childEnv = Model::hostEnvironment();
+    if (webProxy && webProxy->isRunning()) {
+      childEnv.insert(QStringLiteral("CLASSICMAC_RETRO_WEB_PROXY"),
+                      QStringLiteral("1"));
+      childEnv.insert(QStringLiteral("CLASSICMAC_RETRO_WEB_PROXY_PORT"),
+                      QString::number(webProxy->port()));
+    } else {
+      childEnv.remove(QStringLiteral("CLASSICMAC_RETRO_WEB_PROXY"));
+      childEnv.remove(QStringLiteral("CLASSICMAC_RETRO_WEB_PROXY_PORT"));
+    }
+    process.setProcessEnvironment(childEnv);
 #ifdef Q_OS_WIN
     process.setCreateProcessArgumentsModifier(
         [](QProcess::CreateProcessArguments *a) { a->flags |= 0x08000000; });
@@ -1003,6 +1105,148 @@ void Engine::pause() {
 void Engine::resume() {
   command("cont");
   paused = false;
+  emit changed();
+}
+void Engine::setMuted(bool mute) {
+  if (!running || process.state() != QProcess::Running)
+    return;
+  bool applied = false;
+  try {
+    const QString reply =
+        hmp(mute ? QStringLiteral("classicmac-mute on")
+                 : QStringLiteral("classicmac-mute off"))
+            .toString();
+    if (!reply.contains(QLatin1String("unknown command"), Qt::CaseInsensitive) &&
+        !reply.contains(QLatin1String("error"), Qt::CaseInsensitive)) {
+      applied = true;
+    }
+  } catch (...) {
+  }
+  if (!applied && !paused) {
+    try {
+      hmp(QStringLiteral("sendkey audiomute 100"));
+    } catch (...) {
+    }
+  }
+  muted = mute;
+  emit changed();
+}
+void Engine::toggleMute() { setMuted(!muted); }
+bool Engine::supportsUsbTransferDisk() const {
+  const QString fam = machine.family();
+  if (fam == QLatin1String("powerMacOSX") || fam == QLatin1String("powerMacG5"))
+    return true;
+  if (fam == QLatin1String("powerMacG4"))
+    return !machine.config["useVirtioDisk"].toBool();
+  return false;
+}
+QPair<QString, QString> Engine::usbTransferBusAndPort(const Model::Machine &m) {
+  const QString fam = m.family();
+  if (fam == QLatin1String("powerMacOSX")) {
+    const int extraCount = m.config["extraDiskPaths"].toArray().size();
+    return {QStringLiteral("osx-usb.0"),
+            extraCount >= 3 ? QStringLiteral("3.3") : QStringLiteral("3")};
+  }
+  if (fam == QLatin1String("powerMacG5")) {
+    return {QStringLiteral("usb-bus.2"), QStringLiteral("3")};
+  }
+  if (fam == QLatin1String("powerMacG4") &&
+      !m.config["useVirtioDisk"].toBool()) {
+    return {QStringLiteral("usb-bus.0"), QStringLiteral("2")};
+  }
+  return {};
+}
+void Engine::attachUsbTransferDisk(const QString &path) {
+  if (!running || process.state() != QProcess::Running)
+    fail("The Mac is not running.");
+  if (paused)
+    fail("Resume the Mac before attaching a USB transfer disk.");
+  if (!supportsUsbTransferDisk())
+    fail("Hot-plug USB transfer disks are supported on Power Mac G4, Power Mac G4 (Mac OS X), and Power Mac G5.");
+  if (!usbTransferDiskPath.isEmpty())
+    fail("A USB transfer disk is already attached. Detach it before attaching another.");
+  const QFileInfo fi(path);
+  if (!fi.isFile() || fi.isSymLink() || !fi.isWritable() || fi.size() <= 0)
+    fail("Choose a regular, non-empty, writable disk image file for the USB transfer disk.");
+  const QString canon = fi.canonicalFilePath();
+  const QString bootCanon =
+      QFileInfo(machine.folder + "/" + machine.config["diskImageName"].toString())
+          .canonicalFilePath();
+  if (!canon.isEmpty() && !bootCanon.isEmpty() && canon == bootCanon)
+    fail("The Mac's startup hard disk cannot be attached as a USB transfer disk.");
+  for (const auto &entry : machine.config["extraDiskPaths"].toArray()) {
+    const QString extraCanon = QFileInfo(entry.toString()).canonicalFilePath();
+    if (!canon.isEmpty() && !extraCanon.isEmpty() && canon == extraCanon)
+      fail("An already-attached additional hard drive cannot also be attached as a USB transfer disk.");
+  }
+  const auto busPort = usbTransferBusAndPort(machine);
+  if (busPort.first.isEmpty())
+    fail("No free USB port is available on this Mac.");
+  const bool isQcow2 =
+      path.trimmed().endsWith(QLatin1String(".qcow2"), Qt::CaseInsensitive);
+  QJsonObject blockdev{
+      {QStringLiteral("driver"),
+       isQcow2 ? QStringLiteral("qcow2") : QStringLiteral("raw")},
+      {QStringLiteral("node-name"), QStringLiteral("cm-xfer-disk")},
+      {QStringLiteral("read-only"), false},
+      {QStringLiteral("file"),
+       QJsonObject{{QStringLiteral("driver"), QStringLiteral("file")},
+                   {QStringLiteral("filename"), path}}},
+  };
+  command(QStringLiteral("blockdev-add"), blockdev);
+  try {
+    QJsonObject devArgs{
+        {QStringLiteral("driver"), QStringLiteral("usb-storage")},
+        {QStringLiteral("id"), QStringLiteral("cm-xfer-usb")},
+        {QStringLiteral("drive"), QStringLiteral("cm-xfer-disk")},
+        {QStringLiteral("bus"), busPort.first},
+        {QStringLiteral("removable"), true},
+    };
+    if (!busPort.second.isEmpty())
+      devArgs[QStringLiteral("port")] = busPort.second;
+    command(QStringLiteral("device_add"), devArgs);
+  } catch (...) {
+    try {
+      command(QStringLiteral("blockdev-del"),
+              {{QStringLiteral("node-name"), QStringLiteral("cm-xfer-disk")}});
+    } catch (...) {
+    }
+    throw;
+  }
+  usbTransferDiskPath = path;
+  emit mediaChanged();
+  emit changed();
+}
+void Engine::detachUsbTransferDisk() {
+  if (!running || process.state() != QProcess::Running) {
+    usbTransferDiskPath.clear();
+    return;
+  }
+  if (paused)
+    fail("Resume the Mac before detaching the USB transfer disk.");
+  if (usbTransferDiskPath.isEmpty())
+    return;
+  command(QStringLiteral("device_del"),
+          {{QStringLiteral("id"), QStringLiteral("cm-xfer-usb")}});
+  // Give QEMU a short window to release the USB SCSI backend before removing
+  // the blockdev node cleanly.
+  for (int attempt = 0; attempt < 10; ++attempt) {
+    try {
+      command(QStringLiteral("blockdev-del"),
+              {{QStringLiteral("node-name"), QStringLiteral("cm-xfer-disk")}});
+      break;
+    } catch (...) {
+      if (attempt == 9)
+        break;
+      QEventLoop loop;
+      QTimer::singleShot(150, &loop, &QEventLoop::quit);
+      loop.exec();
+      if (!running || process.state() != QProcess::Running)
+        break;
+    }
+  }
+  usbTransferDiskPath.clear();
+  emit mediaChanged();
   emit changed();
 }
 void Engine::setPippinButtons(quint32 mask) {
@@ -1352,6 +1596,42 @@ void Engine::shutdown(bool restart) {
   } catch (...) {
     // A Force Stop can be chosen while QMP is waiting in its event loop.
     // That deliberate process exit is not another failure to show the user.
+    if (running && !forced)
+      throw;
+  }
+}
+void Engine::forceQuit() {
+  if (!running || process.state() != QProcess::Running)
+    return;
+  bootHandoffTimer.stop();
+  restarting = false;
+  stopping = true;
+  osxShuttingDown = false;
+  emit changed();
+  try {
+    command(QStringLiteral("quit"));
+    QPointer<Engine> self(this);
+    QTimer::singleShot(2000, this, [self] {
+      if (self && self->running && !self->forced)
+        self->forceOff();
+    });
+  } catch (...) {
+    forceOff();
+  }
+}
+void Engine::forceRestart() {
+  if (!running || process.state() != QProcess::Running)
+    return;
+  bootHandoffTimer.stop();
+  restarting = true;
+  stopping = false;
+  osxShuttingDown = false;
+  emit changed();
+  try {
+    if (paused)
+      resume();
+    command(QStringLiteral("system_reset"));
+  } catch (...) {
     if (running && !forced)
       throw;
   }

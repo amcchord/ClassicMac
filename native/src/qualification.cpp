@@ -3,10 +3,14 @@
 #include "app.h"
 #include "checkpoint.h"
 #include "cli.h"
+#include "diagnostics.h"
+#include "display.h"
+#include "iso_probe.h"
 #include "pippin.h"
 #include "printer.h"
 #include "transfer_meter.h"
 #include "updater.h"
+#include "web_proxy.h"
 #include <QDirIterator>
 #include <QElapsedTimer>
 #include <QRegularExpression>
@@ -1792,6 +1796,819 @@ int selfTest(const QString &fixtures, const QString &output) {
               "Linux optical drive format=host_cdrom missing");
 #endif
 #endif
+    }
+
+    // ClassicMac v5.6.0 Ptolemy-inspired native feature tests:
+    // RetroWebProxy, ISO Intel-vs-PPC probe, USB transfer disk topology,
+    // Duplicate Machine, Offline Disk Grow, Rotating Logs & Diagnostics ZIP.
+    {
+      // 1. RetroWebProxy SSRF protection (literals, obscure IPv4, IPv6, live 403)
+      for (const QString &blocked : {
+               QStringLiteral("localhost"),
+               QStringLiteral("sub.localhost"),
+               QStringLiteral("localhost."),
+               QStringLiteral("myprinter.local"),
+               QStringLiteral("host.internal"),
+               QStringLiteral("127.0.0.1"),
+               QStringLiteral("127.1"),
+               QStringLiteral("2130706433"),
+               QStringLiteral("0x7f000001"),
+               QStringLiteral("0177.0.0.1"),
+               QStringLiteral("0.0.0.0"),
+               QStringLiteral("10.0.0.1"),
+               QStringLiteral("10.0.2.2"),
+               QStringLiteral("172.16.0.1"),
+               QStringLiteral("172.31.255.254"),
+               QStringLiteral("192.168.1.1"),
+               QStringLiteral("169.254.169.254"),
+               QStringLiteral("100.64.0.1"),
+               QStringLiteral("224.0.0.1"),
+               QStringLiteral("::1"),
+               QStringLiteral("::"),
+               QStringLiteral("fc00::1"),
+               QStringLiteral("fd12:3456::1"),
+               QStringLiteral("fe80::1"),
+               QStringLiteral("::ffff:127.0.0.1"),
+               QStringLiteral("::ffff:192.168.1.10"),
+               QStringLiteral("::ffff:10.0.0.5"),
+               QStringLiteral("ff02::1"),
+           }) {
+        require(WebProxy::isBlockedHostLiteral(blocked),
+                "RetroWebProxy SSRF failed to block: " + blocked);
+      }
+      for (const QString &allowed : {
+               QStringLiteral("example.com"),
+               QStringLiteral("93.184.216.34"),
+               QStringLiteral("1.1.1.1"),
+               QStringLiteral("172.15.0.1"),
+               QStringLiteral("172.32.0.1"),
+               QStringLiteral("2606:2800:220:1::1"),
+           }) {
+        require(!WebProxy::isBlockedHostLiteral(allowed),
+                "RetroWebProxy SSRF falsely blocked public target: " + allowed);
+      }
+
+      // 2. HTTP request parsing: explicit proxy form & transparent origin form
+      {
+        const auto exp = WebProxy::parseHttpRequest(
+            "GET http://example.com:8080/hello?a=1 HTTP/1.1\r\nUser-Agent: iCab");
+        require(exp.valid && !exp.isConnect && exp.method == "GET" &&
+                    exp.host == "example.com" && exp.port == 8080 &&
+                    exp.targetPath == "/hello?a=1",
+                "RetroWebProxy explicit proxy request parse failed");
+        const auto orig = WebProxy::parseHttpRequest(
+            "GET /index.html HTTP/1.0\r\nHost: retro.example.org\r\n");
+        require(orig.valid && !orig.isConnect && orig.host == "retro.example.org" &&
+                    orig.port == 80 && orig.targetPath == "/index.html",
+                "RetroWebProxy transparent origin-form request parse failed");
+        const auto conn = WebProxy::parseHttpRequest(
+            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443");
+        require(conn.valid && conn.isConnect,
+                "RetroWebProxy CONNECT parse failed");
+        // Verifier security checks: reject CRLF injection, port 0, and non-IPv6 '%'
+        require(!WebProxy::parseHttpRequest("GET http://example.com:0/ HTTP/1.1\r\nHost: example.com:0").valid,
+                "RetroWebProxy must reject port 0 in absolute URI");
+        require(!WebProxy::parseHttpRequest("GET / HTTP/1.1\r\nHost: example.com:0").valid,
+                "RetroWebProxy must reject port 0 in Host header");
+        require(!WebProxy::parseHttpRequest("GET /foo\rInjected: 1 HTTP/1.1\r\nHost: example.com").valid,
+                "RetroWebProxy must reject embedded CR in request target");
+        require(!WebProxy::parseHttpRequest("GET / HTTP/1.1\r\nHost: example.com\r\nX-Test: a\rb").valid,
+                "RetroWebProxy must reject embedded CR in header value");
+        require(WebProxy::isBlockedHostLiteral("example.com%00evil"),
+                "RetroWebProxy must block % in non-IPv6 hosts");
+        WebProxy::HttpResponse crlfResp;
+        crlfResp.statusCode = 200;
+        crlfResp.reasonPhrase = "OK\r\nX-Injected: bad";
+        crlfResp.headers.emplaceBack("X-Val", "ok\r\nSet-Cookie: evil=1");
+        const QByteArray ser = WebProxy::serializeHttpResponse(crlfResp);
+        require(!ser.contains("\r\nX-Injected:") && !ser.contains("\r\nSet-Cookie: evil=1"),
+                "RetroWebProxy serializeHttpResponse allowed CRLF header injection");
+      }
+
+      // 3. Chunked decoding & gzip/deflate decompression
+      {
+        QByteArray decoded;
+        require(WebProxy::decodeChunkedBody("5\r\nHello\r\n6\r\n World\r\n0\r\n\r\n",
+                                            decoded) &&
+                    decoded == "Hello World",
+                "RetroWebProxy chunked decode failed");
+        // Compress sample payload with real gzip via zlib
+        const QByteArray plain("ClassicMac Retro Web Proxy gzip test payload https://example.com/");
+        QByteArray gzipped;
+        {
+          z_stream zs{};
+          require(deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED,
+                               16 + MAX_WBITS, 8, Z_DEFAULT_STRATEGY) == Z_OK,
+                  "Test gzip deflateInit2");
+          zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(plain.constData()));
+          zs.avail_in = static_cast<uInt>(plain.size());
+          char outBuf[4096];
+          zs.next_out = reinterpret_cast<Bytef *>(outBuf);
+          zs.avail_out = sizeof(outBuf);
+          require(deflate(&zs, Z_FINISH) == Z_STREAM_END, "Test gzip deflate");
+          gzipped = QByteArray(outBuf, int(sizeof(outBuf) - zs.avail_out));
+          deflateEnd(&zs);
+        }
+        QByteArray inflated;
+        require(WebProxy::decompressBody(gzipped, "gzip", inflated) &&
+                    inflated == plain,
+                "RetroWebProxy gzip decompression failed");
+      }
+
+      // 4. Response downgrade: header/cookie stripping, HTTPS->HTTP rewrite,
+      //    <noscript> unwrap, lazy data-src / data-lazy-src promotion, plist rewrite
+      {
+        WebProxy::HttpResponse up;
+        up.statusCode = 200;
+        up.reasonPhrase = "OK";
+        up.headers = {
+            {"Content-Type", "text/html; charset=utf-8"},
+            {"Strict-Transport-Security", "max-age=31536000; includeSubDomains"},
+            {"Content-Security-Policy", "default-src https:"},
+            {"Upgrade-Insecure-Requests", "1"},
+            {"Transfer-Encoding", "chunked"},
+            {"Location", "https://example.com/next"},
+            {"Set-Cookie", "sid=xyz; Path=/; Secure; HttpOnly; SameSite=None"},
+            {"Set-Cookie", "pref=1; SameSite=Strict; Secure"},
+        };
+        up.body =
+            "<html><head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src https:\"></head>"
+            "<body><a href=\"https://example.com/page\">Go</a>"
+            "<script>var u=\"https:\\/\\/api.example.com\\/v1\";</script>"
+            "<noscript><p>Fallback <img src=\"https://cdn.example.com/fb.gif\"></p></noscript>"
+            "<img src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7\" data-src=\"https://cdn.example.com/hero.jpg\">"
+            "<img data-lazy-src=\"https://cdn.example.com/lazy.png\"></body></html>";
+        const auto down = WebProxy::downgradeResponse(up, "/");
+        bool hasHsts = false, hasCsp = false, hasUir = false, hasTe = false,
+             hasClose = false, hasCl = false;
+        QString loc;
+        QList<QByteArray> cookies;
+        for (const auto &h : down.headers) {
+          const QByteArray k = h.first.toLower();
+          if (k == "strict-transport-security") hasHsts = true;
+          if (k == "content-security-policy") hasCsp = true;
+          if (k == "upgrade-insecure-requests") hasUir = true;
+          if (k == "transfer-encoding") hasTe = true;
+          if (k == "connection" && h.second.toLower() == "close") hasClose = true;
+          if (k == "content-length") hasCl = (h.second == QByteArray::number(down.body.size()));
+          if (k == "location") loc = QString::fromUtf8(h.second);
+          if (k == "set-cookie") cookies.append(h.second);
+        }
+        require(!hasHsts && !hasCsp && !hasUir && !hasTe && hasClose && hasCl,
+                "RetroWebProxy response security/framing header downgrade failed");
+        require(loc == "http://example.com/next",
+                "RetroWebProxy Location header https->http rewrite failed");
+        require(cookies.size() == 2 &&
+                    !cookies[0].toLower().contains("secure") &&
+                    !cookies[0].toLower().contains("samesite") &&
+                    cookies[0].contains("HttpOnly") &&
+                    !cookies[1].toLower().contains("secure") &&
+                    !cookies[1].toLower().contains("samesite"),
+                "RetroWebProxy Set-Cookie Secure/SameSite stripping failed");
+        require(down.body.contains("http://example.com/page") &&
+                    down.body.contains("http:\\/\\/api.example.com\\/v1") &&
+                    !down.body.contains("https://") &&
+                    !down.body.contains("https:\\/\\/"),
+                "RetroWebProxy HTTPS URL rewriting failed");
+        require(!down.body.contains("<noscript") && !down.body.contains("</noscript") &&
+                    down.body.contains("Fallback <img src=\"http://cdn.example.com/fb.gif\">"),
+                "RetroWebProxy <noscript> unwrapping failed");
+        require(down.body.contains("src=\"http://cdn.example.com/hero.jpg\"") &&
+                    down.body.contains("src=\"http://cdn.example.com/lazy.png\""),
+                "RetroWebProxy lazy img data-src/data-lazy-src promotion failed");
+
+        // Software Update plist rewrite, 308->301 normalization, <noscript> meta-refresh preservation, Latin-1 fallback
+        WebProxy::HttpResponse plistUp;
+        plistUp.statusCode = 200;
+        plistUp.headers = {{"Content-Type", "text/plain"}};
+        plistUp.body = "<?xml version=\"1.0\"?><plist><dict><string>https://swcdn.apple.com/pkg</string></dict></plist>";
+        const auto plistDown =
+            WebProxy::downgradeResponse(plistUp, "/content/catalogs/index.sucatalog");
+        require(plistDown.body.contains("http://swcdn.apple.com/pkg") &&
+                    !plistDown.body.contains("https://"),
+                "RetroWebProxy Software Update plist rewrite failed");
+
+        WebProxy::HttpResponse redir308;
+        redir308.statusCode = 308;
+        redir308.reasonPhrase = "Permanent Redirect";
+        redir308.headers = {{"Location", "https://example.com/moved"}};
+        const auto down308 = WebProxy::downgradeResponse(redir308, "/old");
+        require(down308.statusCode == 301 && down308.reasonPhrase == "Moved Permanently",
+                "RetroWebProxy 308->301 redirect normalization failed");
+
+        const QByteArray noscriptRefresh =
+            "<noscript><meta http-equiv=\"refresh\" content=\"0;url=/nojs\"></noscript>"
+            "<noscript><p>Visible fallback</p></noscript>";
+        const QByteArray rwRefresh = WebProxy::rewriteHtmlCompatibility(noscriptRefresh);
+        require(rwRefresh.contains("<noscript><meta http-equiv=\"refresh\"") &&
+                    rwRefresh.contains("<p>Visible fallback</p>") &&
+                    !rwRefresh.contains("<noscript><p>"),
+                "RetroWebProxy <noscript> meta-refresh preservation failed");
+
+        const QByteArray latin1Html("Caf\xe9 <a href=\"https://example.com/\">link</a>");
+        const QByteArray rwLatin1 = WebProxy::rewriteHtmlCompatibility(latin1Html);
+        require(rwLatin1.contains("Caf\xe9") && rwLatin1.contains("http://example.com/"),
+                "RetroWebProxy Latin-1 fallback corrupted non-UTF-8 bytes");
+      }
+
+      // 5. WebP -> JPEG (opaque) and WebP -> PNG (alpha) transcoding
+      {
+        const QByteArray opaqueWebp = QByteArray::fromHex(
+            "524946462c000000574542505650384c1f0000002f014000001f201048de1f3a8df9171014fc1fddfc47640fe0060c11fd0f0100");
+        const QByteArray alphaWebp = QByteArray::fromHex(
+            "5249464630000000574542505650384c230000002f014000101f201048da1f7a8df9171014f93f9a80a0e8bae5026697c20f1022fa1f0200");
+        QByteArray jpegOut, jpegMime;
+        require(WebProxy::transcodeModernImage(opaqueWebp, "image/webp", jpegOut, jpegMime),
+                "Opaque WebP transcoding failed (neither Qt plugin nor libwebp decoded it)");
+        require(jpegMime == "image/jpeg" && jpegOut.size() > 4 &&
+                    quint8(jpegOut[0]) == 0xff && quint8(jpegOut[1]) == 0xd8,
+                "Opaque WebP did not transcode to JPEG");
+        const QImage decJpg = QImage::fromData(jpegOut);
+        require(!decJpg.isNull() && decJpg.size() == QSize(2, 2),
+                "Transcoded JPEG could not be decoded back to 2x2");
+
+        QByteArray pngOut, pngMime;
+        require(WebProxy::transcodeModernImage(alphaWebp, "image/webp", pngOut, pngMime),
+                "Alpha WebP transcoding failed");
+        require(pngMime == "image/png" && pngOut.startsWith("\x89PNG"),
+                "Transparent WebP did not transcode to PNG");
+        const QImage decPng = QImage::fromData(pngOut);
+        require(!decPng.isNull() && decPng.size() == QSize(2, 2) &&
+                    qAlpha(decPng.pixel(0, 0)) < 255 &&
+                    qAlpha(decPng.pixel(0, 1)) == 0,
+                "Transcoded PNG lost alpha transparency");
+      }
+
+      // 6. Live TCP RetroWebProxy server: SSRF 403 + end-to-end mock upstream roundtrip
+      {
+        auto sendRawHttp = [](quint16 port, const QByteArray &reqBytes) -> QByteArray {
+          QTcpSocket sock;
+          QByteArray resp;
+          QEventLoop loop;
+          QTimer deadline;
+          deadline.setSingleShot(true);
+          QObject::connect(&sock, &QTcpSocket::connected, &loop, [&] {
+            sock.write(reqBytes);
+            sock.flush();
+          });
+          QObject::connect(&sock, &QTcpSocket::readyRead, &loop,
+                           [&] { resp.append(sock.readAll()); });
+          QObject::connect(&sock, &QTcpSocket::disconnected, &loop, [&] {
+            resp.append(sock.readAll());
+            loop.quit();
+          });
+          QObject::connect(&sock, &QAbstractSocket::errorOccurred, &loop,
+                           [&](QAbstractSocket::SocketError) {
+                             resp.append(sock.readAll());
+                             loop.quit();
+                           });
+          QObject::connect(&deadline, &QTimer::timeout, &loop, &QEventLoop::quit);
+          deadline.start(3000);
+          sock.connectToHost(QHostAddress::LocalHost, port);
+          loop.exec();
+          return resp;
+        };
+
+        WebProxy::Server proxy;
+        require(proxy.start() && proxy.isRunning() && proxy.port() > 0,
+                "RetroWebProxy failed to bind loopback ephemeral port");
+
+        // SSRF blocked with 403 on both explicit and transparent origin-form requests
+        const QByteArray ssrf1 = sendRawHttp(
+            proxy.port(), "GET http://127.0.0.1/admin HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        require(ssrf1.startsWith("HTTP/1.1 403 "),
+                "Live RetroWebProxy did not return 403 for 127.0.0.1");
+        const QByteArray ssrf2 = sendRawHttp(
+            proxy.port(), "GET /latest/meta-data/ HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n");
+        require(ssrf2.startsWith("HTTP/1.1 403 "),
+                "Live RetroWebProxy did not return 403 for 169.254.169.254");
+        const QByteArray ssrf3 = sendRawHttp(
+            proxy.port(), "GET http://printer.local/ HTTP/1.1\r\nHost: printer.local\r\n\r\n");
+        require(ssrf3.startsWith("HTTP/1.1 403 "),
+                "Live RetroWebProxy did not return 403 for .local");
+        const QByteArray conn405 = sendRawHttp(
+            proxy.port(), "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n");
+        require(conn405.startsWith("HTTP/1.1 405 "),
+                "Live RetroWebProxy did not return 405 for CONNECT");
+
+        // End-to-end mock upstream roundtrip (test-only loopback flag)
+        QTcpServer mockUpstream;
+        require(mockUpstream.listen(QHostAddress::LocalHost, 0),
+                "Mock upstream server failed to listen");
+        QObject::connect(&mockUpstream, &QTcpServer::newConnection, &mockUpstream, [&] {
+          while (auto *s = mockUpstream.nextPendingConnection()) {
+            QObject::connect(s, &QTcpSocket::readyRead, s, [s] {
+              const QByteArray req = s->readAll();
+              if (!req.contains("\r\n\r\n"))
+                return;
+              if (req.contains("/badgzip")) {
+                const QByteArray garbage("not-valid-gzip-bytes");
+                const QByteArray resp =
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/html\r\n"
+                    "Content-Encoding: gzip\r\n"
+                    "Content-Length: " + QByteArray::number(garbage.size()) + "\r\n"
+                    "Connection: close\r\n\r\n" + garbage;
+                s->write(resp);
+                s->disconnectFromHost();
+                return;
+              }
+              const QByteArray body =
+                  "<noscript><a href=\"https://secure.test/x\">hi</a></noscript>"
+                  "<img data-src=\"https://secure.test/p.jpg\">";
+              const QByteArray resp =
+                  "HTTP/1.1 200 OK\r\n"
+                  "Content-Type: text/html\r\n"
+                  "Strict-Transport-Security: max-age=60\r\n"
+                  "Set-Cookie: a=1; Secure; SameSite=Lax\r\n"
+                  "Content-Length: " + QByteArray::number(body.size()) + "\r\n"
+                  "Connection: close\r\n\r\n" + body;
+              s->write(resp);
+              s->disconnectFromHost();
+            });
+          }
+        });
+        proxy.allowLoopbackForTest = true;
+        proxy.disableHttpsUpgradeForTest = true;
+        const QByteArray liveResp = sendRawHttp(
+            proxy.port(),
+            QString("GET http://127.0.0.1:%1/test HTTP/1.1\r\nHost: 127.0.0.1:%1\r\n\r\n")
+                .arg(mockUpstream.serverPort())
+                .toUtf8());
+        require(liveResp.startsWith("HTTP/1.1 200 OK") &&
+                    !liveResp.contains("Strict-Transport-Security") &&
+                    !liveResp.contains("SameSite") &&
+                    !liveResp.contains("<noscript>") &&
+                    liveResp.contains("http://secure.test/x") &&
+                    liveResp.contains("src=\"http://secure.test/p.jpg\""),
+                "Live RetroWebProxy end-to-end mock upstream rewrite failed");
+        const QByteArray badGzipResp = sendRawHttp(
+            proxy.port(),
+            QString("GET http://127.0.0.1:%1/badgzip HTTP/1.1\r\nHost: 127.0.0.1:%1\r\n\r\n")
+                .arg(mockUpstream.serverPort())
+                .toUtf8());
+        require(badGzipResp.startsWith("HTTP/1.1 502 "),
+                "Live RetroWebProxy must return 502 when upstream gzip decode fails");
+        proxy.stop();
+        require(!proxy.isRunning(), "RetroWebProxy stop failed");
+      }
+
+      // 7. retroWebProxy config schema & QEMU argument generation
+      {
+        auto cfg = Model::freshConfig("ProxyTest", "powerMacG4");
+        require(!cfg["retroWebProxy"].toBool(),
+                "retroWebProxy must default to false");
+        auto badCfg = cfg;
+        badCfg["retroWebProxy"] = "yes";
+        bool threw = false;
+        try { (void)Model::validate(badCfg); } catch (...) { threw = true; }
+        require(threw, "Non-bool retroWebProxy must fail validation");
+
+        auto pipCfg = Model::freshConfig("PipProxy", "pippin");
+        pipCfg["retroWebProxy"] = true;
+        require(!Model::validate(pipCfg)["retroWebProxy"].toBool(),
+                "Pippin must force retroWebProxy=false");
+
+        cfg["retroWebProxy"] = true;
+        cfg["networking"] = true;
+        Model::WebProxyPorts wp{43210, QStringLiteral("/tmp/cm-bridge-test")};
+        const auto argsOn =
+            Model::qemuArguments({"/fixture/Proxy.classic", cfg}, 6000, "none", {}, wp);
+        const int nicIdx = argsOn.indexOf("-nic");
+        require(nicIdx >= 0 && nicIdx + 1 < argsOn.size() &&
+                    argsOn[nicIdx + 1].contains(
+                        "guestfwd=tcp:10.0.2.5:8080-cmd:/tmp/cm-bridge-test --tcp-bridge 127.0.0.1 43210"),
+                "retroWebProxy enabled in SLIRP mode must emit 10.0.2.5:8080 guestfwd");
+
+        // Disabled when networking=false or non-SLIRP mode
+        auto cfgNetOff = cfg;
+        cfgNetOff["networking"] = false;
+        const auto argsNetOff =
+            Model::qemuArguments({"/fixture/Proxy.classic", cfgNetOff}, 6000, "none", {}, wp);
+        require(!argsNetOff.join(" ").contains("10.0.2.5:8080"),
+                "retroWebProxy must not emit guestfwd when networking=false");
+
+        auto cfgSock = cfg;
+        cfgSock["networkMode"] = "socket";
+        const auto argsSock =
+            Model::qemuArguments({"/fixture/Proxy.classic", cfgSock}, 6000, "none", {}, wp);
+        require(!argsSock.join(" ").contains("10.0.2.5:8080"),
+                "retroWebProxy must not emit guestfwd in socket network mode");
+      }
+
+      // 8. USB transfer disk bus/port collision-free allocation
+      {
+        const auto g4Slot =
+            Engine::usbTransferBusAndPort({"/fixture/G4.classic", Model::freshConfig("G4", "powerMacG4")});
+        require(g4Slot.first == "usb-bus.0" && g4Slot.second == "2",
+                "Power Mac G4 USB transfer disk slot mismatch");
+        auto g4Legacy = Model::freshConfig("G4L", "powerMacG4");
+        g4Legacy["useVirtioDisk"] = true;
+        require(Engine::usbTransferBusAndPort({"/fixture/G4L.classic", g4Legacy}).first.isEmpty(),
+                "Legacy virtio G4 (usb=off) must not advertise USB transfer disk");
+
+        auto osx0 = Model::freshConfig("OSX0", "powerMacOSX");
+        const auto osx0Slot = Engine::usbTransferBusAndPort({"/fixture/OSX0.classic", osx0});
+        require(osx0Slot.first == "osx-usb.0" && osx0Slot.second == "3",
+                "Power Mac OS X (0 extra disks) USB transfer slot mismatch");
+
+        auto osx3 = Model::freshConfig("OSX3", "powerMacOSX");
+        osx3["extraDiskPaths"] = QJsonArray{"/tmp/a.img", "/tmp/b.img", "/tmp/c.img"};
+        const auto osx3Args = Model::argumentsFor({"/fixture/OSX3.classic", osx3}, 6000, true);
+        require(osx3Args.contains("usb-hub,id=osx-hub,bus=osx-usb.0") &&
+                    osx3Args.contains("usb-storage,bus=osx-usb.0,port=3.1,drive=extra2"),
+                "Power Mac OS X with 3 extra disks must attach osx-hub to keep a hot-plug port free");
+        const auto osx3Slot = Engine::usbTransferBusAndPort({"/fixture/OSX3.classic", osx3});
+        require(osx3Slot.first == "osx-usb.0" && osx3Slot.second == "3.3",
+                "Power Mac OS X (3+ extra disks) USB transfer slot must use port 3.3");
+
+        const auto g5Slot =
+            Engine::usbTransferBusAndPort({"/fixture/G5.classic", Model::freshConfig("G5", "powerMacG5")});
+        require(g5Slot.first == "usb-bus.2" && g5Slot.second == "3",
+                "Power Mac G5 USB transfer slot mismatch");
+      }
+
+      // 9. Smart ISO & Mach-O Intel-vs-PPC detection
+      {
+        auto putBE32 = [](QByteArray &b, quint32 v) {
+          b.append(char((v >> 24) & 0xff));
+          b.append(char((v >> 16) & 0xff));
+          b.append(char((v >> 8) & 0xff));
+          b.append(char(v & 0xff));
+        };
+        auto putLE32 = [](QByteArray &b, quint32 v) {
+          b.append(char(v & 0xff));
+          b.append(char((v >> 8) & 0xff));
+          b.append(char((v >> 16) & 0xff));
+          b.append(char((v >> 24) & 0xff));
+        };
+        auto makeSingleBE = [&](quint32 magic, quint32 cpu) {
+          QByteArray b;
+          putBE32(b, magic);
+          putBE32(b, cpu);
+          b.append(QByteArray(24, '\0'));
+          return b;
+        };
+        auto makeSingleLE = [&](quint32 magicBE, quint32 cpuLE) {
+          QByteArray b;
+          putBE32(b, magicBE);
+          putLE32(b, cpuLE);
+          b.append(QByteArray(24, '\0'));
+          return b;
+        };
+        auto makeFat = [&](const QList<quint32> &cpus) {
+          QByteArray b;
+          putBE32(b, 0xCAFEBABEu);
+          putBE32(b, quint32(cpus.size()));
+          for (quint32 cpu : cpus) {
+            putBE32(b, cpu);
+            b.append(QByteArray(16, '\0'));
+          }
+          return b;
+        };
+
+        const auto mPpc = IsoProbe::analyzeMachOHeader(makeSingleBE(0xFEEDFACEu, 0x00000012u));
+        require(mPpc.valid && mPpc.anyPowerPC() && !mPpc.anyIntel(), "Mach-O PPC32 detect failed");
+        const auto mPpc64 = IsoProbe::analyzeMachOHeader(makeSingleBE(0xFEEDFACFu, 0x01000012u));
+        require(mPpc64.valid && mPpc64.anyPowerPC() && !mPpc64.anyIntel(), "Mach-O PPC64 detect failed");
+        const auto mX86 = IsoProbe::analyzeMachOHeader(makeSingleLE(0xCEFAEDFEu, 0x00000007u));
+        require(mX86.valid && mX86.anyIntel() && !mX86.anyPowerPC(), "Mach-O x86 detect failed");
+        const auto mX64 = IsoProbe::analyzeMachOHeader(makeSingleLE(0xCFFAEDFEu, 0x01000007u));
+        require(mX64.valid && mX64.anyIntel() && !mX64.anyPowerPC(), "Mach-O x86_64 detect failed");
+        const auto mUniv = IsoProbe::analyzeMachOHeader(makeFat({0x00000012u, 0x00000007u}));
+        require(mUniv.valid && mUniv.anyPowerPC() && mUniv.anyIntel(), "Mach-O Universal detect failed");
+        const auto mIntelFat = IsoProbe::analyzeMachOHeader(makeFat({0x00000007u, 0x01000007u}));
+        require(mIntelFat.valid && mIntelFat.anyIntel() && !mIntelFat.anyPowerPC(),
+                "Mach-O Intel-only fat detect failed");
+        QByteArray javaClass;
+        putBE32(javaClass, 0xCAFEBABEu);
+        putBE32(javaClass, 0x00000034u); // Java 8 class version 52
+        require(!IsoProbe::analyzeMachOHeader(javaClass).valid,
+                "Java .class file falsely parsed as Fat Mach-O");
+
+        // Build minimal synthetic ISO 9660 images with MACH_KERNEL at sector 19
+        auto writeSyntheticIso = [&](const QString &path, const QByteArray &volId,
+                                     const QByteArray &kernelBytes) {
+          QByteArray iso(20 * 2048, '\0');
+          // Sector 16: Primary Volume Descriptor
+          int pvd = 16 * 2048;
+          iso[pvd] = 1;
+          std::memcpy(iso.data() + pvd + 1, "CD001", 5);
+          std::memcpy(iso.data() + pvd + 40, volId.constData(),
+                      size_t(std::min<int>(32, volId.size())));
+          // Root directory record at pvd + 156: LBA=18, len=2048
+          iso[pvd + 156] = 34;
+          iso[pvd + 156 + 2] = 18;
+          iso[pvd + 156 + 10] = 0;
+          iso[pvd + 156 + 11] = 8; // 2048 LE
+          // Sector 18: Root dir entry for MACH_KERNEL;1 at LBA=19
+          int dir = 18 * 2048;
+          const QByteArray fname("MACH_KERNEL;1");
+          iso[dir] = char(33 + fname.size() + (fname.size() % 2 == 0 ? 1 : 0));
+          iso[dir + 2] = 19; // extent LBA 19
+          iso[dir + 10] = char(kernelBytes.size() & 0xff);
+          iso[dir + 11] = char((kernelBytes.size() >> 8) & 0xff);
+          iso[dir + 25] = 0; // regular file
+          iso[dir + 32] = char(fname.size());
+          std::memcpy(iso.data() + dir + 33, fname.constData(), size_t(fname.size()));
+          // Sector 19: kernel bytes
+          std::memcpy(iso.data() + 19 * 2048, kernelBytes.constData(),
+                      size_t(kernelBytes.size()));
+          QFile f(path);
+          require(f.open(QFile::WriteOnly) && f.write(iso) == iso.size(),
+                  "Write synthetic ISO failed");
+        };
+
+        const QString intelIso = tmp.path() + "/Install_Disc_Intel.iso";
+        writeSyntheticIso(intelIso, "Mac OS X Install Disc 1",
+                          makeFat({0x00000007u, 0x01000007u}));
+        const auto resIntel = IsoProbe::inspect(intelIso);
+        require(resIntel.isIntelOnlyOSX && resIntel.hasIntelKernel &&
+                    !resIntel.hasPowerPCKernel && !resIntel.warning.isEmpty(),
+                "Intel-only Mac OS X ISO was not rejected");
+
+        const QString ppcTigerIso = tmp.path() + "/MacOSX_10_4_Tiger.iso";
+        writeSyntheticIso(ppcTigerIso, "Mac OS X 10.4 Tiger",
+                          makeSingleBE(0xFEEDFACEu, 0x00000012u));
+        const auto resTiger = IsoProbe::inspect(ppcTigerIso);
+        require(!resTiger.isIntelOnlyOSX && resTiger.hasPowerPCKernel &&
+                    resTiger.suggestedFamily == "powerMacOSX",
+                "PowerPC Tiger ISO detection mismatch");
+
+        const QString univLeopardIso = tmp.path() + "/Leopard_10_5.iso";
+        writeSyntheticIso(univLeopardIso, "Mac OS X 10.5 Leopard",
+                          makeFat({0x00000012u, 0x00000007u}));
+        const auto resLeopard = IsoProbe::inspect(univLeopardIso);
+        require(!resLeopard.isIntelOnlyOSX && resLeopard.hasPowerPCKernel &&
+                    resLeopard.hasIntelKernel &&
+                    resLeopard.suggestedFamily == "powerMacG5",
+                "Universal Leopard ISO detection mismatch");
+
+        // Synthetic HFS+ volume with B-tree catalog containing mach_kernel
+        auto writeSyntheticHfsPlus = [&](const QString &path,
+                                         const QString &volName,
+                                         const QByteArray &kernelBytes) {
+          // 4096-byte allocation blocks:
+          // block 0: boot + Volume Header at offset 1024
+          // blocks 1..2: Catalog B-tree (node 0 = header @ 4096, node 1 = leaf @ 8192)
+          // block 3: mach_kernel data fork @ 12288
+          QByteArray img(4 * 4096, '\0');
+          auto put16 = [&](int off, quint16 v) {
+            img[off] = char((v >> 8) & 0xff);
+            img[off + 1] = char(v & 0xff);
+          };
+          auto put32 = [&](int off, quint32 v) {
+            img[off] = char((v >> 24) & 0xff);
+            img[off + 1] = char((v >> 16) & 0xff);
+            img[off + 2] = char((v >> 8) & 0xff);
+            img[off + 3] = char(v & 0xff);
+          };
+          // HFS+ Volume Header at 1024
+          const int vh = 1024;
+          put16(vh + 0, 0x482B);  // 'H+'
+          put32(vh + 40, 4096);   // blockSize
+          put32(vh + 276, 8192);  // catalogFile.logicalSize (low 32)
+          put32(vh + 288, 1);     // catalog extent[0].startBlock = 1
+          put32(vh + 292, 2);     // catalog extent[0].blockCount = 2
+
+          // Catalog B-tree Header Node (node 0 at offset 4096)
+          const int hn = 4096;
+          img[hn + 8] = 1;        // kBTHeaderNode
+          put32(hn + 24, 1);      // firstLeafNode = 1
+          put16(hn + 32, 4096);   // nodeSize = 4096
+
+          // Catalog B-tree Leaf Node (node 1 at offset 8192)
+          const int ln = 8192;
+          img[ln + 8] = char(-1); // kBTLeafNode
+          put16(ln + 10, 2);      // numRecords = 2
+
+          // Record 0 (at offset 14 inside leaf): parentID=1, volName, Folder (0x0001)
+          const int r0 = 14;
+          const int r0KeyLen = 6 + volName.size() * 2;
+          put16(ln + r0, quint16(r0KeyLen));
+          put32(ln + r0 + 2, 1);
+          put16(ln + r0 + 6, quint16(volName.size()));
+          for (int i = 0; i < volName.size(); ++i)
+            put16(ln + r0 + 8 + i * 2, volName[i].unicode());
+          put16(ln + r0 + 2 + r0KeyLen, 0x0001);
+
+          // Record 1 (at offset 256 inside leaf): parentID=2, "mach_kernel", File (0x0002)
+          const int r1 = 256;
+          const QString kName = QStringLiteral("mach_kernel");
+          const int r1KeyLen = 6 + kName.size() * 2;
+          put16(ln + r1, quint16(r1KeyLen));
+          put32(ln + r1 + 2, 2);
+          put16(ln + r1 + 6, quint16(kName.size()));
+          for (int i = 0; i < kName.size(); ++i)
+            put16(ln + r1 + 8 + i * 2, kName[i].unicode());
+          const int pay = r1 + 2 + r1KeyLen;
+          put16(ln + pay, 0x0002); // kHFSPlusFileRecord
+          put32(ln + pay + 92, quint32(kernelBytes.size())); // dataFork.logicalSize low
+          put32(ln + pay + 104, 3); // dataFork.extents[0].startBlock = 3
+          put32(ln + pay + 108, 1); // dataFork.extents[0].blockCount = 1
+
+          // Record offset table at end of leaf node
+          put16(ln + 4096 - 2, quint16(r0));
+          put16(ln + 4096 - 4, quint16(r1));
+
+          // Block 3 (offset 12288): mach_kernel payload
+          std::memcpy(img.data() + 3 * 4096, kernelBytes.constData(),
+                      size_t(kernelBytes.size()));
+          QFile f(path);
+          require(f.open(QFile::WriteOnly) && f.write(img) == img.size(),
+                  "Write synthetic HFS+ image failed");
+        };
+        const QString hfsIntel = tmp.path() + "/IntelOnlyHFS.img";
+        writeSyntheticHfsPlus(hfsIntel, "Mac OS X Install DVD",
+                              makeSingleLE(0xCEFAEDFEu, 0x00000007u));
+        const auto resHfsIntel = IsoProbe::inspect(hfsIntel);
+        require(resHfsIntel.isIntelOnlyOSX && resHfsIntel.hasIntelKernel &&
+                    !resHfsIntel.hasPowerPCKernel &&
+                    resHfsIntel.volumeName == "Mac OS X Install DVD",
+                "HFS+ B-tree Intel mach_kernel rejection failed");
+
+        const QString hfsPpc = tmp.path() + "/PantherHFS.img";
+        writeSyntheticHfsPlus(hfsPpc, "Mac OS X Install Disc 10.3",
+                              makeSingleBE(0xFEEDFACEu, 0x00000012u));
+        const auto resHfsPpc = IsoProbe::inspect(hfsPpc);
+        require(!resHfsPpc.isIntelOnlyOSX && resHfsPpc.hasPowerPCKernel &&
+                    resHfsPpc.suggestedFamily == "powerMacOSX" &&
+                    resHfsPpc.volumeName == "Mac OS X Install Disc 10.3",
+                "HFS+ B-tree PowerPC mach_kernel detection failed");
+
+        // Malformed GPT overflow guard
+        const QString badGpt = tmp.path() + "/OverflowGPT.img";
+        {
+          QByteArray g(2048, '\0');
+          std::memcpy(g.data() + 512, "EFI PART", 8);
+          for (int i = 0; i < 8; ++i) g[512 + 72 + i] = char(0xff); // entriesLba = UINT64_MAX
+          g[512 + 80] = 1;   // numEntries = 1
+          g[512 + 84] = char(128); // entrySize = 128
+          QFile f(badGpt);
+          require(f.open(QFile::WriteOnly) && f.write(g) == g.size(),
+                  "Write overflow GPT fixture");
+        }
+        const auto resBadGpt = IsoProbe::inspect(badGpt);
+        require(!resBadGpt.isIntelOnlyOSX && !resBadGpt.hasPowerPCKernel,
+                "Malformed GPT overflow guard failed");
+      }
+
+      // 10. Duplicate Machine, Offline Disk Grow, Rotating Session Logs & Diagnostics ZIP
+      {
+        const QString dupParent = tmp.path() + "/dup-test";
+        QDir().mkpath(dupParent);
+        auto orig = Model::createMachine("Original Mac", "powerMacG4", 1, dupParent);
+        // Write a qemu.log and a marker byte in disk.img
+        {
+          QFile lf(orig.folder + "/qemu.log");
+          require(lf.open(QFile::WriteOnly), "Write test qemu.log");
+          lf.write("session 0 log for /Users/secretuser/ClassicMac\n");
+        }
+        Diagnostics::rotateSessionLog(orig.folder);
+        require(!QFileInfo::exists(orig.folder + "/qemu.log") &&
+                    QFileInfo::exists(orig.folder + "/qemu.log.1"),
+                "Session log rotation 0->1 failed");
+        {
+          QFile lf(orig.folder + "/qemu.log");
+          require(lf.open(QFile::WriteOnly), "Write second test qemu.log");
+          lf.write("session 1 log C:\\Users\\secretuser\\Desktop\\file.iso\n");
+        }
+        Diagnostics::rotateSessionLog(orig.folder);
+        require(QFileInfo::exists(orig.folder + "/qemu.log.1") &&
+                    QFileInfo::exists(orig.folder + "/qemu.log.2"),
+                "Session log rotation 1->2 failed");
+
+        // Add an in-bundle extra disk to verify duplicateMachine remaps extraDiskPaths
+        {
+          QFile ef(orig.folder + "/extra-data.img");
+          require(ef.open(QFile::WriteOnly) && ef.write(QByteArray(4096, 0x5A)) == 4096,
+                  "Write in-bundle extra disk");
+          orig.config["extraDiskPaths"] = QJsonArray{orig.folder + "/extra-data.img"};
+          orig.config = Model::validate(orig.config);
+          Model::writeJSON(orig.folder + "/config.json", orig.config);
+        }
+
+        // Duplicate machine
+        auto copy = Model::duplicateMachine(orig, "Original Mac Copy", dupParent);
+        require(copy.id() != orig.id() && copy.name() == "Original Mac Copy" &&
+                    copy.folder != orig.folder &&
+                    QFileInfo::exists(copy.folder + "/disk.img") &&
+                    QFileInfo::exists(copy.folder + "/extra-data.img") &&
+                    copy.config["extraDiskPaths"].toArray().first().toString() ==
+                        copy.folder + "/extra-data.img" &&
+                    !QFileInfo::exists(copy.folder + "/qemu.log.1"),
+                "Duplicate Machine validation or extraDiskPaths remap failed");
+
+        // Offline Disk Grow (grow-only 1 GB -> 2 GB; reject shrink/same)
+        bool shrinkThrew = false;
+        try { Model::growMachineDisk(copy, 1); } catch (...) { shrinkThrew = true; }
+        require(shrinkThrew, "growMachineDisk must reject non-growing size");
+        Model::growMachineDisk(copy, 2);
+        require(copy.config["diskSizeGB"].toInt() == 2 &&
+                    QFileInfo(copy.folder + "/disk.img").size() == 2LL * 1073741824LL,
+                "growMachineDisk failed to expand sparse disk to 2 GB");
+
+        // Diagnostics privacy sanitization & ZIP export
+        const QString sanitized = Diagnostics::sanitizeText(
+            "User alice at /Users/alice/Documents/test and /home/bob/iso and "
+            "C:\\Users\\Charlie\\Desktop with \"password\":\"topsecret\"",
+            "/Users/alice", "alice");
+        require(!sanitized.contains("alice", Qt::CaseInsensitive) &&
+                    !sanitized.contains("/Users/alice") &&
+                    !sanitized.contains("/home/bob") &&
+                    !sanitized.contains("Charlie") &&
+                    !sanitized.contains("topsecret") &&
+                    sanitized.contains("<HOME>") &&
+                    sanitized.contains("<REDACTED>"),
+                "Diagnostics text privacy redaction failed: " + sanitized);
+
+        auto sensitiveCfg = orig.config;
+        sensitiveCfg["sharedFolderPath"] = "/Users/alice/PrivateDocs/Share";
+        sensitiveCfg["cdImagePath"] = "/Users/alice/Downloads/Tiger.iso";
+        sensitiveCfg["extraDiskPaths"] = QJsonArray{"/home/bob/data.qcow2"};
+        sensitiveCfg["printerName"] = "Alice Office LaserJet";
+        sensitiveCfg["networkMACAddress"] = "52:54:00:12:34:56";
+        const auto cleanCfg =
+            Diagnostics::sanitizeConfig(sensitiveCfg, "/Users/alice", "alice");
+        require(cleanCfg["sharedFolderPath"].toString() == "<REDACTED_PATH>/Share" &&
+                    cleanCfg["cdImagePath"].toString() == "<REDACTED_PATH>/Tiger.iso" &&
+                    cleanCfg["extraDiskPaths"].toArray().first().toString() == "<REDACTED_PATH>/data.qcow2" &&
+                    cleanCfg["printerName"].toString() == "<REDACTED_PRINTER>" &&
+                    cleanCfg["networkMACAddress"].toString() == "52:54:00:xx:xx:xx",
+                "Diagnostics config privacy redaction failed");
+
+        const QString diagZip = tmp.path() + "/diag.zip";
+        Diagnostics::exportZip(diagZip, {orig, copy}, orig.id());
+        QFile zf(diagZip);
+        require(zf.open(QFile::ReadOnly) && zf.size() > 100,
+                "Diagnostics ZIP export produced empty archive");
+        const QByteArray zipBytes = zf.readAll();
+        require(zipBytes.startsWith(QByteArray("PK\x03\x04", 4)) &&
+                    zipBytes.contains(QByteArray("PK\x01\x02", 4)) &&
+                    zipBytes.contains(QByteArray("PK\x05\x06", 4)) &&
+                    zipBytes.contains("system-info.txt") &&
+                    zipBytes.contains("config.json") &&
+                    zipBytes.contains("qemu.log.1") &&
+                    zipBytes.contains("qemu.log.2"),
+                "Diagnostics ZIP structure or expected entries missing");
+        // Walk every local file header in the ZIP and verify CRC32 + inflate + no leaked user path
+        int zpos = 0;
+        int entryCount = 0;
+        bool sawSystemInfo = false;
+        bool sawRedactedLog = false;
+        while (zpos + 30 <= zipBytes.size() &&
+               std::memcmp(zipBytes.constData() + zpos, "PK\x03\x04", 4) == 0) {
+          auto zle16 = [&](int o) -> quint16 {
+            return quint16(quint8(zipBytes[o])) | (quint16(quint8(zipBytes[o + 1])) << 8);
+          };
+          auto zle32 = [&](int o) -> quint32 {
+            return quint32(quint8(zipBytes[o])) |
+                   (quint32(quint8(zipBytes[o + 1])) << 8) |
+                   (quint32(quint8(zipBytes[o + 2])) << 16) |
+                   (quint32(quint8(zipBytes[o + 3])) << 24);
+          };
+          const quint16 method = zle16(zpos + 8);
+          const quint32 expectedCrc = zle32(zpos + 14);
+          const quint32 compSz = zle32(zpos + 18);
+          const quint32 uncompSz = zle32(zpos + 22);
+          const quint16 nameLen = zle16(zpos + 26);
+          const quint16 extraLen = zle16(zpos + 28);
+          const QString ename =
+              QString::fromUtf8(zipBytes.constData() + zpos + 30, nameLen);
+          const int dataOff = zpos + 30 + nameLen + extraLen;
+          require(dataOff + int(compSz) <= zipBytes.size(),
+                  "Diagnostics ZIP entry truncated: " + ename);
+          const QByteArray comp = zipBytes.mid(dataOff, int(compSz));
+          QByteArray plain;
+          if (method == 0) {
+            plain = comp;
+          } else {
+            require(method == 8, "Unexpected ZIP compression method");
+            require(WebProxy::decompressBody(comp, "deflate", plain),
+                    "Diagnostics ZIP entry failed raw deflate decompress: " + ename);
+          }
+          require(quint32(plain.size()) == uncompSz,
+                  "Diagnostics ZIP uncompressed size mismatch: " + ename);
+          const quint32 actualCrc = static_cast<quint32>(
+              ::crc32(0L, reinterpret_cast<const Bytef *>(plain.constData()),
+                      static_cast<uInt>(plain.size())));
+          require(actualCrc == expectedCrc,
+                  "Diagnostics ZIP CRC32 mismatch: " + ename);
+          require(!plain.contains("secretuser"),
+                  "Diagnostics ZIP leaked unredacted username in: " + ename);
+          if (ename == "system-info.txt") {
+            sawSystemInfo = plain.contains("ClassicMac Version:");
+          }
+          if (ename.endsWith("qemu.log.1") || ename.endsWith("qemu.log.2")) {
+            if (plain.contains("<HOME>"))
+              sawRedactedLog = true;
+          }
+          zpos = dataOff + int(compSz);
+          ++entryCount;
+        }
+        require(entryCount >= 4 && sawSystemInfo && sawRedactedLog,
+                "Diagnostics ZIP round-trip content check failed");
+      }
     }
   }
   if (!output.isEmpty())

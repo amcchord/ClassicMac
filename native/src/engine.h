@@ -4,6 +4,9 @@
 namespace Printer {
 class Server;
 }
+namespace WebProxy {
+class Server;
+}
 struct MediaDriveStatus {
   QString device;
   QString path;
@@ -19,8 +22,9 @@ public:
   std::function<void(QJsonObject &)> configOverlay;
   bool ephemeralOverrides = false;
   VNC vnc;
-  bool running = false, paused = false, audioUnavailable = false,
+  bool running = false, paused = false, muted = false, audioUnavailable = false,
        silentAudioFallback = false;
+  QString usbTransferDiskPath;
   QString log;
   int port = 0;
   explicit Engine(Model::Machine, QObject *parent = nullptr);
@@ -52,8 +56,16 @@ public:
                    bool *needsForceOut = nullptr);
   void pause();
   void resume();
+  void setMuted(bool mute);
+  void toggleMute();
+  bool supportsUsbTransferDisk() const;
+  static QPair<QString, QString> usbTransferBusAndPort(const Model::Machine &m);
+  void attachUsbTransferDisk(const QString &path);
+  void detachUsbTransferDisk();
   void setPippinButtons(quint32 mask);
   void shutdown(bool restart = false);
+  void forceQuit();
+  void forceRestart();
   void forceOff();
   static QList<QStringList> pastePlan(QString text);
   void paste(QString text, bool slow, std::atomic_bool &cancel,
@@ -77,6 +89,14 @@ private:
   QByteArray password;
   QTimer bootHandoffTimer;
   Printer::Server *printServer = nullptr;
+  WebProxy::Server *webProxy = nullptr;
+  QFile sessionLogFile;
+  qint64 sessionLogBytes = 0;
+  bool sessionLogCapped = false;
   void stopPrintServer();
+  void stopWebProxy();
+  void openSessionLog(const QString &executable);
+  void appendSessionLog(const QByteArray &chunk);
+  void closeSessionLog();
   void read();
 };

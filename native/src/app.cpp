@@ -1,12 +1,19 @@
 #include "app.h"
+#include "diagnostics.h"
 #include "display.h"
+#include "iso_probe.h"
 #include "pippin.h"
 #include "printer.h"
 #include "transfer_meter.h"
 #include <QDesktopServices>
+#include <QDirIterator>
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QHostAddress>
+#include <QMimeData>
 #include <QRandomGenerator>
 #include <QStackedWidget>
+#include <QStandardPaths>
 #include <QtConcurrent>
 #include <QtMath>
 #include <optional>
@@ -244,6 +251,7 @@ background(QWidget *parent, const QString &title,
 App::App(bool directLaunch)
     : PWindow("ClassicMac", {940, 700}), directLaunchMode(directLaunch) {
   setMinimumSize(360, 240);
+  setAcceptDrops(true);
   setWindowIcon(QIcon(":/app.png"));
   QFile f(Model::libraryFile());
   if (f.open(QFile::ReadOnly) && f.size() <= 1048576) {
@@ -337,6 +345,10 @@ void App::buildHome() {
       button("Check for Updates…", [this] { checkForUpdates(true); }, toolbar);
   checkUpdatesButton->setObjectName("checkForUpdatesButton");
   tools->addWidget(checkUpdatesButton);
+  auto reportButton =
+      button("Report a Problem…", [this] { showReportProblem(this); }, toolbar);
+  reportButton->setObjectName("reportProblemButton");
+  tools->addWidget(reportButton);
   tools->addWidget(button("About…", [this] { showAbout(); }, toolbar));
   outer->addWidget(toolbar);
   home = new QWidget(body);
@@ -438,6 +450,8 @@ void App::buildHome() {
     info->setEnabled(!currentEngine());
     add("Media…", [this] { showMedia(); });
     add("Manage…", [this] { showMachineActions(); });
+    auto dup = add("Duplicate…", [this] { duplicateSelected(); });
+    dup->setEnabled(!currentEngine());
     if (currentEngine()) add("Power…", [this] { showPowerActions(currentEngine()); });
     menu.addSeparator();
     auto remove = add("Delete Mac…", [this] { removeSelected(); });
@@ -490,6 +504,52 @@ void App::reflowHome() {
 void App::resizeEvent(QResizeEvent *event) {
   PWindow::resizeEvent(event);
   reflowHome();
+}
+static bool isInstallerDiscSuffix(const QString &suffix) {
+  static const QStringList exts = {"iso", "cdr", "toast", "dmg"};
+  return exts.contains(suffix.toLower());
+}
+static bool isGuestDropDiscSuffix(const QString &suffix) {
+  static const QStringList exts = {"iso", "cdr", "toast", "dmg", "img"};
+  return exts.contains(suffix.toLower());
+}
+void App::dragEnterEvent(QDragEnterEvent *event) {
+  if (event->mimeData() && event->mimeData()->hasUrls()) {
+    for (const QUrl &url : event->mimeData()->urls()) {
+      if (!url.isLocalFile())
+        continue;
+      const QFileInfo fi(url.toLocalFile());
+      if ((fi.isFile() && isInstallerDiscSuffix(fi.suffix())) ||
+          (fi.isDir() && fi.fileName().endsWith(".classic", Qt::CaseInsensitive))) {
+        event->acceptProposedAction();
+        return;
+      }
+    }
+  }
+  event->ignore();
+}
+void App::dropEvent(QDropEvent *event) {
+  if (!event->mimeData() || !event->mimeData()->hasUrls()) {
+    event->ignore();
+    return;
+  }
+  for (const QUrl &url : event->mimeData()->urls()) {
+    if (!url.isLocalFile())
+      continue;
+    const QString local = url.toLocalFile();
+    const QFileInfo fi(local);
+    if (fi.isDir() && fi.fileName().endsWith(".classic", Qt::CaseInsensitive)) {
+      event->acceptProposedAction();
+      performAction([this, local] { addMachine(local); });
+      return;
+    }
+    if (fi.isFile() && isInstallerDiscSuffix(fi.suffix())) {
+      event->acceptProposedAction();
+      performAction([this, local] { showEditor(true, local); });
+      return;
+    }
+  }
+  event->ignore();
 }
 void App::render() {
   if (!home)
@@ -672,6 +732,11 @@ void App::showAbout() {
         }
       },
       &d);
+  auto exportDiag = button(
+      "Export Diagnostics…",
+      [&] { showReportProblem(&d); },
+      &d);
+  exportDiag->setObjectName("aboutExportDiagnostics");
   auto checkUpdates = button(
       "Check for Updates…",
       [&] {
@@ -680,9 +745,331 @@ void App::showAbout() {
       },
       &d);
   checkUpdates->setObjectName("aboutCheckUpdates");
-  buttonRow(v, {notices, checkUpdates,
+  buttonRow(v, {notices, exportDiag, checkUpdates,
                 button("Close", [&] { d.done(); }, &d, true)});
   d.exec();
+}
+void App::showReportProblem(QWidget *parent) {
+  PDialog d("Report a Problem / Export Diagnostics", {520, 290},
+            parent ? parent : this);
+  d.setObjectName("reportProblemDialog");
+  auto v = dialogLayout(&d);
+  v->addWidget(label("Export a privacy-sanitized diagnostic bundle (.zip) to attach to a bug report.",
+                     &d, "regular", true));
+  v->addWidget(label(
+      "Includes: host OS and CPU architecture, ClassicMac version, sanitized "
+      "machine config.json files (with home paths, usernames, and printer names "
+      "redacted), and recent rotating QEMU session logs (qemu.log / .1 / .2).\n\n"
+      "No disk images, personal files, or clipboards are ever included.",
+      &d, "small", true));
+  auto statusLbl = label("", &d, "small", true);
+  statusLbl->ink = 0xff555555;
+  v->addWidget(statusLbl);
+  v->addStretch();
+  auto exportBtn = button(
+      "Export Diagnostics…",
+      [&] {
+        const QString stamp =
+            QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss");
+        QString defaultDir =
+            QStandardPaths::writableLocation(QStandardPaths::DesktopLocation);
+        if (defaultDir.isEmpty() || !QDir(defaultDir).exists())
+          defaultDir = Model::documents();
+        const QString defaultFile =
+            defaultDir + QStringLiteral("/ClassicMac-Diagnostics-%1.zip").arg(stamp);
+        const QString target = QFileDialog::getSaveFileName(
+            &d, "Export ClassicMac Diagnostics", defaultFile,
+            "ZIP archives (*.zip)");
+        if (target.isEmpty())
+          return;
+        const QString selId = current() ? current()->id() : QString();
+        Diagnostics::exportZip(target, machines, selId);
+        statusLbl->setText("Saved diagnostics bundle to:\n" +
+                           QDir::toNativeSeparators(target));
+      },
+      &d, true);
+  exportBtn->setObjectName("exportDiagnosticsButton");
+  buttonRow(v, {button("Close", [&] { d.done(); }, &d), exportBtn});
+  d.exec();
+}
+void App::takeScreenshot(Engine *e, GuestView *screen) {
+  if (!e || !e->running)
+    return;
+  const QImage frame = e->currentFrame();
+  if (frame.isNull()) {
+    if (screen)
+      screen->showTransientNotice("Screen is not ready for a screenshot yet.");
+    return;
+  }
+  QString dir =
+      QStandardPaths::writableLocation(QStandardPaths::DesktopLocation);
+  if (dir.isEmpty() || !QDir(dir).exists())
+    dir = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+  if (dir.isEmpty() || !QDir(dir).exists())
+    dir = Model::documents();
+  QDir().mkpath(dir);
+
+  QString safeName = Model::sanitizedName(e->machine.name());
+  safeName.replace(QRegularExpression("[<>:\"/\\\\|?*]"), "-");
+  if (safeName.isEmpty())
+    safeName = QStringLiteral("ClassicMac");
+  const QString stamp =
+      QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH-mm-ss"));
+  QString base = QStringLiteral("ClassicMac - %1 - %2").arg(safeName, stamp);
+  QString outPath = dir + QLatin1Char('/') + base + QStringLiteral(".png");
+  for (int n = 2; QFileInfo::exists(outPath) && n < 1000; ++n) {
+    outPath = dir + QLatin1Char('/') + base +
+              QStringLiteral("-%1.png").arg(n);
+  }
+  QSaveFile file(outPath);
+  if (!file.open(QFile::WriteOnly) || !frame.save(&file, "PNG") ||
+      !file.commit()) {
+    fail("Could not save the screenshot.");
+  }
+  if (screen) {
+    screen->showTransientNotice(
+        QStringLiteral("Screenshot saved: %1").arg(QFileInfo(outPath).fileName()));
+  }
+}
+static bool copyEntryRecursively(const QString &srcPath, const QString &dstDir,
+                                 QString *errorOut) {
+  const QFileInfo srcInfo(srcPath);
+  if (!srcInfo.exists() || srcInfo.isSymLink()) {
+    if (errorOut)
+      *errorOut = srcInfo.isSymLink()
+                      ? QStringLiteral("Skipped symbolic link: %1").arg(srcInfo.fileName())
+                      : QStringLiteral("Dropped item no longer exists.");
+    return false;
+  }
+  const QString srcCanon = srcInfo.canonicalFilePath();
+  const QString dstDirCanon = QFileInfo(dstDir).canonicalFilePath();
+  if (srcInfo.isDir() && !srcCanon.isEmpty() && !dstDirCanon.isEmpty()) {
+#ifdef Q_OS_WIN
+    const Qt::CaseSensitivity pathCase = Qt::CaseInsensitive;
+#else
+    const Qt::CaseSensitivity pathCase = Qt::CaseSensitive;
+#endif
+    if (dstDirCanon.compare(srcCanon, pathCase) == 0 ||
+        dstDirCanon.startsWith(srcCanon + QLatin1Char('/'), pathCase)) {
+      if (errorOut)
+        *errorOut = QStringLiteral("Cannot copy a folder into itself.");
+      return false;
+    }
+  }
+  auto uniqueDstPath = [&](const QString &dir, const QString &name) {
+    QString candidate = dir + QLatin1Char('/') + name;
+    if (!QFileInfo::exists(candidate))
+      return candidate;
+    const QFileInfo fi(name);
+    const QString stem = srcInfo.isDir() ? name : fi.completeBaseName();
+    const QString ext = (!srcInfo.isDir() && !fi.suffix().isEmpty())
+                            ? (QLatin1Char('.') + fi.suffix())
+                            : QString();
+    for (int n = 2; n < 10000; ++n) {
+      candidate = dir + QLatin1Char('/') +
+                  QStringLiteral("%1 (%2)%3").arg(stem).arg(n).arg(ext);
+      if (!QFileInfo::exists(candidate))
+        return candidate;
+    }
+    return candidate;
+  };
+  const QString dstPath = uniqueDstPath(dstDir, srcInfo.fileName());
+  if (srcInfo.isFile()) {
+    if (!QFile::copy(srcPath, dstPath)) {
+      if (errorOut)
+        *errorOut = QStringLiteral("Could not copy %1.").arg(srcInfo.fileName());
+      return false;
+    }
+    return true;
+  }
+  if (srcInfo.isDir()) {
+    if (!QDir().mkpath(dstPath)) {
+      if (errorOut)
+        *errorOut =
+            QStringLiteral("Could not create folder %1.").arg(srcInfo.fileName());
+      return false;
+    }
+    QDirIterator it(srcPath, QDir::AllEntries | QDir::NoDotAndDotDot,
+                    QDirIterator::Subdirectories);
+    const QString srcClean = QDir::cleanPath(srcPath);
+    while (it.hasNext()) {
+      it.next();
+      const QFileInfo info = it.fileInfo();
+      if (info.isSymLink())
+        continue;
+      const QString rel =
+          QDir(srcClean).relativeFilePath(info.absoluteFilePath());
+      const QString target = dstPath + QLatin1Char('/') + rel;
+      if (info.isDir()) {
+        if (!QDir().mkpath(target))
+          return false;
+      } else if (info.isFile()) {
+        QDir().mkpath(QFileInfo(target).absolutePath());
+        if (!QFile::copy(info.absoluteFilePath(), target)) {
+          if (errorOut)
+            *errorOut = QStringLiteral("Could not copy %1.").arg(rel);
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+  return false;
+}
+void App::handleGuestDrop(Engine *e, PWindow *guestWin, GuestView *screen,
+                          const QStringList &paths) {
+  if (!e || !e->running || paths.isEmpty())
+    return;
+  QWidget *parentWin = guestWin ? static_cast<QWidget *>(guestWin)
+                                : static_cast<QWidget *>(this);
+  const QString sharedDir = e->machine.config["sharedFolderPath"].toString();
+  const bool sharingActive =
+      !sharedDir.isEmpty() && QFileInfo(sharedDir).isDir() &&
+      e->machine.family() != QLatin1String("powerMacOSX") &&
+      e->machine.family() != QLatin1String("pippin");
+
+  auto copyAsyncToShared = [this, sharedDir, screen = QPointer<GuestView>(screen),
+                            parentWin = QPointer<QWidget>(parentWin)](
+                               const QStringList &items) {
+    if (screen)
+      screen->showTransientNotice(
+          QStringLiteral("Copying %1 item(s) to Shared Folder…").arg(items.size()),
+          10000);
+    QFuture<QString> fut = QtConcurrent::run([items, sharedDir]() -> QString {
+      for (const QString &p : items) {
+        QString err;
+        if (!copyEntryRecursively(p, sharedDir, &err))
+          return err.isEmpty() ? QStringLiteral("Failed to copy dropped files.")
+                               : err;
+      }
+      return {};
+    });
+    auto *watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcher<QString>::finished, this,
+            [watcher, screen, parentWin, count = items.size()] {
+              const QString err = watcher->result();
+              watcher->deleteLater();
+              if (!err.isEmpty()) {
+                if (screen)
+                  screen->showTransientNotice(err, 4500);
+                else if (parentWin)
+                  problem(parentWin, err);
+              } else if (screen) {
+                screen->showTransientNotice(
+                    count == 1
+                        ? QStringLiteral("Copied 1 item to Shared Folder.")
+                        : QStringLiteral("Copied %1 items to Shared Folder.")
+                              .arg(count),
+                    4000);
+              }
+            });
+    watcher->setFuture(fut);
+  };
+
+  if (paths.size() == 1) {
+    const QFileInfo fi(paths.first());
+    if (fi.isFile() && isGuestDropDiscSuffix(fi.suffix())) {
+      bool canOptical = false;
+      try {
+        const auto media = e->queryMedia();
+        canOptical = media.contains(QStringLiteral("cd0")) &&
+                     media[QStringLiteral("cd0")].removable;
+      } catch (...) {
+      }
+      const bool canUsb =
+          e->supportsUsbTransferDisk() && e->usbTransferDiskPath.isEmpty() &&
+          (fi.suffix().compare(QLatin1String("img"), Qt::CaseInsensitive) == 0 ||
+           fi.suffix().compare(QLatin1String("dmg"), Qt::CaseInsensitive) == 0);
+      if (canOptical || sharingActive || canUsb) {
+        PDialog dlg("Dropped Disk Image", {470, 220}, parentWin);
+        dlg.setObjectName("guestDropDiscDialog");
+        auto lv = dialogLayout(&dlg);
+        lv->addWidget(label(
+            QStringLiteral("What would you like to do with “%1”?")
+                .arg(fi.fileName()),
+            &dlg, "regular", true));
+        if (!sharingActive) {
+          auto note = label(
+              "Enable a Shared Folder in Get Info → Sharing & Storage to copy files directly into this Mac.",
+              &dlg, "small", true);
+          note->ink = 0xff555555;
+          lv->addWidget(note);
+        }
+        lv->addStretch();
+        int choice = 0; // 1=optical, 2=shared, 3=usb
+        QList<QWidget *> btns;
+        btns << button("Cancel", [&] { dlg.done(0); }, &dlg);
+        if (sharingActive) {
+          btns << button("Copy to Shared Folder", [&] {
+            choice = 2;
+            dlg.done(2);
+          }, &dlg);
+        }
+        if (canUsb) {
+          btns << button("Attach USB Disk", [&] {
+            choice = 3;
+            dlg.done(3);
+          }, &dlg);
+        }
+        if (canOptical) {
+          btns << button("Insert into Optical Drive", [&] {
+            choice = 1;
+            dlg.done(1);
+          }, &dlg, true);
+        }
+        buttonRow(lv, btns);
+        dlg.exec();
+        if (choice == 1) {
+          bool needsForce = false;
+          e->insertMedia(QStringLiteral("cd0"), paths.first(), false, &needsForce);
+          if (needsForce) {
+            if (!question(parentWin, "Disc in Use",
+                          "Mac OS is using the current disc. Force replace it with “" +
+                              fi.fileName() + "”?",
+                          "Force Replace"))
+              return;
+            e->insertMedia(QStringLiteral("cd0"), paths.first(), true, nullptr);
+          }
+          if (screen) {
+            screen->showTransientNotice(
+                QStringLiteral("Inserted %1 into optical drive.").arg(fi.fileName()));
+          }
+        } else if (choice == 2) {
+          copyAsyncToShared(paths);
+        } else if (choice == 3) {
+          e->attachUsbTransferDisk(paths.first());
+          if (screen) {
+            screen->showTransientNotice(
+                QStringLiteral("Attached USB transfer disk: %1").arg(fi.fileName()));
+          }
+        }
+        return;
+      }
+    }
+  }
+
+  if (sharingActive) {
+    copyAsyncToShared(paths);
+    return;
+  }
+
+  PDialog info("File Transfer Not Enabled", {480, 210}, parentWin);
+  auto iv = dialogLayout(&info);
+  const QString hint =
+      e->machine.family() == QLatin1String("powerMacOSX")
+          ? QStringLiteral(
+                "Shared Folders are not available on Power Mac G4 Mac OS X.\n\n"
+                "To move files into this running Mac, open Media… and attach a "
+                "hot-plug USB Transfer Disk.")
+          : QStringLiteral(
+                "No Shared Folder is configured for this Mac.\n\n"
+                "Shut down this Mac and choose a folder in Get Info → Sharing & "
+                "Storage (or open Media… to attach a hot-plug USB Transfer Disk "
+                "on Power Mac G4/G5).");
+  iv->addWidget(label(hint, &info, "regular", true));
+  iv->addStretch();
+  buttonRow(iv, {button("OK", [&] { info.done(); }, &info, true)});
+  info.exec();
 }
 
 void App::checkForUpdates(bool manual) {
@@ -1113,6 +1500,8 @@ PWindow *App::guest(Engine *e, int scaleOverride, bool startFullScreen) {
                           .arg(guard->vnc.frame.height());
     if (guard->paused)
       s += " · Paused";
+    if (guard->muted)
+      s += " · Muted";
     if (!screen->followsWindow)
       s += " · Fixed resolution";
     if (!screen->resizeNotice.isEmpty())
@@ -1176,6 +1565,28 @@ PWindow *App::guest(Engine *e, int scaleOverride, bool startFullScreen) {
         showMedia(pw);
       },
       w));
+  auto muteBtn = button(
+      "Mute",
+      [guard = QPointer<Engine>(e), screen = QPointer<GuestView>(screen)] {
+        if (!guard || !guard->running) return;
+        guard->toggleMute();
+        if (screen)
+          screen->showTransientNotice(guard->muted ? "Audio muted"
+                                                   : "Audio unmuted");
+      },
+      w);
+  muteBtn->setObjectName("guestMuteButton");
+  muteBtn->setEnabled(config["sound"].toBool() && !e->audioUnavailable);
+  controls->addWidget(muteBtn);
+  auto screenshotBtn = button(
+      "Screenshot",
+      [this, guard = QPointer<Engine>(e), screen = QPointer<GuestView>(screen)] {
+        if (guard && guard->running)
+          takeScreenshot(guard, screen);
+      },
+      w);
+  screenshotBtn->setObjectName("guestScreenshotButton");
+  controls->addWidget(screenshotBtn);
   if (e->machine.family() == QLatin1String("pippin")) {
     controls->addWidget(button(
         "Controls…",
@@ -1218,6 +1629,39 @@ PWindow *App::guest(Engine *e, int scaleOverride, bool startFullScreen) {
   connect(shortcut, &QShortcut::activated, w, toggleFullScreen);
   auto fsShortcut = new QShortcut(QKeySequence("Ctrl+Alt+F"), w);
   connect(fsShortcut, &QShortcut::activated, w, toggleFullScreen);
+  auto doScreenshot = [this, guard = QPointer<Engine>(e),
+                       screen = QPointer<GuestView>(screen)] {
+    if (guard && guard->running)
+      performAction([this, guard, screen] { takeScreenshot(guard, screen); });
+  };
+  auto doToggleMute = [guard = QPointer<Engine>(e),
+                       screen = QPointer<GuestView>(screen)] {
+    if (!guard || !guard->running)
+      return;
+    if (!guard->machine.config["sound"].toBool() || guard->audioUnavailable) {
+      if (screen)
+        screen->showTransientNotice("Sound is disabled for this Mac.");
+      return;
+    }
+    guard->toggleMute();
+    if (screen)
+      screen->showTransientNotice(guard->muted ? "Audio muted"
+                                               : "Audio unmuted");
+  };
+  connect(screen, &GuestView::screenshotRequested, w, doScreenshot);
+  connect(screen, &GuestView::muteToggleRequested, w, doToggleMute);
+  connect(screen, &GuestView::filesDropped, w,
+          [this, guard = QPointer<Engine>(e), pw = QPointer<PWindow>(w),
+           screen = QPointer<GuestView>(screen)](const QStringList &paths) {
+            if (guard && guard->running)
+              performAction([this, guard, pw, screen, paths] {
+                handleGuestDrop(guard, pw, screen, paths);
+              });
+          });
+  auto ssShortcut = new QShortcut(QKeySequence("Ctrl+Shift+S"), w);
+  connect(ssShortcut, &QShortcut::activated, w, doScreenshot);
+  auto muteShortcut = new QShortcut(QKeySequence("Ctrl+Shift+M"), w);
+  connect(muteShortcut, &QShortcut::activated, w, doToggleMute);
   controls->addWidget(fullScreen);
   footerLayout->addWidget(toolbar);
   v->addWidget(footer);
@@ -1246,13 +1690,17 @@ PWindow *App::guest(Engine *e, int scaleOverride, bool startFullScreen) {
   w->fitToScreen();
   guests[e->machine.id()] = w;
   connect(e, &Engine::changed, w,
-          [guard = QPointer<Engine>(e), pause, paste,
+          [guard = QPointer<Engine>(e), pause, paste, muteBtn,
            screen = QPointer<GuestView>(screen), updateDisplayStatus] {
             if (!guard) return;
             const bool stopping = guard->stoppingRequested();
             pause->setText(guard->paused ? "Resume" : "Pause");
             pause->setEnabled(!stopping);
             paste->setEnabled(!guard->paused && !stopping);
+            muteBtn->setText(guard->muted ? "Unmute" : "Mute");
+            muteBtn->setEnabled(!stopping &&
+                                guard->machine.config["sound"].toBool() &&
+                                !guard->audioUnavailable);
             if (screen) {
               bool wasPaused = screen->paused;
               screen->paused = guard->paused;
@@ -1941,7 +2389,7 @@ static QString hardwareSummaryLabel(const Model::Machine &m) {
   }
   return base;
 }
-void App::showEditor(bool create) {
+void App::showEditor(bool create, const QString &initialCdPath) {
   static QPointer<PDialog> newMacDialog;
   static QMap<QString, QPointer<PDialog>> infoDialogs;
   if (create && newMacDialog) {
@@ -1965,7 +2413,7 @@ void App::showEditor(bool create) {
   }
   const QString machineId = m ? m->id() : QString();
   PDialog d(create ? "New Mac" : "Get Info",
-            {create ? 590 : 560, create ? 340 : 550}, this);
+            {create ? 590 : 560, create ? 380 : 550}, this);
   if (create)
     newMacDialog = &d;
   else {
@@ -2137,6 +2585,10 @@ void App::showEditor(bool create) {
     auto cdRow = new QHBoxLayout;
     cdRow->setSpacing(6);
     auto cdLabel = label("None (blank hard disk)", &d, "small", true);
+    auto isoProbeLabel = label("", &d, "small", true);
+    isoProbeLabel->setObjectName("isoProbeSummary");
+    isoProbeLabel->ink = 0xff555555;
+    isoProbeLabel->hide();
     auto clearCD = button(
         "Clear",
         [&] {
@@ -2145,23 +2597,67 @@ void App::showEditor(bool create) {
                                ? "None (Insert CD splash)"
                                : "None (blank hard disk)");
           cdLabel->setToolTip({});
+          isoProbeLabel->setText({});
+          isoProbeLabel->hide();
         },
         &d);
     clearCD->setEnabled(false);
+    QString deferredIntelWarning;
+    auto applyCdSelection = [&, cdLabel, clearCD, isoProbeLabel](
+                                const QString &path, bool deferAlert) {
+      if (path.isEmpty())
+        return;
+      const IsoProbe::Result probe = IsoProbe::inspect(path);
+      if (probe.isIntelOnlyOSX) {
+        cdPath.clear();
+        cdLabel->setText(family->currentData().toString() == "pippin"
+                             ? "None (Insert CD splash)"
+                             : "None (blank hard disk)");
+        cdLabel->setToolTip({});
+        clearCD->setEnabled(false);
+        isoProbeLabel->ink = 0xff990000;
+        isoProbeLabel->setText(probe.warning);
+        isoProbeLabel->show();
+        if (deferAlert)
+          deferredIntelWarning = probe.warning;
+        else
+          problem(&d, probe.warning);
+        return;
+      }
+      cdPath = path;
+      cdLabel->setText(QFileInfo(path).fileName());
+      cdLabel->setToolTip(QDir::toNativeSeparators(path));
+      clearCD->setEnabled(true);
+      if (!probe.suggestedFamily.isEmpty()) {
+        const int famIdx = family->findData(probe.suggestedFamily);
+        if (famIdx >= 0)
+          family->setCurrentIndex(famIdx);
+      }
+      if (!probe.suggestedName.isEmpty() &&
+          (!nameEdited || name->text().trimmed().isEmpty())) {
+        lastAutoName = probe.suggestedName;
+        name->setText(probe.suggestedName);
+        nameEdited = false;
+      }
+      if (!probe.summary.isEmpty()) {
+        isoProbeLabel->ink = 0xff333399;
+        isoProbeLabel->setText(probe.summary);
+        isoProbeLabel->show();
+      } else {
+        isoProbeLabel->setText({});
+        isoProbeLabel->hide();
+      }
+    };
     auto chooseCD = button(
         "Choose CD…",
-        [&] {
+        [&, applyCdSelection] {
           const bool pip = family->currentData().toString() == "pippin";
           auto path = QFileDialog::getOpenFileName(
               &d, pip ? "Choose a Pippin disc image" : "Choose an installation CD image", {},
               pip ? "Pippin discs (*.iso *.bin *.cue *.img *.toast *.cdr)"
-                  : "CD images (*.iso *.img *.toast *.cdr)");
-          if (!path.isEmpty()) {
-            cdPath = path;
-            cdLabel->setText(QFileInfo(path).fileName());
-            cdLabel->setToolTip(QDir::toNativeSeparators(path));
-            clearCD->setEnabled(true);
-          }
+                  : "CD images (*.iso *.img *.toast *.cdr *.dmg)");
+          if (!path.isEmpty())
+            applyCdSelection(path, false);
         },
         &d);
     connect(clearCD, &PButton::clicked, &d,
@@ -2171,6 +2667,7 @@ void App::showEditor(bool create) {
     cdRow->addWidget(cdLabel, 1);
     form->addWidget(label("Install CD:", &d), 3, 0);
     form->addLayout(cdRow, 3, 1);
+    form->addWidget(isoProbeLabel, 4, 1);
     connect(name, &PEdit::textEdited, &d, [&](const QString &) {
       const auto trimmed = name->text().trimmed();
       nameEdited = !trimmed.isEmpty() && trimmed != lastAutoName;
@@ -2198,6 +2695,13 @@ void App::showEditor(bool create) {
                 nameEdited = false;
               }
             });
+    if (!initialCdPath.isEmpty()) {
+      applyCdSelection(initialCdPath, true);
+      if (!deferredIntelWarning.isEmpty()) {
+        const QString warnCopy = deferredIntelWarning;
+        QTimer::singleShot(0, &d, [&d, warnCopy] { problem(&d, warnCopy); });
+      }
+    }
     v->addLayout(form);
     v->addWidget(label("This creates a blank Mac. Use Library for a ready-to-run system, "
                        "or choose an installation CD above or in Media later.",
@@ -2274,6 +2778,7 @@ void App::showEditor(bool create) {
              {"useEnhancedFramebuffer", "Enhanced Quadra framebuffer"},
              {"sound", isPippin ? "Play the Pippin's sound" : "Play the Mac's sound"},
              {"networking", "Enable Ethernet networking"},
+             {"retroWebProxy", "Retro Web Proxy (HTTPS → HTTP)"},
              {"printingEnabled", "Enable virtual printer (off by default)"},
              {"tabletInput", "Seamless mouse: move in and out freely"},
              {"legacyMouseTracking", "Native classic mouse tracking"},
@@ -2395,7 +2900,11 @@ void App::showEditor(bool create) {
       ramRange->ink = 0xff555555;
       ramRow->addWidget(ramRange);
       ramRow->addSpacing(12);
-      ramRow->addWidget(label(QString("Hard disk: %1 GB").arg(c["diskSizeGB"].toInt()), &d, "small"));
+      auto *genDiskLbl =
+          label(QString("Hard disk: %1 GB").arg(c["diskSizeGB"].toInt()), &d,
+                "small");
+      genDiskLbl->setObjectName("generalDiskSizeLabel");
+      ramRow->addWidget(genDiskLbl);
       ramRow->addStretch();
       genGrid->addLayout(ramRow, gRow++, 1);
 
@@ -2837,6 +3346,13 @@ void App::showEditor(bool create) {
       pfAddRow->addStretch(1);
       pfLay->addLayout(pfAddRow);
       connLay->addWidget(pfWidget);
+      checks["retroWebProxy"]->setObjectName("retroWebProxyCheck");
+      connLay->addWidget(checks["retroWebProxy"]);
+      auto *proxyHint = label(
+          "Zero-config HTTP browsing + proxy 10.0.2.5:8080 (requires Shared NAT / SLIRP).",
+          connGroup, "small", true);
+      proxyHint->ink = 0xff555555;
+      connLay->addWidget(proxyHint);
       netLay->addWidget(connGroup);
 
       auto *hwGroup = new PGroup("Ethernet Hardware", &d);
@@ -2930,6 +3446,8 @@ void App::showEditor(bool create) {
                       : (nmRaw == "socket:mcast" ? QStringLiteral("230.0.0.1:1234")
                                                  : QStringLiteral("127.0.0.1:4444")));
         pfWidget->setVisible(isUser);
+        if (checks.contains("retroWebProxy"))
+          checks["retroWebProxy"]->setEnabled(netOn && isUser);
       };
       syncNetworkUi();
       connect(checks["networking"], &PButton::toggled, &d,
@@ -2941,6 +3459,98 @@ void App::showEditor(bool create) {
     // --- Pane 4: Sharing & Storage (not Pippin) ---
     if (!isPippin) {
       auto *shareLay = addPane("sharing", "Sharing & Storage");
+      if (!copland) {
+        auto *bootDiskGroup = new PGroup("Startup Hard Disk", &d);
+        auto *bdLay = new QVBoxLayout(bootDiskGroup);
+        bdLay->setContentsMargins(12, 22, 12, 10);
+        bdLay->setSpacing(6);
+        auto *bdRow = new QHBoxLayout;
+        bdRow->setSpacing(8);
+        auto *diskSizeLbl = label(
+            QString("Capacity: %1 GB (%2)")
+                .arg(c["diskSizeGB"].toInt())
+                .arg(c["diskImageName"].toString("disk.img")),
+            bootDiskGroup, "small");
+        diskSizeLbl->setObjectName("startupDiskSizeLabel");
+        auto *expandDiskBtn = button(
+            "Expand Disk…",
+            [&, diskSizeLbl] {
+              if (engines.contains(machineId))
+                fail("Shut down this Mac before expanding its hard disk.");
+              const int curGB = c["diskSizeGB"].toInt();
+              PDialog gd("Expand Startup Hard Disk", {480, 270}, &d);
+              gd.setObjectName("expandDiskDialog");
+              auto gv = dialogLayout(&gd);
+              gv->addWidget(label(
+                  QString("Current startup disk capacity: %1 GB").arg(curGB),
+                  &gd));
+              auto *szRow = new QHBoxLayout;
+              szRow->setSpacing(8);
+              szRow->addWidget(label("New size (GB):", &gd));
+              auto *szEdit =
+                  new PEdit(QString::number(std::min(2048, curGB + 16)), &gd);
+              szEdit->setObjectName("expandDiskSizeEdit");
+              szEdit->setMaximumWidth(100);
+              szRow->addWidget(szEdit);
+              szRow->addWidget(label(QString("(%1–2048 GB, grow-only)").arg(curGB + 1),
+                                     &gd, "small"));
+              szRow->addStretch();
+              gv->addLayout(szRow);
+              const QString osHint =
+                  osx ? QStringLiteral(
+                            "This operation only grows the virtual disk and cannot be "
+                            "undone (create a Checkpoint first). After starting up Mac OS X, "
+                            "use Disk Utility or Terminal (diskutil resizeVolume) to expand "
+                            "the partition into the new free space.")
+                      : QStringLiteral(
+                            "This operation only grows the virtual disk and cannot be "
+                            "undone (create a Checkpoint first). Classic Mac OS HFS/HFS+ "
+                            "volumes cannot expand in place; initialize the added space as "
+                            "an additional partition or clone onto a larger volume.");
+              auto *hintLbl = label(osHint, &gd, "small", true);
+              hintLbl->ink = 0xff555555;
+              gv->addWidget(hintLbl);
+              gv->addStretch();
+              auto *cancelG = button("Cancel", [&] { gd.done(0); }, &gd, true);
+              auto *growBtn = button("Expand Disk", [&] { gd.done(1); }, &gd);
+              growBtn->setObjectName("confirmExpandDiskButton");
+              buttonRow(gv, {cancelG, growBtn});
+              if (gd.exec() != 1)
+                return;
+              bool okSz = false;
+              const int targetGB = szEdit->text().trimmed().toInt(&okSz);
+              if (!okSz || targetGB <= curGB || targetGB > 2048)
+                fail(QString("Enter a new disk size between %1 and 2048 GB.")
+                         .arg(curGB + 1));
+              if (engines.contains(machineId))
+                fail("Shut down this Mac before expanding its hard disk.");
+              Model::Machine updated = Model::readMachine(m->folder);
+              Model::growMachineDisk(updated, targetGB);
+              c["diskSizeGB"] = updated.config["diskSizeGB"];
+              for (auto &item : machines) {
+                if (item.id() == machineId) {
+                  item.config["diskSizeGB"] = c["diskSizeGB"];
+                  break;
+                }
+              }
+              diskSizeLbl->setText(
+                  QString("Capacity: %1 GB (%2)")
+                      .arg(c["diskSizeGB"].toInt())
+                      .arg(c["diskImageName"].toString("disk.img")));
+              if (auto *gl = d.findChild<PLabel *>("generalDiskSizeLabel")) {
+                gl->setText(
+                    QString("Hard disk: %1 GB").arg(c["diskSizeGB"].toInt()));
+              }
+              render();
+            },
+            bootDiskGroup);
+        expandDiskBtn->setObjectName("expandDiskButton");
+        expandDiskBtn->setEnabled(!engines.contains(machineId));
+        bdRow->addWidget(diskSizeLbl, 1);
+        bdRow->addWidget(expandDiskBtn);
+        bdLay->addLayout(bdRow);
+        shareLay->addWidget(bootDiskGroup);
+      }
       auto *shareGroup = new PGroup("Shared Folder", &d);
       auto *sgLay = new QVBoxLayout(shareGroup);
       sgLay->setContentsMargins(12, 22, 12, 10);
@@ -3851,6 +4461,103 @@ void App::showMedia(QWidget *parent) {
     v->addWidget(floppyBootCheck);
   else
     floppyBootCheck->hide();
+
+  const bool usbTransferSupported =
+      family == "powerMacOSX" || family == "powerMacG5" ||
+      (family == "powerMacG4" && !m->config["useVirtioDisk"].toBool());
+  if (usbTransferSupported) {
+    auto *usbGroup = new PGroup("USB Transfer Disk (Hot-Plug)", &d);
+    auto *usbLay = new QVBoxLayout(usbGroup);
+    usbLay->setContentsMargins(12, 22, 12, 10);
+    usbLay->setSpacing(6);
+    auto *usbStatus = label("", usbGroup, "small", true);
+    usbStatus->setObjectName("usbTransferStatusLabel");
+    usbLay->addWidget(usbStatus);
+    auto *usbBtnHost = new QWidget(usbGroup);
+    auto *usbRow = new PFlowLayout(usbBtnHost);
+    usbRow->setContentsMargins(0, 0, 0, 0);
+    usbRow->setSpacing(6);
+    auto *attachUsbBtn = button(
+        "Attach USB Disk…",
+        [&] {
+          auto *e = engines.value(machineId);
+          if (!e || !e->running)
+            fail("Start this Mac before hot-plugging a USB transfer disk.");
+          const QString path = QFileDialog::getOpenFileName(
+              &d, "Choose Writable USB Transfer Disk Image",
+              m ? m->folder : Model::documents(),
+              "Disk images (*.img *.raw *.qcow2 *.dmg);;All files (*)");
+          if (!path.isEmpty()) {
+            e->attachUsbTransferDisk(path);
+            refreshMedia();
+          }
+        },
+        usbBtnHost);
+    attachUsbBtn->setObjectName("attachUsbDiskButton");
+    auto *createUsbBtn = button(
+        "Create Blank USB Disk…",
+        [&] {
+          auto *e = engines.value(machineId);
+          if (!e || !e->running)
+            fail("Start this Mac before creating and attaching a USB transfer disk.");
+          const QString defPath =
+              (m ? m->folder : Model::documents()) + "/USB Transfer Disk.img";
+          const QString path = QFileDialog::getSaveFileName(
+              &d, "Create 256 MB Blank USB Transfer Disk", defPath,
+              "Raw disk image (*.img)");
+          if (path.isEmpty())
+            return;
+          QFile f(path);
+          if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+              !Model::makeSparse(f) || !f.resize(256LL * 1048576LL))
+            fail("Could not create the blank USB transfer disk image.");
+          f.close();
+          e->attachUsbTransferDisk(path);
+          refreshMedia();
+        },
+        usbBtnHost);
+    createUsbBtn->setObjectName("createUsbDiskButton");
+    auto *detachUsbBtn = button(
+        "Detach USB Disk",
+        [&] {
+          auto *e = engines.value(machineId);
+          if (!e || !e->running)
+            return;
+          e->detachUsbTransferDisk();
+          refreshMedia();
+        },
+        usbBtnHost);
+    detachUsbBtn->setObjectName("detachUsbDiskButton");
+    usbRow->addWidget(attachUsbBtn);
+    usbRow->addWidget(createUsbBtn);
+    usbRow->addWidget(detachUsbBtn);
+    usbLay->addWidget(usbBtnHost);
+    auto *usbNote = label(
+        "Writable live USB storage (eject from the Mac desktop before detaching).",
+        usbGroup, "small", true);
+    usbNote->ink = 0xff555555;
+    usbLay->addWidget(usbNote);
+    v->addWidget(usbGroup);
+    updates.append([&, usbStatus, attachUsbBtn, createUsbBtn, detachUsbBtn] {
+      auto *e = engines.value(machineId);
+      const bool running = e != nullptr && e->running;
+      const bool paused = running && e->paused;
+      const bool attached = running && !e->usbTransferDiskPath.isEmpty();
+      if (!running) {
+        usbStatus->setText("Start this Mac to hot-plug a writable USB transfer disk.");
+        usbStatus->setToolTip({});
+      } else if (attached) {
+        usbStatus->setText("Attached: " + QFileInfo(e->usbTransferDiskPath).fileName());
+        usbStatus->setToolTip(QDir::toNativeSeparators(e->usbTransferDiskPath));
+      } else {
+        usbStatus->setText("Not attached");
+        usbStatus->setToolTip({});
+      }
+      attachUsbBtn->setEnabled(running && !paused && !attached);
+      createUsbBtn->setEnabled(running && !paused && !attached);
+      detachUsbBtn->setEnabled(running && !paused && attached);
+    });
+  }
   auto toggleOption = [&](const QString &key, bool on) {
     if (syncing)
       return;

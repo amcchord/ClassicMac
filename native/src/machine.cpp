@@ -1,4 +1,6 @@
 #include "machine.h"
+#include <QDirIterator>
+#include <QStandardPaths>
 #include <QTimeZone>
 #include <algorithm>
 #include <zlib.h>
@@ -12,7 +14,11 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifndef FICLONE
+#define FICLONE _IOW(0x94, 9, int)
+#endif
 #elif defined(Q_OS_MACOS)
+#include <sys/clonefile.h>
 #include <sys/stat.h>
 #endif
 namespace Model {
@@ -232,10 +238,10 @@ QJsonObject validate(QJsonObject c) {
   for (auto key : {"sound", "networking", "tabletInput", "classicInputHelpers",
                    "useG4CPU", "useEnhancedFramebuffer", "bootFromCD",
                    "bootFromFloppy", "toolsCDInserted", "useVirtioDisk",
-                   "legacyMouseTracking", "printingEnabled"}) {
+                   "legacyMouseTracking", "printingEnabled", "retroWebProxy"}) {
     if (!c.contains(key))
       c[key] = !QStringList{"bootFromCD", "bootFromFloppy", "toolsCDInserted",
-                            "useVirtioDisk", "printingEnabled"}
+                            "useVirtioDisk", "printingEnabled", "retroWebProxy"}
                     .contains(key);
     if (!c[key].isBool())
       fail("Invalid " + QString(key) + " option.");
@@ -260,6 +266,7 @@ QJsonObject validate(QJsonObject c) {
   if (copland || pippin) {
     c["networking"] = false;
     c["printingEnabled"] = false;
+    c["retroWebProxy"] = false;
     c.remove("printerName");
     c.remove("networkMode");
     c.remove("networkInterface");
@@ -431,6 +438,7 @@ QJsonObject validate(QJsonObject c) {
     c["graphicsCard"] = "standard";
     c["networking"] = false;
     c["printingEnabled"] = false;
+    c["retroWebProxy"] = false;
     c.remove("printerName");
     c["tabletInput"] = false;
     c["classicInputHelpers"] = false;
@@ -572,6 +580,209 @@ QString binary(const QString &name) {
          "";
 #endif
 }
+QString qemuImgBinary() {
+  const QString bundled = binary(QStringLiteral("qemu-img"));
+  if (QFileInfo(bundled).isExecutable())
+    return bundled;
+  const QString sys = QStandardPaths::findExecutable(QStringLiteral("qemu-img"));
+  if (!sys.isEmpty())
+    return sys;
+  return bundled;
+}
+namespace {
+bool copyFileFastCloneOrSparse(const QString &srcPath, const QString &dstPath) {
+  QFile::remove(dstPath);
+#ifdef Q_OS_MACOS
+  if (::clonefile(QFile::encodeName(srcPath).constData(),
+                  QFile::encodeName(dstPath).constData(), 0) == 0) {
+    QFile::setPermissions(dstPath, QFile::permissions(dstPath) |
+                                       QFileDevice::ReadOwner |
+                                       QFileDevice::WriteOwner |
+                                       QFileDevice::ReadUser |
+                                       QFileDevice::WriteUser);
+    return true;
+  }
+  QFile::remove(dstPath);
+#elif defined(Q_OS_LINUX)
+  {
+    const int srcFd = ::open(QFile::encodeName(srcPath).constData(), O_RDONLY);
+    if (srcFd >= 0) {
+      const int dstFd = ::open(QFile::encodeName(dstPath).constData(),
+                               O_WRONLY | O_CREAT | O_EXCL, 0660);
+      if (dstFd >= 0) {
+        const int rc = ::ioctl(dstFd, FICLONE, srcFd);
+        ::close(dstFd);
+        ::close(srcFd);
+        if (rc == 0) {
+          QFile::setPermissions(dstPath, QFile::permissions(dstPath) |
+                                             QFileDevice::ReadOwner |
+                                             QFileDevice::WriteOwner |
+                                             QFileDevice::ReadUser |
+                                             QFileDevice::WriteUser);
+          return true;
+        }
+        ::unlink(QFile::encodeName(dstPath).constData());
+      } else {
+        ::close(srcFd);
+      }
+    }
+  }
+#endif
+  QFile src(srcPath);
+  if (!src.open(QFile::ReadOnly))
+    return false;
+  const qint64 totalSize = src.size();
+  QFile dst(dstPath);
+  if (!dst.open(QFile::WriteOnly | QFile::NewOnly))
+    return false;
+  makeSparse(dst);
+  constexpr qint64 kChunk = 1048576;
+  QByteArray buf(int(kChunk), Qt::Uninitialized);
+  qint64 offset = 0;
+  while (offset < totalSize) {
+    const qint64 want = std::min(kChunk, totalSize - offset);
+    const qint64 got = src.read(buf.data(), want);
+    if (got <= 0)
+      return false;
+    bool allZero = true;
+    const char *p = buf.constData();
+    for (qint64 i = 0; i < got; ++i) {
+      if (p[i] != 0) {
+        allZero = false;
+        break;
+      }
+    }
+    if (!allZero) {
+      if (!dst.seek(offset) || dst.write(p, got) != got)
+        return false;
+    }
+    offset += got;
+  }
+  if (!dst.resize(totalSize) || !dst.flush())
+    return false;
+  dst.close();
+  QFile::setPermissions(dstPath, QFile::permissions(dstPath) |
+                                     QFileDevice::ReadOwner |
+                                     QFileDevice::WriteOwner |
+                                     QFileDevice::ReadUser |
+                                     QFileDevice::WriteUser);
+  return true;
+}
+} // namespace
+Machine duplicateMachine(const Machine &source, const QString &newName,
+                         const QString &parent) {
+  const QString cleanName = sanitizedName(newName);
+  if (cleanName.isEmpty())
+    fail("Enter a name for the duplicated Mac.");
+  const QString srcRoot = QFileInfo(source.folder).canonicalFilePath();
+  if (srcRoot.isEmpty() || !QFileInfo(srcRoot).isDir())
+    fail("The source machine folder could not be found.");
+  const QString destParent =
+      parent.isEmpty() ? QFileInfo(srcRoot).absolutePath() : parent;
+  const QString dstRoot = uniqueFolder(destParent, cleanName);
+  bool complete = false;
+  auto cleanup = qScopeGuard([&] {
+    if (!complete)
+      QDir(dstRoot).removeRecursively();
+  });
+
+  QDir srcDir(srcRoot);
+  const auto entries = srcDir.entryInfoList(
+      QDir::Files | QDir::NoDotAndDotDot | QDir::Hidden);
+  for (const QFileInfo &info : entries) {
+    const QString fn = info.fileName();
+    if (info.isSymLink())
+      continue;
+    if (fn == QLatin1String("config.json") ||
+        fn == QLatin1String(".session-state.json") ||
+        fn.startsWith(QLatin1String("qemu.log")))
+      continue;
+    if (!copyFileFastCloneOrSparse(info.absoluteFilePath(),
+                                   dstRoot + QLatin1Char('/') + fn)) {
+      fail("Could not copy " + fn + " while duplicating the Mac.");
+    }
+  }
+
+  QJsonObject next = source.config;
+  next["id"] = QUuid::createUuid().toString(QUuid::WithoutBraces);
+  next["name"] = cleanName;
+  const QString dstCanon = QFileInfo(dstRoot).canonicalFilePath();
+  const QString dstPrefix = dstCanon.isEmpty() ? dstRoot : dstCanon;
+  for (auto key : {"cdImagePath", "floppyImagePath"}) {
+    const QString path = next[key].toString();
+    if (!path.isEmpty()) {
+      const QString canon = QFileInfo(path).canonicalFilePath();
+      if (!canon.isEmpty() && canon.startsWith(srcRoot + QLatin1Char('/'))) {
+        const QString rel = canon.mid(srcRoot.size() + 1);
+        if (QFileInfo(dstPrefix + QLatin1Char('/') + rel).isFile())
+          next[key] = dstPrefix + QLatin1Char('/') + rel;
+      }
+    }
+  }
+  if (next.contains("extraDiskPaths") && next["extraDiskPaths"].isArray()) {
+    QJsonArray remapped;
+    for (const auto &entry : next["extraDiskPaths"].toArray()) {
+      QString path = entry.toString();
+      if (!path.isEmpty()) {
+        const QString canon = QFileInfo(path).canonicalFilePath();
+        if (!canon.isEmpty() && canon.startsWith(srcRoot + QLatin1Char('/'))) {
+          const QString rel = canon.mid(srcRoot.size() + 1);
+          if (QFileInfo(dstPrefix + QLatin1Char('/') + rel).isFile())
+            path = dstPrefix + QLatin1Char('/') + rel;
+        }
+      }
+      remapped.append(path);
+    }
+    next["extraDiskPaths"] = remapped;
+  }
+  next = validate(next);
+  writeJSON(dstRoot + QStringLiteral("/config.json"), next);
+  complete = true;
+  return readMachine(dstRoot);
+}
+void growMachineDisk(Machine &machine, int newSizeGB) {
+  const QString fam = machine.family();
+  if (fam == QLatin1String("pippin") || fam == QLatin1String("powerMac7500"))
+    fail("Disk expansion is not supported for this Mac model.");
+  const int currentGB = machine.config["diskSizeGB"].toInt();
+  if (newSizeGB <= currentGB || newSizeGB > 2048)
+    fail(QString("New disk size must be larger than %1 GB (up to 2048 GB).")
+             .arg(currentGB));
+  const QString diskPath =
+      machineFile(machine.folder, machine.config["diskImageName"].toString());
+  const qint64 targetBytes = qint64(newSizeGB) * 1073741824LL;
+  const qint64 currentFileBytes = QFileInfo(diskPath).size();
+  if (targetBytes <= currentFileBytes)
+    fail("The virtual disk file is already at or above the requested size.");
+  const bool isQcow2 =
+      diskPath.endsWith(QLatin1String(".qcow2"), Qt::CaseInsensitive);
+  const QString qemuImg = qemuImgBinary();
+  if (QFileInfo(qemuImg).isExecutable()) {
+    QProcess proc;
+    proc.setProgram(qemuImg);
+    proc.setArguments({QStringLiteral("resize"), QStringLiteral("-f"),
+                       isQcow2 ? QStringLiteral("qcow2") : QStringLiteral("raw"),
+                       diskPath, QString::number(newSizeGB) + QLatin1Char('G')});
+    proc.setProcessEnvironment(hostEnvironment());
+    proc.start();
+    if (!proc.waitForStarted(5000) || !proc.waitForFinished(60000) ||
+        proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
+      const QString err = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+      fail("Could not expand the virtual disk: " +
+           (err.isEmpty() ? proc.errorString() : err));
+    }
+  } else {
+    if (isQcow2)
+      fail("qemu-img is required to expand a QCOW2 disk image.");
+    QFile f(diskPath);
+    if (!f.open(QIODevice::ReadWrite) || !f.resize(targetBytes))
+      fail("Could not expand the virtual disk image.");
+    f.close();
+  }
+  machine.config["diskSizeGB"] = newSizeGB;
+  machine.config = validate(machine.config);
+  writeJSON(machine.folder + QStringLiteral("/config.json"), machine.config);
+}
 Machine createMachine(QString name, QString family, int size,
                       const QString &parent, const QString &cd) {
   const bool pippin = family == "pippin";
@@ -630,9 +841,9 @@ Machine createMachine(QString name, QString family, int size,
   }
   if (!cd.isEmpty()) {
     QString suffix = QFileInfo(cd).suffix().toLower();
-    if (!QStringList{"iso", "img", "toast", "cdr"}.contains(suffix) ||
+    if (!QStringList{"iso", "img", "toast", "cdr", "dmg"}.contains(suffix) ||
         !QFileInfo(cd).isFile())
-      fail("Choose an ISO, IMG, Toast or CDR image.");
+      fail("Choose an ISO, IMG, Toast, CDR or DMG image.");
     QString target = folder + "/Install CD." + suffix;
     if (!QFile::copy(cd, target))
       fail("Could not copy the installation CD.");
@@ -970,7 +1181,8 @@ static QString g5RtcBase(const QString &nvramPath) {
 
 QStringList qemuArguments(const Machine &m, int port,
                           const QString &audioOverride,
-                          const PrintPorts &printPorts) {
+                          const PrintPorts &printPorts,
+                          const WebProxyPorts &webProxyPorts) {
   if (port < 5900 || port > 65535)
     fail("Invalid VNC display port.");
   auto c = validate(m.config);
@@ -1134,6 +1346,12 @@ QStringList qemuArguments(const Machine &m, int port,
                  .arg(bridge)
                  .arg(printPorts.raw);
     }
+    if (b("retroWebProxy") && slirp && webProxyPorts.active()) {
+      const QString bridge = opt(webProxyPorts.bridgePath);
+      nic += QString(",guestfwd=tcp:10.0.2.5:8080-cmd:%1 --tcp-bridge 127.0.0.1 %2")
+                 .arg(bridge)
+                 .arg(webProxyPorts.port);
+    }
     return nic;
   };
   QStringList a = {"-L",
@@ -1235,7 +1453,7 @@ QStringList qemuArguments(const Machine &m, int port,
               ? (tabletInset ? "usb-tablet,bus=osx-usb.0,macosx-compat=on"
                              : "usb-tablet,bus=osx-usb.0")
               : "usb-mouse,bus=osx-usb.0");
-    if (extraDisks.size() >= 4)
+    if (extraDisks.size() >= 3)
       a << "-device" << "usb-hub,id=osx-hub,bus=osx-usb.0";
     for (int i = 0; i < extraDisks.size() && i < kMaxExtraDisks; ++i) {
       const QString escapedExtra = opt(extraDisks[i]);
@@ -1250,7 +1468,7 @@ QStringList qemuArguments(const Machine &m, int port,
         a << "-drive"
           << QString("file=%1,format=%2,if=none,id=extra2").arg(escapedExtra, fmt)
           << "-device"
-          << (extraDisks.size() >= 4
+          << (extraDisks.size() >= 3
                   ? "usb-storage,bus=osx-usb.0,port=3.1,drive=extra2"
                   : "usb-storage,bus=osx-usb.0,drive=extra2");
       } else if (i == 3) {

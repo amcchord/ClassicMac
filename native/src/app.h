@@ -22,10 +22,12 @@ public:
   void showLibrary();
   void showPippinWizard(QWidget *parent = nullptr);
   void showPippinControls(Engine *e, QWidget *parent = nullptr);
-  void showEditor(bool create = false);
+  void showEditor(bool create = false, const QString &initialCdPath = {});
   void showMedia(QWidget *parent = nullptr);
   void showSetup();
   void showMachineActions();
+  void duplicateSelected();
+  void showReportProblem(QWidget *parent = nullptr);
   void showCheckpoints(const Model::Machine &);
   void removeSelected();
   void showPowerActions(Engine *);
@@ -75,8 +77,13 @@ private:
   void showUpdateDialog(const Updater::ReleaseInfo &info, bool manual);
   void installUpdate(const Updater::ReleaseInfo &info);
   void showPaste(Engine *, QWidget *parent = nullptr);
+  void takeScreenshot(Engine *e, GuestView *screen);
+  void handleGuestDrop(Engine *e, PWindow *guestWin, GuestView *screen,
+                       const QStringList &paths);
   void select(int);
   void reflowHome();
 protected:
   void resizeEvent(QResizeEvent *) override;
+  void dragEnterEvent(QDragEnterEvent *) override;
+  void dropEvent(QDropEvent *) override;
 };
