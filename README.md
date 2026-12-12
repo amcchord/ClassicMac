@@ -21,7 +21,7 @@
 ---
 
 <p align="center">
-  <img src="docs/screenshots/platinum/running-ati.png" width="720" alt="ClassicMac 5.4.1 in the Apple Platinum appearance, with Mac OS 9.2.2 Mega Deluxe running on the emulated ATI Radeon">
+  <img src="docs/screenshots/platinum/running-ati.png" width="720" alt="ClassicMac 5.5.0 in the Apple Platinum appearance, with Mac OS 9.2.2 Mega Deluxe running on the emulated ATI Radeon">
 </p>
 
 <p align="center">
@@ -29,15 +29,15 @@
   <img src="docs/screenshots/powermacg4-macos92.png" width="410" alt="Mac OS 9.2.2 Mega Deluxe on the emulated Power Mac G4">
 </p>
 
-## Download ClassicMac 5.4.1
+## Download ClassicMac 5.5.0
 
 | System | Download | Requirements |
 | --- | --- | --- |
-| Windows | [Portable EXE](https://github.com/amcchord/ClassicMac/releases/download/v5.4.1/ClassicMac-5.4.1-windows-x64.exe) | Windows 11 x64; unsigned. |
-| macOS | [DMG](https://github.com/amcchord/ClassicMac/releases/download/v5.4.1/ClassicMac-5.4.1.dmg) · [ZIP](https://github.com/amcchord/ClassicMac/releases/download/v5.4.1/ClassicMac-5.4.1.zip) | Apple Silicon, macOS 15+; signed and notarized. |
-| Linux | [AppImage](https://github.com/amcchord/ClassicMac/releases/download/v5.4.1/ClassicMac-5.4.1-linux-x64.AppImage) | x64, glibc 2.39+ and a desktop. |
+| Windows | [Portable EXE](https://github.com/amcchord/ClassicMac/releases/download/v5.5.0/ClassicMac-5.5.0-windows-x64.exe) | Windows 11 x64; unsigned. |
+| macOS | [DMG](https://github.com/amcchord/ClassicMac/releases/download/v5.5.0/ClassicMac-5.5.0.dmg) · [ZIP](https://github.com/amcchord/ClassicMac/releases/download/v5.5.0/ClassicMac-5.5.0.zip) | Apple Silicon, macOS 15+; signed and notarized. |
+| Linux | [AppImage](https://github.com/amcchord/ClassicMac/releases/download/v5.5.0/ClassicMac-5.5.0-linux-x64.AppImage) | x64, glibc 2.39+ and a desktop. |
 
-[Release notes, checksums and engine sources](https://github.com/amcchord/ClassicMac/releases/tag/v5.4.1).
+[Release notes, checksums and engine sources](https://github.com/amcchord/ClassicMac/releases/tag/v5.5.0).
 Windows runs directly. Drag the Mac app to Applications. On Linux, mark the
 AppImage executable; use `--appimage-extract-and-run` if FUSE is unavailable.
 
@@ -50,12 +50,27 @@ ClassicMac is a sister project to **[RetroBoot](https://github.com/amcchord/Retr
 
 ## User Manual & Complete Documentation
 
-See the full **[ClassicMac 5.4 User Manual](docs/manual/README.md)** (13 chapters with architecture diagrams, configuration schemas, and screenshots):
+See the full **[ClassicMac 5.5 User Manual](docs/manual/README.md)** (13 chapters with architecture diagrams, configuration schemas, and screenshots):
 
 - **Getting started & requirements:** [System Requirements](docs/manual/01-system-requirements.md) · [Architecture & How It Works](docs/manual/02-architecture-how-it-works.md) · [Installation & First Run](docs/manual/03-installation-and-first-run.md)
 - **Operating systems & consoles:** [Mac OS Library & Editions](docs/manual/04-mac-os-library-and-editions.md) · [Creating Custom Macs & Manual OS Installs](docs/manual/05-installing-your-own-mac-os.md) · [Everyday Use & Input](docs/manual/06-everyday-use-and-input.md) · [Apple / Bandai Pippin Support](docs/manual/13-apple-bandai-pippin.md)
 - **Devices & I/O:** [Display, 3D Graphics & Sound](docs/manual/07-display-3d-graphics-and-sound.md) · [Media Drawer, Tools CD & Shared Folders](docs/manual/08-media-tools-and-sharing.md) · [Networking & Virtual Printing](docs/manual/09-networking-and-virtual-printing.md)
 - **Hosting & reference:** [Creating & Serving Custom Images](docs/manual/10-creating-and-serving-images.md) · [Checkpoints, Updates & Troubleshooting](docs/manual/11-checkpoints-updates-and-troubleshooting.md) · [Configuration, Bundles & CLI Reference](docs/manual/12-configuration-and-cli-reference.md)
+
+## New in ClassicMac 5.5.0
+
+- **Additional Hard Drives & Physical CD/DVD Drive Passthrough (`#60`, `#61`, macOS, Windows, Linux):** Attach up to **4** extra `.img`/`.dsk`/`.raw`/`.qcow2` hard drive images in **Get Info → Sharing & Storage** while shut down (also displayed in **Media…** and **About This Mac**), and select physical host CD/DVD drives directly in **Media…** (`/dev/rdisk*` on macOS, `\\.\D:` on Windows, `/dev/sr*` / `/dev/cdrom` on Linux).
+- **Windows VirtIO-9p Shared Folders, DirectSound Stability & Get Info Parity (`#57`, `#58`, `#59`, `#62`, `#63`):** Brings **VirtIO-9p folder sharing** (`cat7-9pfs-win32.patch` with `macos_compat=on`) to Windows, fixes DirectSound buffer/underrun/timer-jitter glitches (`classicmac-dsound-stability.patch`, `50 ms` default latency + `timeBeginPeriod(1)`), refactors Windows/Linux **Get Info** into the tabbed Platinum layout matching macOS (including full SLIRP **Port Forwarding** UI), and fixes `PCombo` single-tap dropdown closing.
+- **ATI Radeon 3D Alpha Accuracy, Deferred Readbacks & PowerPC Fast FPU (`#65`, `#66`, `#67`):** Fixes R100 `ALPHA_MASK_ENABLE` / `ALPHA_IN_MAP` cut-out textures (such as *Bugdom* clover/flowers), defers FBO-to-VRAM readbacks until flip/present or guest CPU access, and accelerates PowerPC floating-point / VMX FMA emulation.
+- **Localtime Clock for Classic Mac Guests (`#64`):** Passes `-rtc base=localtime` for Quadra 800, Power Mac G4, and Apple Pippin so classic Mac OS matches your computer's wall-clock timezone.
+
+## Download ClassicMac 5.4.1 (previous)
+
+| System | Download | Requirements |
+| --- | --- | --- |
+| Windows | [Portable EXE](https://github.com/amcchord/ClassicMac/releases/download/v5.4.1/ClassicMac-5.4.1-windows-x64.exe) | Windows 11 x64; unsigned. |
+| macOS | [DMG](https://github.com/amcchord/ClassicMac/releases/download/v5.4.1/ClassicMac-5.4.1.dmg) · [ZIP](https://github.com/amcchord/ClassicMac/releases/download/v5.4.1/ClassicMac-5.4.1.zip) | Apple Silicon, macOS 15+; signed and notarized. |
+| Linux | [AppImage](https://github.com/amcchord/ClassicMac/releases/download/v5.4.1/ClassicMac-5.4.1-linux-x64.AppImage) | x64, glibc 2.39+ and a desktop. |
 
 ## New in ClassicMac 5.4.1
 
@@ -431,7 +446,7 @@ See the [desktop build and platform support guide](desktop/README.md).
   can use an emulated ATI Radeon (R100, PCI "Radeon Mac Edition") that Mac OS
   9's own ATI software drives, so QuickDraw 3D RAVE and OpenGL games render on
   your Mac's GPU. The Library's OS 9 Macs start on it.
-- **Get Info** replaces Settings, with General, Display and Sharing panes;
+- **Get Info** replaces Settings, with General Information, Display, Network, Sharing & Storage, and Printing panes (plus Controls on Pippin) across macOS, Windows, and Linux;
   **About This Mac** in the main window shows the GPU drawing a running Mac's
   3D.
 - **Classic icons by The Iconfactory.** The Power Mac G4, Quadra 800 and
@@ -440,16 +455,16 @@ See the [desktop build and platform support guide](desktop/README.md).
   and lets you add more collections from your own copies.
 
 <p align="center">
-  <img src="docs/screenshots/platinum/guest-window.png" width="720" alt="Mac OS 9.2.2 Mega Deluxe in ClassicMac 5.4.1's Platinum window with the toolbar along the bottom">
+  <img src="docs/screenshots/platinum/guest-window.png" width="720" alt="Mac OS 9.2.2 Mega Deluxe in ClassicMac 5.5.0's Platinum window with the toolbar along the bottom">
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/platinum/main-window.png" width="410" alt="ClassicMac 5.4.1 Home window with Apple Platinum chrome">
-  <img src="docs/screenshots/manual/guest-osx-tiger.png" width="410" alt="Mac OS X 10.4.11 Tiger running inside ClassicMac 5.4.1">
+  <img src="docs/screenshots/platinum/main-window.png" width="410" alt="ClassicMac 5.5.0 Home window with Apple Platinum chrome">
+  <img src="docs/screenshots/manual/guest-osx-tiger.png" width="410" alt="Mac OS X 10.4.11 Tiger running inside ClassicMac 5.5.0">
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/pippin-super-marathon.png" width="410" alt="Super Marathon running on the emulated Apple / Bandai Pippin in ClassicMac 5.4.1">
+  <img src="docs/screenshots/pippin-super-marathon.png" width="410" alt="Super Marathon running on the emulated Apple / Bandai Pippin in ClassicMac 5.5.0">
   <img src="docs/screenshots/manual/pippin-get-info-controls.png" width="410" alt="Pippin Get Info Controls pane for keyboard and game controller mapping">
 </p>
 
@@ -562,7 +577,7 @@ ClassicMac wraps custom QEMU builds (and DingusPPC for Copland on macOS) in a na
 | **Apple / Bandai Pippin** | PowerPC 603 (`-M pippin`, QEMU 11) | Pippin OS & retail/homebrew CDs | Taos `NTSC`/`PAL`/`VGA` video, Screamer audio, `128 KB` Save Flash + NVRAM/PRAM, AppleJack keyboard & gamepad mapping, Archive.org Kinka 1.3 ROM verification |
 | **Power Mac 7500** *(macOS only, experimental)* | PowerPC 601 (DingusPPC) | Copland D11E4 | Dedicated experimental engine for Apple's unfinished Mac OS 8 rewrite |
 
-Everything is bundled into a single self-contained download (`ClassicMac.app` on macOS, portable EXE on Windows, AppImage on Linux): the QEMU system emulators, firmware, guest video drivers, folder-sharing drivers (macOS/Linux), and a guest-additions Tools CD. No Homebrew or separate dependencies to hunt down, and nothing required inside the guest.
+Everything is bundled into a single self-contained download (`ClassicMac.app` on macOS, portable EXE on Windows, AppImage on Linux): the QEMU system emulators, firmware, guest video drivers, folder-sharing drivers (macOS, Linux, and Windows), and a guest-additions Tools CD. No Homebrew or separate dependencies to hunt down, and nothing required inside the guest.
 
 You bring your own Mac OS installation media: every classic Mac OS version is available in the [WinWorld operating system library](https://winworldpc.com/library/operating-systems), and ClassicMac imports the disc image with a couple of clicks. Mac OS 8.5, 8.6, 9.2.1, and the [Mac OS 9.2.2 Universal Install CD](https://macintoshgarden.org/apps/mac-os-922-universal) all boot reliably on the Power Mac — see the note in Getting started.
 
@@ -583,7 +598,7 @@ ClassicMac exists because of years of brilliant work by other engineers. The pat
 - **Native window or optional browser viewing.** Each machine opens in its own native Platinum window by default, with resize, full-screen, input, and removable-media controls. On macOS, turn on **Show the Mac in a web browser** under **Get Info → Display** when a private loopback browser display is more convenient; Fit, Actual Size, Full Screen, modifier-key, and game-mouse controls stay close at hand there.
 - **Enhanced video on the Quadra** (`-M q800,fb=none -device nubus-qfb`): arbitrary resolutions up to 3840x2160, every QuickDraw depth including Thousands (16-bit), gamma correction, and multiple monitors — far beyond what stock QEMU's macfb can do.
 - **Zero guest setup on the Power Mac.** It boots through OpenBIOS firmware, and a custom `qemu_vga.ndrv` is handed to Mac OS over fw_cfg at boot, so live resizing and millions of colors work with nothing installed in the guest.
-- **Host folder sharing on classic Macs (macOS and Linux).** Pick a folder on a Quadra 800 or classic Power Mac G4 and it mounts on the emulated desktop as a read/write disk (classicvirtio + virtio-9p). Resource forks and type/creator codes round-trip via `.rdump`/`.idump` sidecars. (Windows QEMU, OS X, and Copland do not provide 9p sharing.)
+- **Host folder sharing on classic Macs (macOS, Linux, and Windows).** Pick a folder on a Quadra 800, classic Power Mac G4, or Power Mac G5 and it mounts on the emulated desktop as a read/write disk (classicvirtio + virtio-9p). Resource forks and type/creator codes round-trip via `.rdump`/`.idump` sidecars (or `macos_compat=on` on Windows/G5). (`powerMacOSX`, `pippin`, and `powerMac7500` do not provide 9p sharing.)
 - **Writable floppy images on the Quadra.** Attach a raw `.img`, `.dsk`, `.ima`, or `.raw` image in Media settings before startup and it appears as a writable classic Mac disk.
 - **Clean, working sound.** The Quadra's Apple Sound Chip is patched to feed silence when idle (no more idle buzz), and the Power Mac gets the screamer (AWACS) device with a screamer-aware OpenBIOS.
 - **Self-contained `.classic` machine documents.** Each VM is a single Finder package holding its config, disk, and PRAM. Keep it anywhere, double-click to boot, move it between Macs.

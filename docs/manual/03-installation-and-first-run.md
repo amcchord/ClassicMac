@@ -8,13 +8,13 @@ ClassicMac installs as a single self-contained bundle or executable on **macOS**
 
 ### macOS (Apple Silicon, macOS 15+)
 
-1. Download **`ClassicMac-5.4.1.dmg`** (or `ClassicMac-5.4.1.zip`) from the [ClassicMac Releases](https://github.com/amcchord/ClassicMac/releases/latest) page.
+1. Download **`ClassicMac-5.5.0.dmg`** (or `ClassicMac-5.5.0.zip`) from the [ClassicMac Releases](https://github.com/amcchord/ClassicMac/releases/latest) page.
 2. Open the disk image and drag **ClassicMac.app** into your **Applications** folder.
 3. Launch **ClassicMac**. Official releases are **Developer ID signed, notarized, and stapled**, so Gatekeeper verifies the app offline without warnings.
 
 ### Windows (Windows 11 x64)
 
-1. Download **`ClassicMac-5.4.1-windows-x64.exe`**.
+1. Download **`ClassicMac-5.5.0-windows-x64.exe`**.
 2. Double-click the executable to launch ClassicMac directly—no separate installer or system-wide setup is required.
    - The portable executable caches its extracted runtime inside `%LOCALAPPDATA%` and waits for the native Qt6 app to exit.
    - To inspect or replace dynamic libraries (such as Qt6 or OpenSSL DLLs), pass `--extract="C:\path\to\folder"` from a terminal and run `classicmac.exe` from that directory.
@@ -22,15 +22,15 @@ ClassicMac installs as a single self-contained bundle or executable on **macOS**
 
 ### Linux (x86-64, `glibc 2.39+`)
 
-1. Download **`ClassicMac-5.4.1-linux-x64.AppImage`**.
+1. Download **`ClassicMac-5.5.0-linux-x64.AppImage`**.
 2. Mark the AppImage executable and launch it:
 
 ```bash
-chmod +x ClassicMac-5.4.1-linux-x64.AppImage
-./ClassicMac-5.4.1-linux-x64.AppImage
+chmod +x ClassicMac-5.5.0-linux-x64.AppImage
+./ClassicMac-5.5.0-linux-x64.AppImage
 ```
 
-- If FUSE is unavailable on your distribution or container, run `./ClassicMac-5.4.1-linux-x64.AppImage --appimage-extract-and-run` (or `--appimage-extract` and run `squashfs-root/AppRun`).
+- If FUSE is unavailable on your distribution or container, run `./ClassicMac-5.5.0-linux-x64.AppImage --appimage-extract-and-run` (or `--appimage-extract` and run `squashfs-root/AppRun`).
 
 ### Building from Source
 
@@ -121,9 +121,9 @@ Once at least one Mac exists in your Library, ClassicMac opens the Platinum **Ho
 - **Status & Title**: Shows the Mac's name on the left and its state on the right (`Shut down`, `Running now`, `Paused`, or `Stopped at an assertion`).
 - **About This Mac**: Summarizes **Model**, **Mac OS**, **Memory**, **Hard disk**, **Screen**, **Graphics** (on Power Mac G4, including the live host GPU renderer string when ATI 3D is active), **Sharing**, and **Printing**.
 - **Action stack** (to the right of About This Mac):
-  - **Get Info…** (`⌘I`): Opens General Information, Display, Sharing, and Printing settings.
+  - **Get Info…** (`⌘I` / `Ctrl+I`): Opens **General Information**, **Display**, **Network**, **Sharing & Storage**, and **Printing** settings (plus **Controls** on Apple Pippin) across macOS, Windows, and Linux.
   - **Checkpoints…**: Opens the instant copy-on-write snapshot manager.
-  - **Media…** (`⇧⌘E`): Attaches or ejects CDs, Quadra floppies, ClassicMac Tools, and shared folders.
+  - **Media…** (`⇧⌘E`): Attaches or ejects CDs, physical CD/DVD drives, Quadra floppies, and ClassicMac Tools, and inspects attached additional hard drives.
   - **Show in Finder** (or folder reveal): Highlights the `.classic` bundle on disk.
 - **Lifecycle buttons** (bottom right):
   - When shut down: **Start Up** (`⌘R`).
@@ -164,7 +164,7 @@ ClassicMac separates **application index/cache data** from your **`.classic` mac
 1. **Shut down cleanly first**: Always shut down the guest Mac inside ClassicMac before copying, zipping, or moving its `.classic` folder so `.session-state.json` is clean and all disk/PRAM/NVRAM writes are flushed.
 2. **Keep the whole `.classic` directory intact**: Copy the entire `.classic` folder (`config.json`, `disk.img`, `pram.img` or `nvram.img`, `copland-rtc.bin` for Copland, and `Checkpoints/`).
 3. **Preserve sparseness when copying**: On macOS Finder (`APFS`) or Linux (`cp --sparse=always` / `tar -S`), copying preserves sparse holes; if you move a bundle to an external non-sparse drive (such as exFAT), `disk.img` will expand to its full logical size (e.g., 32 GB).
-4. **Open on another machine or OS**: `.classic` bundles created on macOS, Windows, and Linux use the same `config.json` and raw `disk.img` format (with automatic `depth` normalization between `24` and `32` and automatic sanitization of unsupported host features such as Windows folder sharing or Copland). Double-click the `.classic` package on macOS or choose **Open Mac…** on any desktop platform to register it in your Library.
+4. **Open on another machine or OS**: `.classic` bundles created on macOS, Windows, and Linux use the same `config.json` and raw `disk.img` format (with automatic `depth` normalization between `24` and `32`, cross-platform Virtio 9p folder sharing, and automatic sanitization of macOS-only features such as Copland). Double-click the `.classic` package on macOS or choose **Open Mac…** on any desktop platform to register it in your Library.
 
 ---
 

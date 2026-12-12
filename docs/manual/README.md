@@ -1,6 +1,6 @@
-# ClassicMac 5.4 User Manual
+# ClassicMac 5.5 User Manual
 
-Welcome to the complete **ClassicMac User Manual** for **ClassicMac 5.4**. ClassicMac runs genuine 68k Macintosh (Quadra 800), PowerPC Macintosh (Power Mac G3 / G4 with optional ATI 3D OpenGL acceleration and Copland D11E4), Apple / Bandai Pippin consoles (`-M pippin`), and PowerPC Mac OS X on **Power Mac G4** (`10.2–10.4.11`) and **Power Mac G5** (`PowerMac7,3`, `970FX`, `10.3–10.4.11`) inside a classic Apple Platinum interface across **macOS**, **Windows**, **Linux**, and **iPadOS (beta)**.
+Welcome to the complete **ClassicMac User Manual** for **ClassicMac 5.5**. ClassicMac runs genuine 68k Macintosh (Quadra 800), PowerPC Macintosh (Power Mac G3 / G4 with optional ATI 3D OpenGL acceleration and Copland D11E4), Apple / Bandai Pippin consoles (`-M pippin`), and PowerPC Mac OS X on **Power Mac G4** (`10.2–10.4.11`) and **Power Mac G5** (`PowerMac7,3`, `970FX`, `10.3–10.4.11`) inside a classic Apple Platinum interface across **macOS**, **Windows**, **Linux**, and **iPadOS (beta)**.
 
 <p align="center">
   <img src="../screenshots/manual/main-home-410.png" width="400" alt="ClassicMac 4.10.0 Platinum Home window showing installed classic Macs and screen preview">
@@ -31,7 +31,7 @@ flowchart LR
 | Build a blank VM and install classic Mac OS or OS X from your own CDs/floppies | [5. Creating Custom Macs & Manual OS Installation](05-installing-your-own-mac-os.md) |
 | Master keyboard shortcuts, mouse/tablet tracking, and Paste Text | [6. Everyday Use, Controls & Input](06-everyday-use-and-input.md) |
 | Enable ATI Rage 128 / Radeon 3D OpenGL, Browser Display, and Screamer audio | [7. Display, 3D Graphics, Browser Display & Sound](07-display-3d-graphics-and-sound.md) |
-| Hot-swap CDs/floppies, use ClassicMac Tools, and share files cleanly with FAT | [8. Media Drawer, ClassicMac Tools CD & Shared Folders](08-media-tools-and-sharing.md) |
+| Hot-swap CDs/floppies/physical drives, extra disks, Tools, and Shared Folders | [8. Media Drawer, ClassicMac Tools CD & Shared Folders](08-media-tools-and-sharing.md) |
 | Connect to TCP/IP networks and print straight to PDF or host printers | [9. Networking & Virtual Printing](09-networking-and-virtual-printing.md) |
 | Package sparse `.tar.gz` templates and host your own HTTPS catalog | [10. Creating, Packaging & Serving Custom Images](10-creating-and-serving-images.md) |
 | Snapshot with Checkpoints, recover crashes, verify updates, and troubleshoot | [11. Checkpoints, Updates & Troubleshooting](11-checkpoints-updates-and-troubleshooting.md) |
@@ -47,7 +47,7 @@ flowchart LR
 5. [Creating Custom Macs & Manual OS Installation](05-installing-your-own-mac-os.md) — Using the New Mac dialog, importing `.img`/`.qcow2`/`.dsk` disks, Drive Setup & Disk Utility formatting, full install walkthroughs (System 7 / 8.1, OS 9, Tiger, Copland D11E4), and safely archiving or deleting bundles.
 6. [Everyday Use, Controls & Input](06-everyday-use-and-input.md) — Boot/Shut Down/Force Quit lifecycle, ScreenPreview, ADB Tablet vs. legacy relative mouse, right-click & host Command/Alt swapping, and UTF-8-to-US-ADB `Paste Text`.
 7. [Display, 3D Graphics, Browser Display & Sound](07-display-3d-graphics-and-sound.md) — Resolutions, color depth, enhanced framebuffer, ATI Rage 128 Pro and Radeon 7500/9200 OpenGL 3D passthrough, Browser Display (`127.0.0.1` token-authenticated noVNC), and ASC / Screamer / ES1370 audio.
-8. [Media Drawer, ClassicMac Tools CD & Shared Folders](08-media-tools-and-sharing.md) — Live QMP/HMP optical & floppy hot-swap, every utility on `ClassicMac Tools.iso`, QEMU Virtio 9p shared folders, and preserving Mac HFS resource forks with `.sit`/`.hqx`/`.img`.
+8. [Media Drawer, ClassicMac Tools CD & Shared Folders](08-media-tools-and-sharing.md) — Live QMP/HMP optical, physical CD/DVD drive, & floppy hot-swap, up to 4 additional hard drives (`extraDiskPaths`), every utility on `ClassicMac Tools.iso`, cross-platform QEMU Virtio 9p shared folders (macOS/Linux/Windows), and preserving Mac HFS resource forks with `.sit`/`.hqx`/`.img`.
 9. [Networking & Virtual Printing](09-networking-and-virtual-printing.md) — QEMU SLIRP networking (`10.0.2.15`, gateway `.2`, DNS `.3`, virtual print host `.4`), offline Mac OS 9 Desktop Printer provisioning (`hdiutil` + `PAPA`/`alis`), and LPD (515) / IPP (631) / JetDirect (9100) printing to **Printed PDFs** or real host printers.
 10. [Creating, Packaging & Serving Custom Images](10-creating-and-serving-images.md) — Preparing clean templates with `prepare-os9-template.py`, creating GNU sparse 1.0 PAX `.tar.gz` archives with `package-machine-template.py`, `catalog-v2.json` schema, and CDN/HTTP server requirements.
 11. [Checkpoints, Updates & Troubleshooting](11-checkpoints-updates-and-troubleshooting.md) — Copy-on-write APFS `clonefile` / Linux `FICLONE` checkpoints, `Fresh install` & crash recovery backups, Developer ID signed self-updates, and symptom-by-symptom diagnostics.

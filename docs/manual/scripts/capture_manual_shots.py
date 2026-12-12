@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture fresh ClassicMac 4.10.0 screenshots in an isolated synthetic home.
+"""Capture fresh ClassicMac 5.5.0 screenshots in an isolated synthetic home.
 
 This script never touches the user's real ~/Documents/ClassicMac, Application
 Support library, preferences, or clipboard. All tours run with HOME and
@@ -58,7 +58,7 @@ def download_if_needed(url: str, dest: Path) -> Path:
         return dest
     tmp = dest.with_suffix(dest.suffix + ".part")
     print(f"Downloading {url} -> {dest.name}...")
-    req = urllib.request.Request(url, headers={"User-Agent": "ClassicMac-Manual-Capturer/4.10.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "ClassicMac-Manual-Capturer/5.5.0"})
     with urllib.request.urlopen(req, timeout=120) as resp, tmp.open("wb") as out:
         total = int(resp.headers.get("Content-Length") or 0)
         done = 0
@@ -116,12 +116,16 @@ def prepare_synth_home(source_os9: Path, include_tiger: bool = True) -> dict[str
     if not source_os9.exists():
         raise FileNotFoundError(f"Source OS 9 bundle not found: {source_os9}")
     subprocess.run(["cp", "-c", "-R", str(source_os9), str(os9_dst)], check=True)
+    extra_disk = docs_dir / "Games & Scratch.img"
+    with open(extra_disk, "wb") as fh:
+        fh.truncate(1024 * 1024 * 1024)
     os9_cfg = json.loads((os9_dst / "config.json").read_text(encoding="utf-8"))
     os9_cfg.update(
         {
             "id": "11111111-1111-4111-8111-000000000009",
             "name": "Mac OS 9.2.2 Mega Deluxe",
             "sharedFolderPath": str(shared_dir),
+            "extraDiskPaths": [str(extra_disk)],
             "printingEnabled": True,
             "printerName": "pdf",
             "graphicsCard": "atiRadeon",
@@ -419,6 +423,7 @@ def main() -> int:
         os9_cfg = json.loads(os9_cfg_path.read_text(encoding="utf-8"))
         os9_cfg["printingEnabled"] = False
         os9_cfg.pop("sharedFolderPath", None)
+        os9_cfg.pop("extraDiskPaths", None)
         os9_cfg.pop("printerName", None)
         write_json(os9_cfg_path, os9_cfg)
         ss_path = os9_bundle / ".session-state.json"
@@ -433,7 +438,7 @@ def main() -> int:
             "stop",
             raw_dir / "t4-os9-live",
             extra_env={
-                "CLASSICMAC_UI_PASTE_SAMPLE": "Hello from ClassicMac 4.10.0!\nPaste Text types safely via the US keyboard layout (café, 1999)."
+                "CLASSICMAC_UI_PASTE_SAMPLE": "Hello from ClassicMac 5.5.0!\nPaste Text types safely via the US keyboard layout (café, 1999)."
             },
             timeout=240,
         )

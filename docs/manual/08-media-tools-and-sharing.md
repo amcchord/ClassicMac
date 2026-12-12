@@ -1,6 +1,6 @@
 # 8. Media Drawer, ClassicMac Tools CD & Shared Folders
 
-Moving software, games, and documents into and out of a classic Mac works through three complementary systems in ClassicMac: the **Media** window (for optical discs and floppy images), the bundled **ClassicMac Tools** disc (`ClassicMacTools.iso`), and **Shared Folders** (for live folder sharing between your host computer and the guest desktop).
+Moving software, games, and documents into and out of a classic Mac works through four complementary systems in ClassicMac: the **Media** window (for optical disc images, physical CD/DVD drives, and floppy images), **Additional Hard Drives** (up to 4 extra `.img`/`.qcow2` drives in **Get Info → Sharing & Storage**), the bundled **ClassicMac Tools** disc (`ClassicMacTools.iso`), and **Shared Folders** (for live folder sharing between your host computer and the guest desktop across macOS, Linux, and Windows).
 
 ---
 
@@ -11,7 +11,7 @@ You can open a machine's **Media** window from:
 - **Machine → Media…** in the ClassicMac menu bar (or **Mac → Media…** in the native guest menu)
 - The **Media…** button on the guest window toolbar or in Browser Display
 
-Accepted image formats are **uncompressed raw** images: `.iso`, `.toast`, `.cdr`, `.img`, and `.raw` for CDs, and writable `.img`, `.dsk`, `.ima`, or `.raw` files for floppies. ClassicMac keeps a list of up to **12 recent images** (`ClassicMac.RecentMedia.v1`), marking missing files with **Locate…**.
+Accepted image formats are **uncompressed raw** images: `.iso`, `.toast`, `.cdr`, `.img`, and `.raw` for CDs (plus `.bin`/`.cue` on Apple Pippin), and writable `.img`, `.dsk`, `.ima`, or `.raw` files for floppies. You can also attach a **physical host CD/DVD drive** directly via the **Use Physical Drive** / **Physical CD/DVD Drive** selector in **Media…** (`/dev/rdisk*` on macOS, `\\.\D:` on Windows, `/dev/sr*` or `/dev/cdrom` on Linux). ClassicMac keeps a list of up to **12 recent images** (`ClassicMac.RecentMedia.v1`), marking missing files with **Locate…**.
 
 <p align="center">
   <img src="../screenshots/manual/media-quadra.png" width="400" alt="Media window for a Quadra 800 showing CD, ClassicMac Tools, Floppy Disk, and three startup choices">
@@ -24,7 +24,7 @@ Because real New World Power Macs dropped the floppy drive, Mac OS 9 handles IDE
 
 | Feature | Quadra 800 | Power Mac G4 (Mac OS 8.5–9.2.2) | Power Mac G4 (Mac OS X) | Apple / Bandai Pippin |
 | :--- | :--- | :--- | :--- | :--- |
-| **User CD-ROM (`cd0`)** | SCSI CD-ROM (`scsi-cd,scsi-id=3`) | IDE CD-ROM (`if=ide,index=3` on disk boot; `index=2` on CD boot; Virtio-mirrored on G3 legacy profile) | IDE CD-ROM (`if=ide,index=2`) | MESH SCSI `scsi-cd` (`SONY CDU-8003A 1.9a`, ID `3`); auto-converts `.bin`/`.cue` -> `.iso` ([Ch. 13](13-apple-bandai-pippin.md)) |
+| **User CD-ROM (`cd0`)** | SCSI CD-ROM (`scsi-cd,scsi-id=3`, image or physical drive) | IDE CD-ROM (`if=ide,index=3` on disk boot; `index=2` on CD boot; Virtio-mirrored on G3 legacy profile; image or physical drive) | IDE CD-ROM (`if=ide,index=2`, image or physical drive) | MESH SCSI `scsi-cd` (`SONY CDU-8003A 1.9a`, ID `3`); auto-converts `.bin`/`.cue` -> `.iso` ([Ch. 13](13-apple-bandai-pippin.md)) |
 | **ClassicMac Tools (`tools0`)** | Dedicated second SCSI CD-ROM (`scsi-id=4`) | Read-only Virtio block disk (`virtio-blk-pci`, node `classicmac-tools`) via `ndrvloader` (IDE `tools0` tray kept empty) | Not available | Not available |
 | **Floppy Drive (`fd0`)** | Removable writable Virtio floppy (`nubus-virtio-mmio` + `virtio-blk-device,removable=on`) | Not available (New World Power Macs have no floppy controller) | Not available | Not available |
 | **Startup Options** | **Hard disk**, **CD**, or **Floppy** (written to Quadra PRAM `DefStartRec` bytes `0x78..0x7B`) | **Hard disk** or **CD** | **Hard disk** or **CD** | Always boots from ROM / CD (`bootFromCD` toggled automatically when inserting/ejecting) |
@@ -40,11 +40,25 @@ Because real New World Power Macs dropped the floppy drive, Mac OS 9 handles IDE
 
 When any QEMU-backed machine (**Quadra 800**, **Power Mac G4**, **Mac OS X**, **Power Mac G5**, or **Apple Pippin**) is running and not paused, the **Media** window communicates directly with QEMU over QMP (`query-block`, `blockdev-open-tray`, `eject`, `blockdev-change-medium`) and watches `DEVICE_TRAY_MOVED` tray notifications:
 
-- **Clean Eject & Mount Flow (Mac OS 8/9 & Mac OS X):** Inserting an ISO into an empty or open optical tray (`cd0`) mounts it immediately inside Mac OS 9 and Mac OS X Finder without rebooting. When Mac OS has a disc mounted, the guest locks the ATAPI/SCSI tray (`locked: true`); ejecting the disc from the guest desktop (drag to Trash, **`⌘Y`** in Mac OS 9, or **`⌘E`** / **`⏏`** in Mac OS X) unlocks and opens the virtual tray so you can click **Eject** or **Replace…** cleanly.
+- **Clean Eject & Mount Flow (Mac OS 8/9 & Mac OS X):** Inserting an ISO (or selecting a detected physical CD/DVD drive) into an empty or open optical tray (`cd0`) mounts it immediately inside Mac OS 9 and Mac OS X Finder without rebooting. When Mac OS has a disc mounted, the guest locks the ATAPI/SCSI tray (`locked: true`); ejecting the disc from the guest desktop (drag to Trash, **`⌘Y`** in Mac OS 9, or **`⌘E`** / **`⏏`** in Mac OS X) unlocks and opens the virtual tray so you can click **Eject** or **Replace…** cleanly.
 - **Polite Lock Check & Force Eject / Replace:** If you click **Eject** or **Replace…** while Mac OS still holds the tray locked, ClassicMac first sends a polite `blockdev-open-tray(force: false)` request. If the guest keeps the disc mounted, ClassicMac warns you and offers **Force Eject** or **Force Replace** rather than yanking a mounted volume silently.
 - **Power Mac G4 ClassicMac Tools & G3 Virtio Profile:** On Power Mac G4, `ClassicMac Tools` is attached as a read-only Virtio volume (`classicmac-tools`), so toggling **ClassicMac Tools** saves for the next startup (showing both the currently attached disc and **Next startup:**). On legacy Mac OS 8.5/8.6 Virtio-only boots started with no IDE `cd0`, CD changes also save for the next startup.
 - **Safe Writable Floppy Eject (Quadra 800):** You cannot replace a mounted floppy directly—**Choose… / Replace…** stays disabled until you click **Eject**. Clicking **Eject** sends `blockdev-open-tray(force: false)` and polls `query-block` every `250 ms` for up to **12 seconds** while waiting for the `classicvirtio` guest driver to flush buffered writes and release the volume. ClassicMac **never** force-ejects a busy floppy; if Mac OS is still writing to it, eject the floppy icon from the guest Finder desktop (drag to Trash or `Command-Y`) first.
 - **Paused Guard:** Live media changes are blocked while a machine is paused so the guest can complete pending disk flushes safely.
+
+---
+
+## Additional Hard Drives (`extraDiskPaths`)
+
+In addition to your Mac's primary startup `disk.img`, you can attach up to **4 extra hard drive images** (`.img`, `.dsk`, `.raw`, or `.qcow2`) on **Quadra 800**, **Power Mac G4**, **Power Mac G4 — Mac OS X**, and **Power Mac G5** (unavailable on Apple Pippin and Copland D11E4):
+
+- **Where to configure:** While the Mac is shut down, open **Get Info… → Sharing & Storage** and click **Add Disk Image…** (or **Remove** beside an attached drive). Attached extra drives are also displayed cleanly inside **Media…** and counted in **About This Mac**.
+- **Supported formats:** ClassicMac detects `.qcow2` automatically (`format=qcow2`) and attaches all other extensions as `format=raw`, rejecting duplicates, empty/control-character paths, and collisions with the primary startup disk.
+- **Device attachment:** Extra drives attach on non-colliding controller slots alongside your startup disk:
+  - **Quadra 800:** `scsi-id` `1`, `2`, `5`, `6` (`0` = boot disk, `3` = CD, `4` = Tools).
+  - **Power Mac G4:** IDE `index=1` + `virtio-blk-pci` (`addr=0x15..0x17`) in standard mode, or `virtio-blk-pci` (`addr=0x15..0x18`) in legacy `useVirtioDisk` mode.
+  - **Power Mac G4 — Mac OS X:** IDE `index=1` & `index=3` plus `usb-storage` on `osx-usb.0` (`osx-hub`) for drives 3 and 4.
+  - **Power Mac G5:** K2 SATA (`bus=sata.1`), K2 ATA (`ide.2,unit=1`), and `usb-storage` on `usb-bus.2` for drives 3 and 4.
 
 ---
 
@@ -79,15 +93,15 @@ Every item included on `ClassicMacTools.iso` (`guestcd/manifest.tsv` and `script
 
 ## Host-Guest Shared Folders (`sharedFolderPath`)
 
-To transfer files smoothly between your modern computer and your classic Mac without creating disk images every time, enable a **Shared Folder** in **Get Info → Sharing** (while the Mac is shut down).
+To transfer files smoothly between your modern computer and your classic Mac without creating disk images every time, enable a **Shared Folder** in **Get Info → Sharing & Storage** (while the Mac is shut down).
 
 <p align="center">
-  <img src="../screenshots/manual/get-info-sharing.png" width="540" alt="Get Info Sharing pane showing Shared Mac Files configured as the guest desktop volume">
+  <img src="../screenshots/manual/get-info-sharing.png" width="540" alt="Get Info Sharing & Storage pane showing Shared Mac Files and Additional Hard Drives">
 </p>
 
 ### Setting Up & Platform Support
 
-- **Where it works:** Supported on **Quadra 800**, **Power Mac G4**, and **Power Mac G5** (PCI-X `virtio-9p-pci` with `macos_compat=on`, for use with the `osx9p` guest extension inside Mac OS X) on **macOS** and **Linux** hosts. Unavailable for **Power Mac G4 — Mac OS X** (use HTTP/FTP/SMB or CD images instead), **Apple / Bandai Pippin** (boots optical discs with 128 KB Save Flash), **Copland D11E4**, and **Windows** hosts (where Virtio 9p host sharing is disabled in `native/src/machine.cpp`).
+- **Where it works:** Supported on **Quadra 800**, **Power Mac G4**, and **Power Mac G5** (PCI-X `virtio-9p-pci` with `macos_compat=on`, for use with the `osx9p` guest extension inside Mac OS X) across **macOS**, **Linux**, and **Windows** (`virtio/cat7-9pfs-win32.patch` with `macos_compat=on` SFM character mapping and `.finf`/`.rsrc` sidecars on Windows). Unavailable for **Power Mac G4 — Mac OS X** (use HTTP/FTP/SMB or CD images instead), **Apple / Bandai Pippin** (boots optical discs with 128 KB Save Flash), and **Copland D11E4**.
 - **Default state:** Off by default (`sharedFolderPath: nil`) until you click **Choose Folder…** and select a folder (such as `~/Documents/ClassicMac/Shared Mac Files` or any folder you create). Click **Stop Sharing** to detach it.
 - **How it works:** ClassicMac passes `-fsdev local,id=share0,security_model=none,path=...` through **Virtio 9p** (`virtio-9p-pci` + `ndrvloader` on Power Mac; `virtio-9p-device` + `nubus-virtio-mmio` + `declrom` on Quadra 800). On boot, the folder appears directly on your classic Mac's desktop as a shared volume.
 - **Volume naming rules (`sharedVolumeName`):** Classic Mac HFS volume names cannot contain colons (`:`) or exceed **27 characters**. ClassicMac automatically replaces `:` (and `,` on macOS) with `-` and truncates the folder name to 27 characters (falling back to `Shared` / `Shared Files`).
@@ -96,7 +110,7 @@ To transfer files smoothly between your modern computer and your classic Mac wit
 
 ### Preserving Classic Mac Resource Forks & Filenames
 
-Classic Mac applications and fonts store essential code, icons, and metadata in a **resource fork** alongside the **data fork**, plus 4-byte Finder **Type** and **Creator** codes. Even though ClassicMac's `classicvirtio` 9p driver preserves directory timestamps, Finder flags, and basic files cleanly on macOS and Linux, transferring loose unzipped Mac applications across modern host tools, browsers, or Windows/FAT USB sticks will often strip resource forks and Type/Creator codes—turning an application into an unlaunchable blank document icon.
+Classic Mac applications and fonts store essential code, icons, and metadata in a **resource fork** alongside the **data fork**, plus 4-byte Finder **Type** and **Creator** codes. Even though ClassicMac's `classicvirtio` 9p driver preserves directory timestamps, Finder flags, and basic files cleanly on macOS, Linux, and Windows, transferring loose unzipped Mac applications across modern host tools, browsers, or Windows/FAT USB sticks will often strip resource forks and Type/Creator codes—turning an application into an unlaunchable blank document icon.
 
 Follow this workflow for reliable file exchange:
 

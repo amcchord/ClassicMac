@@ -340,6 +340,10 @@ struct MachinePanel: View {
             let bytes = (try? vm.diskImageURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
             return ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .memory)
         }
+        let extraCount = vm.effectiveExtraDiskPaths.count
+        if extraCount > 0 {
+            return "\(vm.diskSizeGB) GB (+\(extraCount) extra)"
+        }
         return "\(vm.diskSizeGB) GB"
     }
 

@@ -10,13 +10,13 @@ This chapter is the complete technical reference for `.classic` bundle files, ev
 flowchart TD
     CFG["config.json + Host OS Capabilities"] --> SAN["Sanitize & Clamp (VMConfig.swift / machine.cpp)"]
     SAN --> FAM{"machineFamily"}
-    FAM -- "quadra800" --> Q800["qemu-system-m68k -M q800 + Quadra800.rom + pram.img + nubus-virtio-mmio / qfb"]
-    FAM -- "powerMacG4" --> PMAC["qemu-system-ppc -M mac99,via=cuda + OpenBIOS + VGA or ati-vga + ndrvloader"]
+    FAM -- "quadra800" --> Q800["qemu-system-m68k -M q800 + Quadra800.rom + pram.img + rtc localtime"]
+    FAM -- "powerMacG4" --> PMAC["qemu-system-ppc -M mac99,via=cuda + OpenBIOS + ati-vga + rtc localtime"]
     FAM -- "powerMacOSX" --> OSX["qemu-system-ppc -M mac99,via=pmu + openbios-ppc-osx + 16 KiB nvram.img RTC"]
     FAM -- "powerMacG5" --> G5["qemu-system-ppc64 -M mac99,via=pmu -cpu 970fx + openbios-ppc64-g5 + K2 SATA/ATA-100"]
-    FAM -- "pippin" --> PIP["qemu-system-ppc -M pippin + Kinka ROM + Taos Video + 128 KiB Save Flash"]
+    FAM -- "pippin" --> PIP["qemu-system-ppc -M pippin + Kinka ROM + Taos Video + 128 KiB Save Flash + rtc localtime"]
     FAM -- "powerMac7500" --> COP["dingusppc -m pm7500 + bootrom.bin + nvram.bin (macOS only)"]
-    Q800 --> IO["Attach Media (cd0/tools0/fd0), 9P Share, SLIRP + Print guestfwd (10.0.2.4)"]
+    Q800 --> IO["Attach Media (cd0/tools0/fd0/extraDiskPaths), 9P Share, SLIRP + Print guestfwd"]
     PMAC --> IO
     OSX --> IO
     G5 --> IO
@@ -68,13 +68,14 @@ Every virtual machine stores its settings in `<Machine>.classic/config.json`. Al
 
 | JSON Key | Type | Default | Valid Values / Bounds (`sanitize` / `validate`) | Restart / Platform Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| `cdImagePath` | String? | `null` | Absolute path to `.iso`, `.img`, `.toast`, or `.cdr` image (`null` on `powerMac7500`). | Can also be hot-swapped while running via **Media** (`cd0`). |
+| `cdImagePath` | String? | `null` | Absolute path to `.iso`, `.img`, `.toast`, `.cdr` image (`null` on `powerMac7500`), or a host optical drive device path (`/dev/rdisk*` on macOS, `\\.\D:` on Windows, `/dev/sr*` / `/dev/cdrom` on Linux). | Can also be hot-swapped while running via **Media** (`cd0`). |
 | `bootFromCD` | Bool | `true` (`init`) / `false` (decode) | `true` boots from `cdImagePath` (`-boot d` or Virtio compatibility mirror). | Automatically cleared to `false` after clean CD exit if `disk.img` has a blessed System Folder. |
+| `extraDiskPaths` | Array? | `null` | Array of up to `4` unique absolute paths to extra hard drive images (`.img`, `.dsk`, `.raw`, or `.qcow2`; no empty/control-char strings or collision with `diskImageName`). Disallowed on `pippin` and `powerMac7500`. | Configured in **Get Info → Sharing & Storage** while shut down; attaches `.qcow2` as `format=qcow2` and others as `format=raw`. |
 | `floppyImagePath` | String? | `null` | Absolute path to writable raw floppy image. Forced `null` outside `quadra800`. | Can be hot-swapped while running via **Media** (`fd0`) on Quadra. |
 | `bootFromFloppy` | Bool | `false` | `true` writes `00 00 0c a0` to Quadra PRAM `0x78..0x7B`. Forced `false` if not `quadra800`, if `floppyImagePath` is empty, or if `bootFromCD` is `true`. | Must stop VM to change boot preference. |
 | `toolsCDInserted` | Bool | `true` (`powerMacG4`), `false` (others) | `true` attaches `ClassicMacTools.iso` (`virtio-blk-pci` on Power Mac, SCSI ID 4 on Quadra). Forced `false` on `powerMacOSX`, `powerMacG5`, and `powerMac7500`. | Can also be toggled while running via **Media** (`tools0`). |
 | `toolsDeliveryVersion` | Int | `1` | Internal migration version (`1`). Moves legacy 1.8.0 Power Mac VMs to Virtio Tools once, then preserves explicit user choice. | Persisted automatically on save. |
-| `sharedFolderPath` | String? | `null` | Absolute path to host directory (`quadra800`, `powerMacG4`, and PCI-X `virtio-9p-pci` `macos_compat=on` on `powerMacG5` for `osx9p`, macOS/Linux only; `null` on `powerMacOSX`, `powerMac7500`, and Windows). | Inactive while `bootFromCD` is `true`. Derived guest volume name strips `:` / `,` and caps at 27 chars. |
+| `sharedFolderPath` | String? | `null` | Absolute path to host directory (`quadra800`, `powerMacG4`, and PCI-X `virtio-9p-pci` `macos_compat=on` on `powerMacG5` for `osx9p`, across macOS, Linux, and Windows; `null` on `powerMacOSX`, `pippin`, and `powerMac7500`). | Inactive while `bootFromCD` is `true`. Derived guest volume name strips `:` / `,` and caps at 27 chars. |
 | `sharedVolumeName` | String? | `"Shared Files"` (Qt) / folder basename (macOS) | Optional explicit mount-tag override read by `native/src/machine.cpp` (`<= 27` chars, no `:` or control chars). | On macOS, `VMConfig.sharedVolumeName` is computed dynamically from `sharedFolderPath`. |
 
 ### Networking, Sound, Printing & Input
@@ -198,7 +199,7 @@ Used with an isolated `HOME` and `CFFIXED_USER_HOME` (see `docs/manual/scripts/c
 
 ## Command-Line Game Launching and Frontend Reference
 
-ClassicMac (`ClassicMac.app/Contents/MacOS/ClassicMac` on macOS, `ClassicMac-5.4.1-windows-x64.exe` / `classicmac.exe` on Windows, and `ClassicMac-5.4.1-linux-x64.AppImage` on Linux) supports unified direct-launch and fullscreen command-line options across all desktop platforms for **LaunchBox / Big Box**, **ES-DE**, **Playnite**, **Pegasus**, and shell scripts.
+ClassicMac (`ClassicMac.app/Contents/MacOS/ClassicMac` on macOS, `ClassicMac-5.5.0-windows-x64.exe` / `classicmac.exe` on Windows, and `ClassicMac-5.5.0-linux-x64.AppImage` on Linux) supports unified direct-launch and fullscreen command-line options across all desktop platforms for **LaunchBox / Big Box**, **ES-DE**, **Playnite**, **Pegasus**, and shell scripts.
 
 ### Informational & Direct-Launch CLI Flags
 
@@ -218,7 +219,7 @@ ClassicMac (`ClassicMac.app/Contents/MacOS/ClassicMac` on macOS, `ClassicMac-5.4
 | `--rom` | `<path>` | macOS, Windows, Linux | Session-only 4 MiB Pippin Kinka ROM override (`pippin` only). |
 | `--video-out` | `ntsc \| pal \| vga` | macOS, Windows, Linux | Session-only Pippin video timing override (`640×480` or `640×512`). |
 | `--ram` | `<MB>` | macOS, Windows, Linux | Session-only RAM override in MB (clamped to family bounds). |
-| `--shared-folder` | `<dir>` | macOS, Linux | Session-only host shared folder path (`quadra800`, `powerMacG4`, `powerMacG5`). |
+| `--shared-folder` | `<dir>` | macOS, Linux, Windows | Session-only host shared folder path (`quadra800`, `powerMacG4`, `powerMacG5`). |
 | `--scale` | `sharp \| 1x \| 2x \| fit` | macOS, Windows, Linux | Session-only guest display scaling override (does not overwrite saved `UserDefaults` / `view.ini`). |
 | `--keep-open` | — | macOS, Windows, Linux | Keep ClassicMac open and show the Home window after the launched VM exits. |
 | `--force-exit` | — | macOS, Windows, Linux | Force-stop QEMU immediately when closing or quitting in direct-launch mode. |
@@ -235,11 +236,11 @@ ClassicMac (`ClassicMac.app/Contents/MacOS/ClassicMac` on macOS, `ClassicMac-5.4
 ### LaunchBox Setup Examples (Pippin & PowerPC Mac)
 
 1. **Apple / Bandai Pippin (LaunchBox ROMs = `.iso`, `.cue`, `.bin`, or `.zip`):**
-   - **Emulator Application Path:** `ClassicMac-5.4.1-windows-x64.exe` (or macOS/Linux executable)
+   - **Emulator Application Path:** `ClassicMac-5.5.0-windows-x64.exe` (or macOS/Linux executable)
    - **Default Command-Line Parameters:** `--launch --fullscreen --pippin --cd`
    - **Check:** *Use file name only without file extension or folder path* = **Unchecked** (pass full quoted path)
 2. **PowerPC Mac Games on Mac OS 9 (LaunchBox ROMs = game CD images):**
-   - **Emulator Application Path:** `ClassicMac-5.4.1-windows-x64.exe`
+   - **Emulator Application Path:** `ClassicMac-5.5.0-windows-x64.exe`
    - **Default Command-Line Parameters:** `--launch --fullscreen --machine "Mac OS 9.2" --cd`
    - ClassicMac keeps `bootFromCD = false` so Mac OS 9 boots from its hard disk with ATI 3D acceleration and mounts the game CD directly on the desktop.
 3. **Per-game `.classic` Bundles (LaunchBox ROMs = `config.json` inside each `<Game>.classic` folder):**

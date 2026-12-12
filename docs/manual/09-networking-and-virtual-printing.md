@@ -51,7 +51,7 @@ You can leave **Adapter** (`networkNICModel`) on **Automatic** or choose an expl
 
 ### Port Forwarding in Shared NAT (`SLIRP`)
 
-In **Shared NAT (SLIRP)** mode, add `hostfwd` rules in **Get Info → Network** (persisted under `networkPortForwards`) to expose guest services—such as SSH on Mac OS X Tiger (`hostPort: 18022` → `guestPort: 22`) or an FTP/web server inside Mac OS 9—to `127.0.0.1` on the host.
+In **Shared NAT (SLIRP)** mode, use the **Port Forwarding** editor in **Get Info → Network** across **macOS**, **Windows**, and **Linux** (choosing **TCP** or **UDP**, Host IP defaulting to `127.0.0.1`, Host Port, and Guest Port, then clicking **Add** or **Remove**, persisted under `networkPortForwards`) to expose guest services—such as SSH on Mac OS X Tiger (`hostPort: 18022` → `guestPort: 22`) or an FTP/web server inside Mac OS 9—to `127.0.0.1` on the host.
 
 ### QEMU SLIRP User-Mode Networking Details (`10.0.2.0/24`)
 
@@ -85,9 +85,9 @@ In **Mac OS X 10.4.11 Tiger**, **Built-in Ethernet** automatically receives `10.
 
 ---
 
-## ClassicMac 4.10.0 Virtual Print System
+## ClassicMac Virtual Print System
 
-The virtual printer is **off by default** (`"printingEnabled": false`) and can be enabled per machine in **Get Info → Printing** (available on Quadra 800, Power Mac G4, and Mac OS X; unavailable on Copland D11E4).
+The virtual printer is **off by default** (`"printingEnabled": false`) and can be enabled per machine in **Get Info → Printing** (available on Quadra 800, Power Mac G4, and Mac OS X across macOS, Windows, and Linux; unavailable on Copland D11E4 and Pippin).
 
 <p align="center">
   <img src="../screenshots/manual/get-info-printing.png" width="540" alt="Get Info Printing pane showing Enable virtual printer, Save as PDF (Printed PDFs), Refresh Printers, Print Test Page, and 10.0.2.4 connection details">
