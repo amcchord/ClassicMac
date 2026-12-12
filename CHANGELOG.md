@@ -26,6 +26,10 @@
   - Fixes R100 `PP_TXFORMAT` `ALPHA_MASK_ENABLE` (bit 28) and `ALPHA_IN_MAP` (bit 6) shader handling (`ati/retroboot-ati-tex-alpha.patch`) so alpha-masked RAVE/OpenGL textures (such as *Bugdom* clover and flowers) render without black squares.
   - Defers FBO-to-VRAM readbacks until page flip/present or guest CPU VRAM access (`ati/retroboot-ati-{wait-until-idle,2d-sync-range,track-retire,gl-present,lazy-readback}.patch`).
   - Adds PowerPC fast `fmadd` hot paths, runtime-detected x86-64 FMA3 VMX acceleration (guarded cleanly on Apple Silicon arm64), and lazy single-precision exactness checks (`cpu/retroboot-ppc-{ff-fma-hot,vmx-fma3,ff-lazy-exact}.patch`).
+- **Apple / Bandai Pippin Taos VBL, VIA T2, AppleJack & Multi-Track CD-DA Fixes (`#51`, macOS, Windows, Linux):**
+  - Fixes `TAOS_INT_VBL_BIT` (`GPIO_VSYNC` bit 21 on GrandCentral `GC_IRQ_PLANB` `0x1C`) and `mos6522_read()` VIA T1/T2 IRQ latching (`pippin/hw_display_pippin_taos.c`, `pippin/hw_ppc_mac_pippin.c`, `pippin/qemu-pippin-cuda.patch`), unblocking QuickTime/Cinepak FMV playback and Sound Manager double-buffering (*SD Ultraman*, *Tropic Island*).
+  - Restricts `adb-applejack` `LISTEN R3` negotiation to `0x01`/`0x46` (`pippin/hw_input_adb-applejack.c`) so games omitting `INITaj95` (such as *Super Marathon*) fall back cleanly to native AppleJack controller input.
+  - Adds multi-track `.cue` -> `.iso` + `.iso.cdda` + `.iso.cue` sidecar conversion (`PippinMachine.swift`, `PippinGameCatalog.swift`, `native/src/pippin.cpp`) and QEMU Red Book CD-DA SCSI commands (`READ_TOC` formats `0`/`1`/`2`, `READ_SUB_CHANNEL`, `READ_HEADER`, `PLAY_AUDIO_10`/`12`/`MSF`/`TRACK_INDEX`, `PAUSE_RESUME`, `STOP_PLAY_SCAN`, Mode Page `0x0E` in `pippin/qemu-pippin-scsi-cd.patch`).
 - **User Manual & Screenshots:** Updates all manual chapters (`01`–`13`, `docs/manual/README.md`), `README.md`, and `VERSION` (`5.5.0`), and refreshes isolated Platinum screenshots for `About ClassicMac`, `Get Info → Sharing & Storage`, `Media`, and `Paste Text`.
 
 ## 5.4.1 — ATI Radeon 3D Texture Cache Coherency Fix (2026-12-08)
