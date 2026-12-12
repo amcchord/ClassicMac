@@ -200,8 +200,19 @@ final class V560FeaturesTests: XCTestCase {
         let store = VMStore(indexURL: indexURL, mediaDir: mediaDir, migrateLegacy: false)
 
         let bundleURL = root.appendingPathComponent("Macintosh.classic", isDirectory: true)
-        try FileManager.default.createDirectory(at: bundleURL, withIntermediateDirectories: true)
-        let orig = VMConfig(name: "Macintosh", machineFamily: .powerMacG4, bundleURL: bundleURL)
+        let discsDir = bundleURL.appendingPathComponent("Discs", isDirectory: true)
+        try FileManager.default.createDirectory(at: discsDir, withIntermediateDirectories: true)
+        let inBundleCD = discsDir.appendingPathComponent("Game.iso")
+        let inBundleExtra = bundleURL.appendingPathComponent("data.img")
+        try Data(repeating: 0x11, count: 2048).write(to: inBundleCD)
+        try Data(repeating: 0x22, count: 2048).write(to: inBundleExtra)
+        let orig = VMConfig(
+            name: "Macintosh",
+            machineFamily: .powerMacG4,
+            cdImagePath: inBundleCD.path,
+            extraDiskPaths: [inBundleExtra.path, "/tmp/external-shared.img"],
+            bundleURL: bundleURL
+        )
         try Data(repeating: 0xAA, count: 4096).write(to: orig.diskImageURL)
         try Data("stale stderr".utf8).write(to: bundleURL.appendingPathComponent("qemu.log"))
         try Data("older stderr".utf8).write(to: bundleURL.appendingPathComponent("qemu.log.1"))
@@ -214,6 +225,12 @@ final class V560FeaturesTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: copy.diskImageURL.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: copy.folder.appendingPathComponent("qemu.log").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: copy.folder.appendingPathComponent("qemu.log.1").path))
+        // Verify in-bundle media paths were remapped to the duplicated bundle while external paths stayed intact.
+        XCTAssertEqual(copy.cdImagePath, copy.folder.standardizedFileURL.appendingPathComponent("Discs/Game.iso").path)
+        XCTAssertEqual(copy.extraDiskPaths, [
+            copy.folder.standardizedFileURL.appendingPathComponent("data.img").path,
+            "/tmp/external-shared.img",
+        ])
         XCTAssertEqual(store.vms.count, 2)
     }
 
@@ -265,14 +282,17 @@ final class V560FeaturesTests: XCTestCase {
     }
 
     func testDiagnosticsSanitizationAndZipExport() throws {
-        let rawLog = "Opened /Users/alice/Documents/Secret/MyMac.classic by alice at /Users/bob/Desktop"
+        let rawLog = "Opened /users/alice/Documents/Secret/MyMac.classic by Alice Smith (alice) on Alice-MacBook-Pro.local at /Users/bob/Desktop"
         let redacted = DiagnosticsExporter.redactSensitiveText(
             rawLog,
             homeDirectory: "/Users/alice",
-            username: "alice"
+            username: "alice",
+            fullUserName: "Alice Smith",
+            hostName: "Alice-MacBook-Pro.local"
         )
-        XCTAssertFalse(redacted.contains("alice"))
+        XCTAssertFalse(redacted.lowercased().contains("alice"))
         XCTAssertFalse(redacted.contains("bob"))
+        XCTAssertFalse(redacted.contains("MacBook-Pro"))
         XCTAssertTrue(redacted.contains("<HOME>/Documents/Secret/MyMac.classic"))
         XCTAssertTrue(redacted.contains("/Users/<USER>/Desktop"))
 
@@ -280,17 +300,29 @@ final class V560FeaturesTests: XCTestCase {
             name: "Alice Mac",
             machineFamily: .powerMacG4,
             cdImagePath: "/Users/alice/ISOs/MacOS9.iso",
+            networkMACAddress: "52:54:00:aa:bb:cc",
+            printerName: "Office_HP_LaserJet",
             sharedFolderPath: "/Users/alice/PrivateShare",
             extraDiskPaths: ["/Users/alice/Disks/Games.img"]
         )
         let rawJSON = try JSONEncoder().encode(cfg)
+        var rawDict = try XCTUnwrap(JSONSerialization.jsonObject(with: rawJSON) as? [String: Any])
+        rawDict["password"] = "hunter2"
+        let jsonWithSecret = try JSONSerialization.data(withJSONObject: rawDict)
         let sanitizedJSON = DiagnosticsExporter.sanitizeConfigJSON(
-            rawJSON,
+            jsonWithSecret,
             homeDirectory: "/Users/alice",
-            username: "alice"
+            username: "alice",
+            fullUserName: "Alice Smith",
+            hostName: "Alice-MacBook-Pro.local"
         )
         let sanitizedText = try XCTUnwrap(String(data: sanitizedJSON, encoding: .utf8))
-        XCTAssertFalse(sanitizedText.contains("alice"))
+        XCTAssertFalse(sanitizedText.lowercased().contains("alice"))
+        XCTAssertFalse(sanitizedText.contains("Office_HP_LaserJet"))
+        XCTAssertFalse(sanitizedText.contains("aa:bb:cc"))
+        XCTAssertFalse(sanitizedText.contains("hunter2"))
+        XCTAssertTrue(sanitizedText.contains("52:54:00:xx:xx:xx"))
+        XCTAssertTrue(sanitizedText.contains("<REDACTED_PRINTER>"))
         XCTAssertTrue(sanitizedText.contains("<REDACTED>/MacOS9.iso"))
         XCTAssertTrue(sanitizedText.contains("<REDACTED>/PrivateShare"))
         XCTAssertTrue(sanitizedText.contains("<REDACTED>/Games.img"))

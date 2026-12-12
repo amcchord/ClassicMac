@@ -96,30 +96,53 @@ final class SessionLogWriter: @unchecked Sendable {
 enum DiagnosticsExporter {
     static let maxAppLogFiles = 10
 
-    /// Replaces user home directories and usernames in free-form log text with
-    /// generic placeholders so diagnostics never leak local user paths.
+    /// Replaces user home directories, usernames, full names, and hostnames in
+    /// free-form log text with generic placeholders so diagnostics never leak
+    /// local PII.
     static func redactSensitiveText(
         _ input: String,
         homeDirectory: String = NSHomeDirectory(),
-        username: String = NSUserName()
+        username: String = NSUserName(),
+        fullUserName: String = NSFullUserName(),
+        hostName: String = ProcessInfo.processInfo.hostName
     ) -> String {
         var text = input
         let normalizedHome = homeDirectory.hasSuffix("/")
             ? String(homeDirectory.dropLast())
             : homeDirectory
         if !normalizedHome.isEmpty && normalizedHome != "/" {
-            text = text.replacingOccurrences(of: normalizedHome, with: "<HOME>")
+            text = text.replacingOccurrences(of: normalizedHome, with: "<HOME>", options: [.caseInsensitive])
         }
-        // Catch any `/Users/<name>` paths even if they differ from the current home.
-        if let regex = try? NSRegularExpression(pattern: #"/Users/[^/\s"'`,;:]+"#, options: []) {
+        // Catch any `/Users/<name>` paths case-insensitively even if they differ from the current home.
+        if let regex = try? NSRegularExpression(pattern: #"/Users/[^/\s"'`,;:]+"#, options: [.caseInsensitive]) {
             let range = NSRange(location: 0, length: (text as NSString).length)
             text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: "/Users/<USER>")
+        }
+        if !fullUserName.isEmpty && fullUserName.count >= 3 {
+            text = text.replacingOccurrences(of: fullUserName, with: "<FULL_NAME>", options: [.caseInsensitive])
+        }
+        let cleanHost = hostName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanHost.isEmpty && cleanHost.lowercased() != "localhost" {
+            text = text.replacingOccurrences(of: cleanHost, with: "<HOST>", options: [.caseInsensitive])
+            if let dot = cleanHost.firstIndex(of: ".") {
+                let shortHost = String(cleanHost[..<dot])
+                if shortHost.count >= 3 && shortHost.lowercased() != "localhost" {
+                    let escapedShort = NSRegularExpression.escapedPattern(for: shortHost)
+                    if let hostRegex = try? NSRegularExpression(
+                        pattern: #"(?<![A-Za-z0-9_-])"# + escapedShort + #"(?![A-Za-z0-9_-])"#,
+                        options: [.caseInsensitive]
+                    ) {
+                        let range = NSRange(location: 0, length: (text as NSString).length)
+                        text = hostRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "<HOST>")
+                    }
+                }
+            }
         }
         if !username.isEmpty && username.count >= 3 {
             let escaped = NSRegularExpression.escapedPattern(for: username)
             if let userRegex = try? NSRegularExpression(
                 pattern: #"(?<![A-Za-z0-9_])"# + escaped + #"(?![A-Za-z0-9_])"#,
-                options: []
+                options: [.caseInsensitive]
             ) {
                 let range = NSRange(location: 0, length: (text as NSString).length)
                 text = userRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "<USER>")
@@ -128,16 +151,57 @@ enum DiagnosticsExporter {
         return text
     }
 
+    private static func maskMACAddress(_ mac: String) -> String {
+        let parts = mac.split(whereSeparator: { $0 == ":" || $0 == "-" })
+        guard parts.count == 6 else { return "<REDACTED_MAC>" }
+        return "\(parts[0]):\(parts[1]):\(parts[2]):xx:xx:xx"
+    }
+
+    private static func scrubSecretJSONValues(_ node: Any) -> Any {
+        let secretKeyNeedles = ["password", "passwd", "secret", "token", "credential", "apikey", "api_key"]
+        if var dict = node as? [String: Any] {
+            for (key, value) in dict {
+                let lk = key.lowercased()
+                if secretKeyNeedles.contains(where: { lk.contains($0) }) {
+                    dict[key] = "<REDACTED>"
+                } else {
+                    dict[key] = scrubSecretJSONValues(value)
+                }
+            }
+            return dict
+        }
+        if let arr = node as? [Any] {
+            return arr.map { scrubSecretJSONValues($0) }
+        }
+        return node
+    }
+
     /// Sanitizes a persisted `config.json` payload by redacting host filesystem
-    /// paths while preserving filenames and machine settings needed for triage.
+    /// paths, printer names, MAC suffixes, and secret fields while preserving
+    /// filenames and machine settings needed for triage.
     static func sanitizeConfigJSON(
         _ data: Data,
         homeDirectory: String = NSHomeDirectory(),
-        username: String = NSUserName()
+        username: String = NSUserName(),
+        fullUserName: String = NSFullUserName(),
+        hostName: String = ProcessInfo.processInfo.hostName
     ) -> Data {
-        guard var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            let raw = String(data: data, encoding: .utf8) ?? ""
-            return Data(redactSensitiveText(raw, homeDirectory: homeDirectory, username: username).utf8)
+        func fallbackRedacted() -> Data {
+            let raw = String(data: data, encoding: .utf8)
+                ?? String(data: data, encoding: .isoLatin1)
+                ?? ""
+            return Data(redactSensitiveText(
+                raw,
+                homeDirectory: homeDirectory,
+                username: username,
+                fullUserName: fullUserName,
+                hostName: hostName
+            ).utf8)
+        }
+
+        guard let parsed = try? JSONSerialization.jsonObject(with: data),
+              var obj = scrubSecretJSONValues(parsed) as? [String: Any] else {
+            return fallbackRedacted()
         }
         let pathKeys = [
             "sharedFolderPath",
@@ -158,16 +222,34 @@ enum DiagnosticsExporter {
                 return "<REDACTED>/\(leaf)"
             }
         }
+        if let printer = obj["printerName"] as? String, !printer.isEmpty {
+            obj["printerName"] = "<REDACTED_PRINTER>"
+        }
+        if let mac = obj["networkMACAddress"] as? String, !mac.isEmpty {
+            obj["networkMACAddress"] = maskMACAddress(mac)
+        }
         if let name = obj["name"] as? String {
-            obj["name"] = redactSensitiveText(name, homeDirectory: homeDirectory, username: username)
+            obj["name"] = redactSensitiveText(
+                name,
+                homeDirectory: homeDirectory,
+                username: username,
+                fullUserName: fullUserName,
+                hostName: hostName
+            )
         }
         if let sanitized = try? JSONSerialization.data(
             withJSONObject: obj,
             options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         ), let text = String(data: sanitized, encoding: .utf8) {
-            return Data(redactSensitiveText(text, homeDirectory: homeDirectory, username: username).utf8)
+            return Data(redactSensitiveText(
+                text,
+                homeDirectory: homeDirectory,
+                username: username,
+                fullUserName: fullUserName,
+                hostName: hostName
+            ).utf8)
         }
-        return data
+        return fallbackRedacted()
     }
 
     static func systemSummaryText(

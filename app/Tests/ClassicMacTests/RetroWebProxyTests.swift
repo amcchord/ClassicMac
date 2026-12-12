@@ -29,6 +29,11 @@ final class RetroWebProxyTests: XCTestCase {
         XCTAssertEqual(connect.method, "CONNECT")
         XCTAssertEqual(connect.host, "example.com")
         XCTAssertEqual(connect.port, 443)
+
+        // Port 0 and CRLF/NUL injection must be rejected.
+        XCTAssertNil(RetroWebProxy.parseHTTPRequestHead("GET http://example.com:0/ HTTP/1.1\r\nHost: example.com:0"))
+        XCTAssertNil(RetroWebProxy.parseHTTPRequestHead("GET / HTTP/1.1\r\nHost: example.com:0"))
+        XCTAssertNil(RetroWebProxy.parseHTTPRequestHead("GET / HTTP/1.1\r\nHost: example.com\r\nX-Test: ok\rInjected"))
     }
 
     // MARK: - SSRF Protection
@@ -60,6 +65,10 @@ final class RetroWebProxyTests: XCTestCase {
             "::1",
             "[::1]",
             "::",
+            "::127.0.0.1",
+            "::10.0.0.1",
+            "::1%lo0",
+            "fe80::1%en0",
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.2",
             "::ffff:192.168.1.1",
@@ -87,17 +96,17 @@ final class RetroWebProxyTests: XCTestCase {
         }
 
         let publicIPResult = RetroWebProxy.validateTargetHost("93.184.216.34")
-        XCTAssertEqual(publicIPResult, .allowed)
+        XCTAssertEqual(publicIPResult, .allowed(["93.184.216.34"]))
 
         let publicHostResult = RetroWebProxy.validateTargetHost("example.com", dnsResolver: { _ in
             ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"]
         })
-        XCTAssertEqual(publicHostResult, .allowed)
+        XCTAssertEqual(publicHostResult, .allowed(["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"]))
     }
 
     // MARK: - Response Downgrade Pipeline
 
-    func testResponseDowngradeRewritesLinksHeadersCookiesAnd308() {
+    func testResponseDowngradeRewritesLinksHeadersCookiesAnd308() throws {
         let html = """
         <html><head>
         <meta http-equiv="Content-Security-Policy" content="default-src https:">
@@ -126,8 +135,27 @@ final class RetroWebProxyTests: XCTestCase {
             body: Data(html.utf8)
         )
 
-        let downgraded = RetroWebProxy.downgradeResponse(upstream, requestHost: "example.com", requestPath: "/")
+        let downgraded = try RetroWebProxy.downgradeResponse(upstream, requestHost: "example.com", requestPath: "/")
         XCTAssertEqual(downgraded.statusCode, 301)
+
+        // Verify CRLF sanitization on serialized responses and decompression failure error.
+        let crlfResp = RetroWebProxy.DowngradedResponse(
+            statusCode: 200,
+            statusText: "OK\r\nX-Injected: evil",
+            headers: [("X-Safe", "val\r\nX-Bad: 1"), ("Content-Length", "0")],
+            body: Data()
+        )
+        let wireText = String(data: RetroWebProxy.serializeHTTPResponse(crlfResp, includeBody: false), encoding: .utf8) ?? ""
+        XCTAssertFalse(wireText.contains("\r\nX-Injected:"))
+        XCTAssertFalse(wireText.contains("\r\nX-Bad:"))
+
+        let corruptGzip = RetroWebProxy.UpstreamResponse(
+            statusCode: 200,
+            statusText: "OK",
+            headers: [("Content-Type", "text/html"), ("Content-Encoding", "gzip")],
+            body: Data("not-actually-gzip".utf8)
+        )
+        XCTAssertThrowsError(try RetroWebProxy.downgradeResponse(corruptGzip))
 
         let headerMap = Dictionary(downgraded.headers.map { ($0.0.lowercased(), $0.1) }, uniquingKeysWith: { _, latest in latest })
         XCTAssertEqual(headerMap["location"], "http://www.example.com/new")
@@ -154,7 +182,7 @@ final class RetroWebProxyTests: XCTestCase {
         XCTAssertFalse(outHTML.lowercased().contains("http-equiv=\"content-security-policy\""))
     }
 
-    func testAppleSoftwareUpdatePlistLinksDowngraded() {
+    func testAppleSoftwareUpdatePlistLinksDowngraded() throws {
         let plist = """
         <?xml version="1.0" encoding="UTF-8"?>
         <plist version="1.0"><dict>
@@ -167,7 +195,7 @@ final class RetroWebProxyTests: XCTestCase {
             headers: [("Content-Type", "text/plain")],
             body: Data(plist.utf8)
         )
-        let downgraded = RetroWebProxy.downgradeResponse(
+        let downgraded = try RetroWebProxy.downgradeResponse(
             upstream,
             requestHost: "swscan.apple.com",
             requestPath: "/content/catalogs/index.sucatalog"
@@ -185,7 +213,7 @@ final class RetroWebProxyTests: XCTestCase {
             headers: [("Content-Type", "image/webp")],
             body: opaqueWebP
         )
-        let opaqueOut = RetroWebProxy.downgradeResponse(opaqueUpstream)
+        let opaqueOut = try RetroWebProxy.downgradeResponse(opaqueUpstream)
         let opaqueCT = opaqueOut.headers.first { $0.0.lowercased() == "content-type" }?.1
         XCTAssertEqual(opaqueCT, "image/jpeg")
         XCTAssertEqual([UInt8](opaqueOut.body.prefix(2)), [0xFF, 0xD8]) // JPEG SOI
@@ -197,7 +225,7 @@ final class RetroWebProxyTests: XCTestCase {
             headers: [("Content-Type", "image/webp")],
             body: alphaWebP
         )
-        let alphaOut = RetroWebProxy.downgradeResponse(alphaUpstream)
+        let alphaOut = try RetroWebProxy.downgradeResponse(alphaUpstream)
         let alphaCT = alphaOut.headers.first { $0.0.lowercased() == "content-type" }?.1
         XCTAssertEqual(alphaCT, "image/png")
         XCTAssertEqual([UInt8](alphaOut.body.prefix(4)), [0x89, 0x50, 0x4E, 0x47]) // PNG magic
@@ -231,10 +259,18 @@ final class RetroWebProxyTests: XCTestCase {
                 }
                 return nil
             },
-            upstreamFetcher: { url, _, _, _ in
-                recorder.append(url.absoluteString)
+            upstreamFetcher: { url, validatedIP, _, _, _ in
+                recorder.append("\(url.absoluteString)@\(validatedIP)")
                 if url.host == "legacy.example" && url.scheme == "https" {
                     throw RetroWebProxy.ProxyError.tlsOrConnectFailure("TLS handshake failed")
+                }
+                if url.path == "/badgzip" {
+                    return RetroWebProxy.UpstreamResponse(
+                        statusCode: 200,
+                        statusText: "OK",
+                        headers: [("Content-Type", "text/html"), ("Content-Encoding", "gzip")],
+                        body: Data("corrupt".utf8)
+                    )
                 }
                 return RetroWebProxy.UpstreamResponse(
                     statusCode: 200,
@@ -255,7 +291,7 @@ final class RetroWebProxyTests: XCTestCase {
         )
         XCTAssertTrue(ssrfResp.hasPrefix("HTTP/1.1 403 Forbidden"))
 
-        // 2. Explicit proxy request upgrades to HTTPS and rewrites HTML.
+        // 2. Explicit proxy request upgrades to HTTPS and dials the validated IP directly.
         let explicitResp = try sendRawHTTP(
             port: proxy.boundPort,
             request: "GET http://example.com/home HTTP/1.1\r\nHost: example.com\r\n\r\n"
@@ -270,10 +306,17 @@ final class RetroWebProxyTests: XCTestCase {
         )
         XCTAssertTrue(fallbackResp.hasPrefix("HTTP/1.1 200 OK"))
 
+        // 4. Corrupt compressed body returns HTTP 502 instead of stripping Content-Encoding.
+        let badGzipResp = try sendRawHTTP(
+            port: proxy.boundPort,
+            request: "GET http://example.com/badgzip HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        )
+        XCTAssertTrue(badGzipResp.hasPrefix("HTTP/1.1 502 Bad Gateway"))
+
         let recorded = recorder.snapshot()
-        XCTAssertTrue(recorded.contains("https://example.com/home"))
-        XCTAssertTrue(recorded.contains("https://legacy.example/old"))
-        XCTAssertTrue(recorded.contains("http://legacy.example/old"))
+        XCTAssertTrue(recorded.contains("https://example.com/home@93.184.216.34"))
+        XCTAssertTrue(recorded.contains("https://legacy.example/old@93.184.216.34"))
+        XCTAssertTrue(recorded.contains("http://legacy.example/old@93.184.216.34"))
     }
 
     // MARK: - VMConfig & QEMURunner Integration

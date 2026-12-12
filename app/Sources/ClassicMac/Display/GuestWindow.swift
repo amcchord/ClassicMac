@@ -390,6 +390,7 @@ final class GuestWindows: ObservableObject {
                 }
                 fullScreenIDs.remove(id)
                 entry.fullScreen = nil
+                entry.fullScreenHost = nil
                 entry.fullScreenContainer = nil
                 full.close()
                 updateRefreshRate(id)
@@ -639,8 +640,17 @@ private final class FullScreenWindow: NSWindow, NSWindowDelegate {
         }
     }
 
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        savedPresentationOptions = NSApp.presentationOptions.subtracting([
+            .fullScreen,
+            .hideMenuBar,
+            .hideDock,
+            .autoHideMenuBar,
+            .autoHideDock,
+        ])
+    }
+
     func windowDidEnterFullScreen(_ notification: Notification) {
-        savedPresentationOptions = NSApp.presentationOptions
         NSApp.presentationOptions = [.fullScreen, .hideMenuBar, .hideDock]
         if let screenSize = (screen ?? NSScreen.main)?.frame.size {
             onFullScreenResize?(screenSize)
@@ -664,12 +674,15 @@ private final class FullScreenWindow: NSWindow, NSWindowDelegate {
 
     private func restorePresentationOptions() {
         optionMenuRevealActive = false
-        if let saved = savedPresentationOptions {
-            NSApp.presentationOptions = saved
-            savedPresentationOptions = nil
-        } else {
-            NSApp.presentationOptions = []
-        }
+        let restored = (savedPresentationOptions ?? []).subtracting([
+            .fullScreen,
+            .hideMenuBar,
+            .hideDock,
+            .autoHideMenuBar,
+            .autoHideDock,
+        ])
+        savedPresentationOptions = nil
+        NSApp.presentationOptions = restored
     }
 
     private func finishExit() {

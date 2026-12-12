@@ -3,21 +3,27 @@ import CoreGraphics
 import Darwin
 import Foundation
 import ImageIO
+import Network
+import Security
 import UniformTypeIdentifiers
 
 /// Loopback-only HTTP/1.0–1.1 downgrade proxy for classic Mac browsers.
 ///
 /// Supports both explicit HTTP proxy requests (`GET http://host/path`) and
-/// transparent origin-form requests (`GET /path` + `Host: host`), upgrades
-/// outbound connections to modern TLS 1.2/1.3 with automatic HTTP fallback,
-/// rewrites responses for retro browsers, transcodes WebP/AVIF to JPEG/PNG,
-/// and enforces strict SSRF protection against private and loopback targets.
+/// transparent origin-form requests (`GET /path` + `Host: host`), validates
+/// targets against SSRF before dialing the validated IP directly over
+/// `NWConnection` + `NWProtocolTLS` (eliminating DNS rebinding and host proxy
+/// bypasses) with automatic HTTP fallback, streams responses with strict byte
+/// caps, rewrites responses for retro browsers, and transcodes WebP/AVIF to
+/// JPEG/PNG with pre-decode dimension guards.
 final class RetroWebProxy: @unchecked Sendable {
     static let guestAddress = "10.0.2.5"
     static let guestPort: UInt16 = 8080
     static let maxHeaderBytes = 65_536
     static let maxRequestBodyBytes = 16 * 1024 * 1024
     static let maxResponseBodyBytes = 32 * 1024 * 1024
+    static let maxImageDimension = 8_192
+    static let maxImagePixels = 33_554_432
     static let maxConcurrentConnections = 64
 
     struct ParsedHTTPRequest: Equatable, Sendable {
@@ -91,7 +97,7 @@ final class RetroWebProxy: @unchecked Sendable {
     }
 
     enum SSRFCheckResult: Equatable, Sendable {
-        case allowed
+        case allowed([String])
         case blocked(String)
         case resolutionFailed(String)
     }
@@ -99,6 +105,7 @@ final class RetroWebProxy: @unchecked Sendable {
     typealias DNSResolver = @Sendable (_ host: String) -> [String]?
     typealias UpstreamFetcher = @Sendable (
         _ url: URL,
+        _ validatedIP: String,
         _ method: String,
         _ headers: [(String, String)],
         _ body: Data
@@ -108,16 +115,15 @@ final class RetroWebProxy: @unchecked Sendable {
     private let dnsResolver: DNSResolver
     private let upstreamFetcher: UpstreamFetcher?
     private let connectionSlots = DispatchSemaphore(value: maxConcurrentConnections)
+    private let networkQueue = DispatchQueue(label: "com.classicmac.retrowebproxy.net", qos: .userInitiated, attributes: .concurrent)
 
     private let stateLock = NSLock()
     private var running = false
     private var listenFD: Int32 = -1
     private var activeClientFDs: Set<Int32> = []
+    private var activeUpstreams: [ObjectIdentifier: NWConnection] = [:]
     private var acceptQueue: DispatchQueue?
     private(set) var boundPort: UInt16 = 0
-
-    private let session: URLSession
-    private let noRedirectDelegate = NoRedirectSessionDelegate()
 
     init(
         port: UInt16 = 0,
@@ -127,21 +133,10 @@ final class RetroWebProxy: @unchecked Sendable {
         self.requestedPort = port
         self.dnsResolver = dnsResolver ?? { Self.systemDNSResolve($0) }
         self.upstreamFetcher = upstreamFetcher
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 20
-        cfg.timeoutIntervalForResource = 45
-        cfg.httpShouldSetCookies = false
-        cfg.httpCookieAcceptPolicy = .never
-        cfg.httpShouldUsePipelining = false
-        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        cfg.urlCache = nil
-        cfg.tlsMinimumSupportedProtocolVersion = .TLSv12
-        self.session = URLSession(configuration: cfg, delegate: noRedirectDelegate, delegateQueue: nil)
     }
 
     deinit {
         stop()
-        session.invalidateAndCancel()
     }
 
     func start() throws {
@@ -172,9 +167,11 @@ final class RetroWebProxy: @unchecked Sendable {
         running = false
         let fd = listenFD
         let clients = Array(activeClientFDs)
+        let upstreams = Array(activeUpstreams.values)
         listenFD = -1
         boundPort = 0
         activeClientFDs.removeAll()
+        activeUpstreams.removeAll()
         acceptQueue = nil
         stateLock.unlock()
 
@@ -185,12 +182,29 @@ final class RetroWebProxy: @unchecked Sendable {
         for cfd in clients {
             Darwin.shutdown(cfd, SHUT_RDWR)
         }
+        for conn in upstreams {
+            conn.cancel()
+        }
     }
 
     private var isServerRunning: Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
         return running
+    }
+
+    private func registerUpstream(_ conn: NWConnection) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard running else { return false }
+        activeUpstreams[ObjectIdentifier(conn)] = conn
+        return true
+    }
+
+    private func unregisterUpstream(_ conn: NWConnection) {
+        stateLock.lock()
+        activeUpstreams.removeValue(forKey: ObjectIdentifier(conn))
+        stateLock.unlock()
     }
 
     // MARK: - Socket Plumbing
@@ -258,6 +272,19 @@ final class RetroWebProxy: @unchecked Sendable {
             var yes: Int32 = 1
             setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
 
+            // Acquire connection slot non-blocking before dispatching so bursts
+            // never starve GCD threads or exhaust file descriptors.
+            if connectionSlots.wait(timeout: .now()) != .success {
+                try? writeErrorResponse(
+                    fd: clientFD,
+                    status: 503,
+                    reason: "Service Unavailable",
+                    detail: "Too many concurrent proxy connections."
+                )
+                Darwin.close(clientFD)
+                continue
+            }
+
             stateLock.lock()
             let stillRunning = running
             if stillRunning {
@@ -266,6 +293,7 @@ final class RetroWebProxy: @unchecked Sendable {
             stateLock.unlock()
 
             guard stillRunning else {
+                connectionSlots.signal()
                 Darwin.close(clientFD)
                 break
             }
@@ -275,7 +303,6 @@ final class RetroWebProxy: @unchecked Sendable {
                     Darwin.close(clientFD)
                     return
                 }
-                self.connectionSlots.wait()
                 defer {
                     self.connectionSlots.signal()
                     self.stateLock.lock()
@@ -328,9 +355,10 @@ final class RetroWebProxy: @unchecked Sendable {
                 body: body
             )
 
+            let validatedIPs: [String]
             switch Self.validateTargetHost(req.host, dnsResolver: dnsResolver) {
-            case .allowed:
-                break
+            case .allowed(let ips):
+                validatedIPs = ips
             case .blocked(let reason):
                 try writeErrorResponse(fd: fd, status: 403, reason: "Forbidden", detail: reason)
                 return
@@ -338,10 +366,14 @@ final class RetroWebProxy: @unchecked Sendable {
                 try writeErrorResponse(fd: fd, status: 502, reason: "Bad Gateway", detail: reason)
                 return
             }
+            guard let targetIP = validatedIPs.first else {
+                try writeErrorResponse(fd: fd, status: 502, reason: "Bad Gateway", detail: "No validated IP address available.")
+                return
+            }
 
             let upstream: UpstreamResponse
             do {
-                upstream = try fetchWithHTTPSUpgrade(req)
+                upstream = try fetchWithHTTPSUpgrade(req, validatedIP: targetIP)
             } catch {
                 try writeErrorResponse(
                     fd: fd,
@@ -352,12 +384,24 @@ final class RetroWebProxy: @unchecked Sendable {
                 return
             }
 
-            let downgraded = Self.downgradeResponse(
-                upstream,
-                requestHost: req.host,
-                requestPath: req.pathAndQuery,
-                isHeadRequest: req.method == "HEAD"
-            )
+            let downgraded: DowngradedResponse
+            do {
+                downgraded = try Self.downgradeResponse(
+                    upstream,
+                    requestHost: req.host,
+                    requestPath: req.pathAndQuery,
+                    isHeadRequest: req.method == "HEAD"
+                )
+            } catch {
+                try writeErrorResponse(
+                    fd: fd,
+                    status: 502,
+                    reason: "Bad Gateway",
+                    detail: "Upstream response could not be decoded: \(error.localizedDescription)"
+                )
+                return
+            }
+
             let wire = Self.serializeHTTPResponse(downgraded, includeBody: req.method != "HEAD")
             try Self.writeAll(fd: fd, data: wire)
         } catch {
@@ -439,23 +483,44 @@ final class RetroWebProxy: @unchecked Sendable {
 
     // MARK: - HTTP Request Parsing
 
+    private static func containsCRLFOrNUL(_ s: String) -> Bool {
+        s.unicodeScalars.contains { $0 == "\r" || $0 == "\n" || $0 == "\0" }
+    }
+
+    private static func isValidHeaderName(_ name: String) -> Bool {
+        guard !name.isEmpty else { return false }
+        return name.unicodeScalars.allSatisfy { scalar in
+            scalar.value > 0x20 && scalar.value < 0x7F && scalar != ":"
+        }
+    }
+
     static func parseHTTPRequestHead(_ rawHeaderText: String) -> ParsedHTTPRequest? {
         let lines = rawHeaderText.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first, !requestLine.isEmpty else { return nil }
+        guard let requestLine = lines.first, !requestLine.isEmpty,
+              !containsCRLFOrNUL(requestLine) else {
+            return nil
+        }
         let parts = requestLine.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
         guard parts.count >= 2 else { return nil }
         let method = String(parts[0]).uppercased()
         let target = String(parts[1])
         let version = parts.count >= 3 ? String(parts[2]) : "HTTP/1.0"
+        guard !method.isEmpty,
+              method.allSatisfy({ $0.isASCII && ($0.isLetter || $0 == "-") }),
+              !containsCRLFOrNUL(target),
+              !containsCRLFOrNUL(version) else {
+            return nil
+        }
 
         var headers: [(String, String)] = []
         var hostHeader: String?
         for line in lines.dropFirst() {
             if line.isEmpty { continue }
-            guard let colon = line.firstIndex(of: ":") else { continue }
+            if containsCRLFOrNUL(line) { return nil }
+            guard let colon = line.firstIndex(of: ":") else { return nil }
             let name = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
             let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-            guard !name.isEmpty else { continue }
+            guard isValidHeaderName(name), !containsCRLFOrNUL(value) else { return nil }
             headers.append((name, value))
             if name.lowercased() == "host", hostHeader == nil {
                 hostHeader = value
@@ -463,7 +528,7 @@ final class RetroWebProxy: @unchecked Sendable {
         }
 
         if method == "CONNECT" {
-            let (host, port) = splitHostAndPort(target, defaultPort: 443)
+            guard let (host, port) = splitHostAndPort(target, defaultPort: 443) else { return nil }
             return ParsedHTTPRequest(
                 method: method,
                 rawTarget: target,
@@ -487,17 +552,25 @@ final class RetroWebProxy: @unchecked Sendable {
                   let parsedHost = comps.host, !parsedHost.isEmpty else {
                 return nil
             }
+            if let explicitPort = comps.port {
+                guard (1...65535).contains(explicitPort) else { return nil }
+                port = explicitPort
+            } else {
+                port = (comps.scheme ?? "http").lowercased() == "https" ? 443 : 80
+            }
             scheme = (comps.scheme ?? "http").lowercased()
             host = parsedHost
-            port = comps.port ?? (scheme == "https" ? 443 : 80)
             var pq = comps.percentEncodedPath
             if pq.isEmpty { pq = "/" }
             if let q = comps.percentEncodedQuery { pq += "?\(q)" }
+            guard !containsCRLFOrNUL(pq) else { return nil }
             pathAndQuery = pq
         } else if target.hasPrefix("/") {
-            guard let hostHeader, !hostHeader.isEmpty else { return nil }
-            let (parsedHost, parsedPort) = splitHostAndPort(hostHeader, defaultPort: 80)
-            guard !parsedHost.isEmpty else { return nil }
+            guard let hostHeader, !hostHeader.isEmpty,
+                  let (parsedHost, parsedPort) = splitHostAndPort(hostHeader, defaultPort: 80),
+                  !parsedHost.isEmpty else {
+                return nil
+            }
             scheme = "http"
             host = parsedHost
             port = parsedPort
@@ -519,23 +592,31 @@ final class RetroWebProxy: @unchecked Sendable {
         )
     }
 
-    private static func splitHostAndPort(_ authority: String, defaultPort: Int) -> (String, Int) {
+    private static func splitHostAndPort(_ authority: String, defaultPort: Int) -> (String, Int)? {
         let trimmed = authority.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !containsCRLFOrNUL(trimmed) else { return nil }
         if trimmed.hasPrefix("[") {
-            if let close = trimmed.firstIndex(of: "]") {
-                let host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close])
-                let rest = trimmed[trimmed.index(after: close)...]
-                if rest.hasPrefix(":"), let p = Int(rest.dropFirst()), (1...65535).contains(p) {
-                    return (host, p)
-                }
+            guard let close = trimmed.firstIndex(of: "]") else { return nil }
+            let host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close])
+            guard !host.isEmpty else { return nil }
+            let rest = trimmed[trimmed.index(after: close)...]
+            if rest.isEmpty {
                 return (host, defaultPort)
             }
+            guard rest.hasPrefix(":"),
+                  let p = Int(rest.dropFirst()),
+                  (1...65535).contains(p) else {
+                return nil
+            }
+            return (host, p)
         }
-        if let colon = trimmed.lastIndex(of: ":"),
-           trimmed.firstIndex(of: ":") == colon,
-           let p = Int(trimmed[trimmed.index(after: colon)...]),
-           (1...65535).contains(p) {
-            return (String(trimmed[..<colon]), p)
+        if let colon = trimmed.lastIndex(of: ":"), trimmed.firstIndex(of: ":") == colon {
+            let host = String(trimmed[..<colon])
+            let portStr = String(trimmed[trimmed.index(after: colon)...])
+            guard !host.isEmpty, let p = Int(portStr), (1...65535).contains(p) else {
+                return nil
+            }
+            return (host, p)
         }
         return (trimmed, defaultPort)
     }
@@ -555,25 +636,40 @@ final class RetroWebProxy: @unchecked Sendable {
             return .blocked("Invalid target host.")
         }
 
-        if isBlockedHostname(host) {
+        // Scoped IPv6 zone IDs (e.g. `fe80::1%en0`, `::1%lo0`) or `%` in hostnames
+        // are never valid public internet destinations.
+        let unzonedHost = host.split(separator: "%", maxSplits: 1).first.map(String.init) ?? host
+        let hadZone = host.contains("%")
+
+        if isBlockedHostname(unzonedHost) {
             return .blocked("Access to local or private host “\(host)” is blocked.")
         }
 
-        if let literalBlocked = checkIPLiteral(host) {
-            return literalBlocked
-                ? .blocked("Access to private or loopback IP “\(host)” is blocked.")
-                : .allowed
+        if let literalCheck = checkIPLiteral(unzonedHost) {
+            if hadZone || literalCheck.blocked {
+                return .blocked("Access to private or loopback IP “\(host)” is blocked.")
+            }
+            return .allowed([literalCheck.canonicalIP])
         }
 
-        guard let resolvedAddresses = dnsResolver(host), !resolvedAddresses.isEmpty else {
-            return .resolutionFailed("Could not resolve host “\(host)”.")
+        if hadZone {
+            return .blocked("Zone identifiers are not permitted in hostnames.")
         }
+
+        guard let resolvedAddresses = dnsResolver(unzonedHost), !resolvedAddresses.isEmpty else {
+            return .resolutionFailed("Could not resolve host “\(unzonedHost)”.")
+        }
+        var validated: [String] = []
         for ip in resolvedAddresses {
             if isBlockedIPAddress(ip) {
-                return .blocked("Host “\(host)” resolves to blocked address \(ip).")
+                return .blocked("Host “\(unzonedHost)” resolves to blocked address \(ip).")
+            }
+            let clean = ip.trimmingCharacters(in: CharacterSet(charactersIn: "[] \t\r\n"))
+            if !validated.contains(clean) {
+                validated.append(clean)
             }
         }
-        return .allowed
+        return validated.isEmpty ? .resolutionFailed("No valid IP addresses for “\(unzonedHost)”.") : .allowed(validated)
     }
 
     static func isBlockedHostname(_ rawHost: String) -> Bool {
@@ -596,32 +692,40 @@ final class RetroWebProxy: @unchecked Sendable {
         return blockedSuffixes.contains { lower.hasSuffix($0) }
     }
 
-    /// Returns `true` if the string parses as a blocked IP literal, `false` if it
-    /// parses as a globally routable IP literal, or `nil` if it is a hostname.
-    private static func checkIPLiteral(_ host: String) -> Bool? {
+    /// Returns `(blocked, canonicalIP)` if `host` parses as an IP literal, or `nil`
+    /// if it is a DNS hostname.
+    private static func checkIPLiteral(_ host: String) -> (blocked: Bool, canonicalIP: String)? {
+        let unzoned = host.split(separator: "%", maxSplits: 1).first.map(String.init) ?? host
         var ipv4 = in_addr()
-        if inet_pton(AF_INET, host, &ipv4) == 1 {
-            return isBlockedIPv4(UInt32(bigEndian: ipv4.s_addr))
+        if inet_pton(AF_INET, unzoned, &ipv4) == 1 {
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            let canonical = inet_ntop(AF_INET, &ipv4, &buf, socklen_t(buf.count)).map { String(cString: $0) } ?? unzoned
+            return (isBlockedIPv4(UInt32(bigEndian: ipv4.s_addr)), canonical)
         }
         var ipv6 = in6_addr()
-        if inet_pton(AF_INET6, host, &ipv6) == 1 {
-            return isBlockedIPv6(ipv6)
+        if inet_pton(AF_INET6, unzoned, &ipv6) == 1 {
+            var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            let canonical = inet_ntop(AF_INET6, &ipv6, &buf, socklen_t(buf.count)).map { String(cString: $0) } ?? unzoned
+            return (isBlockedIPv6(ipv6), canonical)
         }
         // Catch alternate IPv4 notations (decimal integer, octal, hex, 2/3-part)
-        // that inet_aton accepts so SSRF filters cannot be bypassed via `2130706433` or `0x7f000001`.
-        let isNumericOrHex = host.allSatisfy { ch in
+        // accepted by inet_aton so SSRF filters cannot be bypassed via `2130706433` or `0x7f000001`.
+        let isNumericOrHex = !unzoned.isEmpty && unzoned.allSatisfy { ch in
             ch.isHexDigit || ch == "." || ch == "x" || ch == "X"
         }
-        if isNumericOrHex && inet_aton(host, &ipv4) == 1 {
-            return isBlockedIPv4(UInt32(bigEndian: ipv4.s_addr))
+        if isNumericOrHex && inet_aton(unzoned, &ipv4) == 1 {
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            let canonical = inet_ntop(AF_INET, &ipv4, &buf, socklen_t(buf.count)).map { String(cString: $0) } ?? unzoned
+            return (isBlockedIPv4(UInt32(bigEndian: ipv4.s_addr)), canonical)
         }
         return nil
     }
 
     static func isBlockedIPAddress(_ ip: String) -> Bool {
         let cleaned = ip.trimmingCharacters(in: CharacterSet(charactersIn: "[] \t\r\n"))
+        if cleaned.contains("%") { return true }
         if let result = checkIPLiteral(cleaned) {
-            return result
+            return result.blocked
         }
         return true
     }
@@ -652,9 +756,8 @@ final class RetroWebProxy: @unchecked Sendable {
         let bytes = withUnsafeBytes(of: &copy) { Array($0) }
         guard bytes.count == 16 else { return true }
 
-        let isAllZero = bytes.allSatisfy { $0 == 0 }
-        if isAllZero { return true } // ::
-        if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 { return true } // ::1
+        // Block entire ::/96 prefix (covers ::, ::1, and deprecated IPv4-compatible ::a.b.c.d)
+        if bytes[0..<12].allSatisfy({ $0 == 0 }) { return true }
 
         // IPv4-mapped ::ffff:a.b.c.d
         if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {
@@ -713,23 +816,29 @@ final class RetroWebProxy: @unchecked Sendable {
         return ips.isEmpty ? nil : ips
     }
 
-    // MARK: - Upstream Fetching (HTTPS Upgrade + HTTP Fallback)
+    // MARK: - Direct-IP Upstream Fetching (NWConnection + NWProtocolTLS)
 
-    private func fetchWithHTTPSUpgrade(_ req: ParsedHTTPRequest) throws -> UpstreamResponse {
+    private func fetchWithHTTPSUpgrade(_ req: ParsedHTTPRequest, validatedIP: String) throws -> UpstreamResponse {
         let forwardedHeaders = Self.filteredRequestHeaders(req.headers)
         let shouldTryHTTPSFirst = (req.port == 80 || req.port == 443)
 
         if shouldTryHTTPSFirst {
+            let httpsPort = req.port == 80 ? 443 : req.port
             let httpsURL = try Self.makeUpstreamURL(
                 scheme: "https",
                 host: req.host,
-                port: req.port == 80 ? 443 : req.port,
+                port: httpsPort,
                 pathAndQuery: req.pathAndQuery
             )
             do {
                 return try performUpstreamFetch(
                     url: httpsURL,
+                    validatedIP: validatedIP,
+                    useTLS: true,
+                    sniHost: req.host,
+                    port: httpsPort,
                     method: req.method,
+                    pathAndQuery: req.pathAndQuery,
                     headers: forwardedHeaders,
                     body: req.body
                 )
@@ -748,7 +857,12 @@ final class RetroWebProxy: @unchecked Sendable {
         )
         return try performUpstreamFetch(
             url: httpURL,
+            validatedIP: validatedIP,
+            useTLS: false,
+            sniHost: req.host,
+            port: req.port,
             method: req.method,
+            pathAndQuery: req.pathAndQuery,
             headers: forwardedHeaders,
             body: req.body
         )
@@ -756,90 +870,368 @@ final class RetroWebProxy: @unchecked Sendable {
 
     private func performUpstreamFetch(
         url: URL,
+        validatedIP: String,
+        useTLS: Bool,
+        sniHost: String,
+        port: Int,
         method: String,
+        pathAndQuery: String,
         headers: [(String, String)],
         body: Data
     ) throws -> UpstreamResponse {
         if let upstreamFetcher {
-            return try upstreamFetcher(url, method, headers, body)
+            return try upstreamFetcher(url, validatedIP, method, headers, body)
+        }
+        guard let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
+            throw ProxyError.invalidHTTP
         }
 
-        var urlRequest = URLRequest(url: url)
-        urlRequest.httpMethod = method
-        urlRequest.timeoutInterval = 20
-        for (k, v) in headers {
-            urlRequest.addValue(v, forHTTPHeaderField: k)
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.connectionTimeout = 15
+        let params: NWParameters
+        if useTLS {
+            let tlsOptions = NWProtocolTLS.Options()
+            let secOpts = tlsOptions.securityProtocolOptions
+            sec_protocol_options_set_min_tls_protocol_version(secOpts, .TLSv12)
+            sniHost.withCString { sec_protocol_options_set_tls_server_name(secOpts, $0) }
+            let expectedHost = sniHost
+            sec_protocol_options_set_verify_block(secOpts, { _, trust, verifyComplete in
+                let secTrust = sec_trust_copy_ref(trust).takeRetainedValue()
+                let policy = SecPolicyCreateSSL(true, expectedHost as CFString)
+                SecTrustSetPolicies(secTrust, policy)
+                var cfError: CFError?
+                let trusted = SecTrustEvaluateWithError(secTrust, &cfError)
+                verifyComplete(trusted)
+            }, networkQueue)
+            params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
+        } else {
+            params = NWParameters(tls: nil, tcp: tcpOptions)
         }
-        if !body.isEmpty {
-            urlRequest.httpBody = body
+        params.preferNoProxies = true
+
+        let conn = NWConnection(host: NWEndpoint.Host(validatedIP), port: nwPort, using: params)
+        guard registerUpstream(conn) else {
+            conn.cancel()
+            throw ProxyError.socketEOF
+        }
+        defer {
+            conn.cancel()
+            unregisterUpstream(conn)
         }
 
-        let sem = DispatchSemaphore(value: 0)
-        var fetchedData: Data?
-        var fetchedResponse: URLResponse?
-        var fetchedError: Error?
-
-        let task = session.dataTask(with: urlRequest) { data, response, error in
-            fetchedData = data
-            fetchedResponse = response
-            fetchedError = error
-            sem.signal()
-        }
-        task.resume()
-        _ = sem.wait(timeout: .now() + 45)
-
-        if let fetchedError {
-            throw fetchedError
-        }
-        guard let httpResp = fetchedResponse as? HTTPURLResponse else {
-            throw ProxyError.invalidUpstreamResponse
-        }
-        let bodyData = fetchedData ?? Data()
-        guard bodyData.count <= Self.maxResponseBodyBytes else {
-            throw ProxyError.bodyTooLarge
-        }
-
-        var headerPairs: [(String, String)] = []
-        for (rawKey, rawVal) in httpResp.allHeaderFields {
-            let key = String(describing: rawKey)
-            let val = String(describing: rawVal)
-            if key.lowercased() == "set-cookie" {
-                for cookie in Self.splitCombinedSetCookieHeader(val) {
-                    headerPairs.append(("Set-Cookie", cookie))
+        // Wait for connection ready with bounded timeout.
+        let connectResult = LockedBox<Result<Void, Error>?>(nil)
+        let connectSem = DispatchSemaphore(value: 0)
+        conn.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                if connectResult.setIfNil(.success(())) { connectSem.signal() }
+            case .failed(let err):
+                if connectResult.setIfNil(.failure(ProxyError.tlsOrConnectFailure(err.localizedDescription))) {
+                    connectSem.signal()
                 }
-            } else {
-                headerPairs.append((key, val))
+            case .cancelled:
+                if connectResult.setIfNil(.failure(ProxyError.socketEOF)) { connectSem.signal() }
+            default:
+                break
+            }
+        }
+        conn.start(queue: networkQueue)
+
+        if connectSem.wait(timeout: .now() + 15) == .timedOut {
+            conn.cancel()
+            throw ProxyError.tlsOrConnectFailure("Connection timed out.")
+        }
+        switch connectResult.get() {
+        case .success:
+            break
+        case .failure(let err):
+            throw err
+        case nil:
+            throw ProxyError.tlsOrConnectFailure("Connection failed.")
+        }
+
+        // Serialize and send HTTP/1.1 request over the validated connection.
+        let reqWire = Self.buildUpstreamRequestWire(
+            method: method,
+            pathAndQuery: pathAndQuery,
+            host: sniHost,
+            port: port,
+            useTLS: useTLS,
+            headers: headers,
+            body: body
+        )
+        let sendBox = LockedBox<Error?>(nil)
+        let sendSem = DispatchSemaphore(value: 0)
+        conn.send(content: reqWire, completion: .contentProcessed { err in
+            sendBox.set(err)
+            sendSem.signal()
+        })
+        if sendSem.wait(timeout: .now() + 15) == .timedOut {
+            conn.cancel()
+            throw ProxyError.socketTimeout
+        }
+        if let sendErr = sendBox.get() {
+            throw ProxyError.tlsOrConnectFailure(sendErr.localizedDescription)
+        }
+
+        // Stream upstream response incrementally with strict header + body caps.
+        return try readUpstreamHTTPResponse(conn: conn, isHeadRequest: method == "HEAD", timeout: 30)
+    }
+
+    private func readUpstreamHTTPResponse(
+        conn: NWConnection,
+        isHeadRequest: Bool,
+        timeout: TimeInterval
+    ) throws -> UpstreamResponse {
+        let deadline = Date().addingTimeInterval(timeout)
+        var buffer = Data()
+        let delimiter = Data("\r\n\r\n".utf8)
+
+        func receiveChunk() throws -> (Data, Bool) {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else {
+                conn.cancel()
+                throw ProxyError.socketTimeout
+            }
+            let box = LockedBox<(Data, Bool, Error?)>((Data(), false, nil))
+            let sem = DispatchSemaphore(value: 0)
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, isComplete, error in
+                box.set((data ?? Data(), isComplete, error))
+                sem.signal()
+            }
+            if sem.wait(timeout: .now() + remaining) == .timedOut {
+                conn.cancel()
+                throw ProxyError.socketTimeout
+            }
+            let (chunk, isComplete, err) = box.get()
+            if let err, chunk.isEmpty {
+                throw err
+            }
+            return (chunk, isComplete)
+        }
+
+        var headerEndRange: Range<Data.Index>?
+        while headerEndRange == nil {
+            if let range = buffer.range(of: delimiter) {
+                headerEndRange = range
+                break
+            }
+            if buffer.count > Self.maxHeaderBytes {
+                throw ProxyError.invalidUpstreamResponse
+            }
+            let (chunk, isComplete) = try receiveChunk()
+            if !chunk.isEmpty {
+                buffer.append(chunk)
+            }
+            if isComplete && buffer.range(of: delimiter) == nil {
+                throw ProxyError.invalidUpstreamResponse
             }
         }
 
+        guard let range = headerEndRange else {
+            throw ProxyError.invalidUpstreamResponse
+        }
+        let headerData = Data(buffer[..<range.lowerBound])
+        var remainder = Data(buffer[range.upperBound...])
+
+        guard let headText = String(data: headerData, encoding: .isoLatin1),
+              let parsed = Self.parseUpstreamResponseHead(headText) else {
+            throw ProxyError.invalidUpstreamResponse
+        }
+
+        let noBodyStatus = isHeadRequest
+            || (100...199).contains(parsed.statusCode)
+            || parsed.statusCode == 204
+            || parsed.statusCode == 304
+        if noBodyStatus {
+            return UpstreamResponse(
+                statusCode: parsed.statusCode,
+                statusText: parsed.statusText,
+                headers: parsed.headers,
+                body: Data()
+            )
+        }
+
+        let lowerMap = Dictionary(
+            parsed.headers.map { ($0.0.lowercased(), $0.1) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        let isChunked = lowerMap["transfer-encoding"]?.lowercased().contains("chunked") == true
+        let contentLength: Int? = lowerMap["content-length"].flatMap {
+            Int($0.trimmingCharacters(in: .whitespaces))
+        }
+
+        let body: Data
+        if isChunked {
+            body = try readChunkedUpstreamBody(initial: remainder, receiveChunk: receiveChunk)
+        } else if let cl = contentLength {
+            guard cl >= 0, cl <= Self.maxResponseBodyBytes else {
+                throw ProxyError.bodyTooLarge
+            }
+            while remainder.count < cl {
+                let (chunk, isComplete) = try receiveChunk()
+                if !chunk.isEmpty {
+                    guard remainder.count + chunk.count <= Self.maxResponseBodyBytes else {
+                        throw ProxyError.bodyTooLarge
+                    }
+                    remainder.append(chunk)
+                }
+                if isComplete { break }
+            }
+            body = Data(remainder.prefix(cl))
+        } else {
+            if remainder.count > Self.maxResponseBodyBytes {
+                throw ProxyError.bodyTooLarge
+            }
+            while true {
+                let (chunk, isComplete) = try receiveChunk()
+                if !chunk.isEmpty {
+                    guard remainder.count + chunk.count <= Self.maxResponseBodyBytes else {
+                        throw ProxyError.bodyTooLarge
+                    }
+                    remainder.append(chunk)
+                }
+                if isComplete { break }
+            }
+            body = remainder
+        }
+
         return UpstreamResponse(
-            statusCode: httpResp.statusCode,
-            statusText: HTTPURLResponse.localizedString(forStatusCode: httpResp.statusCode).capitalized,
-            headers: headerPairs,
-            body: bodyData
+            statusCode: parsed.statusCode,
+            statusText: parsed.statusText,
+            headers: parsed.headers,
+            body: body
         )
     }
 
+    private func readChunkedUpstreamBody(
+        initial: Data,
+        receiveChunk: () throws -> (Data, Bool)
+    ) throws -> Data {
+        var raw = initial
+        var out = Data()
+        let crlf = Data("\r\n".utf8)
+
+        func ensureBytes(_ minCount: Int) throws {
+            while raw.count < minCount {
+                let (chunk, isComplete) = try receiveChunk()
+                if !chunk.isEmpty {
+                    raw.append(chunk)
+                }
+                if isComplete && raw.count < minCount {
+                    throw ProxyError.invalidUpstreamResponse
+                }
+            }
+        }
+
+        func readLine() throws -> String {
+            while true {
+                if let r = raw.range(of: crlf) {
+                    let line = Data(raw[..<r.lowerBound])
+                    raw.removeSubrange(..<r.upperBound)
+                    return String(data: line, encoding: .isoLatin1) ?? ""
+                }
+                if raw.count > 8192 { throw ProxyError.invalidUpstreamResponse }
+                let (chunk, isComplete) = try receiveChunk()
+                if !chunk.isEmpty { raw.append(chunk) }
+                if isComplete && raw.range(of: crlf) == nil {
+                    throw ProxyError.invalidUpstreamResponse
+                }
+            }
+        }
+
+        while true {
+            let line = try readLine()
+            let token = line.split(separator: ";", maxSplits: 1).first?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard let chunkLen = Int(token, radix: 16), chunkLen >= 0 else {
+                throw ProxyError.invalidUpstreamResponse
+            }
+            if chunkLen == 0 {
+                return out
+            }
+            guard chunkLen <= Self.maxResponseBodyBytes,
+                  out.count + chunkLen <= Self.maxResponseBodyBytes else {
+                throw ProxyError.bodyTooLarge
+            }
+            try ensureBytes(chunkLen + 2)
+            out.append(raw.prefix(chunkLen))
+            raw.removeFirst(chunkLen + 2)
+        }
+    }
+
+    static func parseUpstreamResponseHead(_ rawHeaderText: String) -> (statusCode: Int, statusText: String, headers: [(String, String)])? {
+        let lines = rawHeaderText.components(separatedBy: "\r\n")
+        guard let statusLine = lines.first, statusLine.hasPrefix("HTTP/") else { return nil }
+        let parts = statusLine.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+        guard parts.count >= 2, let code = Int(parts[1]), (100...599).contains(code) else {
+            return nil
+        }
+        let reason = parts.count >= 3 ? sanitizeHeaderText(String(parts[2])) : "OK"
+        var headers: [(String, String)] = []
+        for line in lines.dropFirst() {
+            if line.isEmpty { continue }
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = sanitizeHeaderText(String(line[..<colon]).trimmingCharacters(in: .whitespaces))
+            let val = sanitizeHeaderText(String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces))
+            guard isValidHeaderName(name) else { continue }
+            headers.append((name, val))
+        }
+        return (code, reason.isEmpty ? "OK" : reason, headers)
+    }
+
+    static func buildUpstreamRequestWire(
+        method: String,
+        pathAndQuery: String,
+        host: String,
+        port: Int,
+        useTLS: Bool,
+        headers: [(String, String)],
+        body: Data
+    ) -> Data {
+        let formattedHost = host.contains(":") ? "[\(host)]" : host
+        let defaultPort = useTLS ? 443 : 80
+        let hostHeader = port == defaultPort ? formattedHost : "\(formattedHost):\(port)"
+        let safeMethod = sanitizeHeaderText(method)
+        let safePath = sanitizeHeaderText(pathAndQuery.hasPrefix("/") ? pathAndQuery : "/\(pathAndQuery)")
+
+        var lines: [String] = [
+            "\(safeMethod) \(safePath) HTTP/1.1",
+            "Host: \(sanitizeHeaderText(hostHeader))",
+            "Accept-Encoding: gzip, deflate",
+            "Connection: close",
+        ]
+        for (name, val) in headers {
+            let safeName = sanitizeHeaderText(name)
+            let safeVal = sanitizeHeaderText(val)
+            guard isValidHeaderName(safeName) else { continue }
+            lines.append("\(safeName): \(safeVal)")
+        }
+        if !body.isEmpty {
+            lines.append("Content-Length: \(body.count)")
+        }
+        var out = Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
+        if !body.isEmpty {
+            out.append(body)
+        }
+        return out
+    }
+
     static func shouldFallbackToHTTP(for error: Error) -> Bool {
-        if let proxyErr = error as? ProxyError, case .tlsOrConnectFailure = proxyErr {
+        if let proxyErr = error as? ProxyError {
+            switch proxyErr {
+            case .tlsOrConnectFailure, .socketTimeout:
+                return true
+            default:
+                return false
+            }
+        }
+        if error is NWError {
             return true
         }
         let ns = error as NSError
-        guard ns.domain == NSURLErrorDomain else { return false }
-        let fallbackCodes: Set<Int> = [
-            NSURLErrorSecureConnectionFailed,
-            NSURLErrorServerCertificateHasBadDate,
-            NSURLErrorServerCertificateUntrusted,
-            NSURLErrorServerCertificateHasUnknownRoot,
-            NSURLErrorServerCertificateNotYetValid,
-            NSURLErrorClientCertificateRejected,
-            NSURLErrorClientCertificateRequired,
-            NSURLErrorCannotConnectToHost,
-            NSURLErrorTimedOut,
-            NSURLErrorNetworkConnectionLost,
-            NSURLErrorCannotLoadFromNetwork,
-        ]
-        return fallbackCodes.contains(ns.code)
+        return ns.domain == NSURLErrorDomain
     }
 
     private static func makeUpstreamURL(
@@ -883,11 +1275,12 @@ final class RetroWebProxy: @unchecked Sendable {
         requestHost: String = "",
         requestPath: String = "/",
         isHeadRequest: Bool = false
-    ) -> DowngradedResponse {
+    ) throws -> DowngradedResponse {
         let normalizedStatus = upstream.statusCode == 308 ? 301 : upstream.statusCode
-        let statusText = upstream.statusCode == 308
+        let rawStatusText = upstream.statusCode == 308
             ? "Moved Permanently"
             : (upstream.statusText.isEmpty ? "OK" : upstream.statusText)
+        let statusText = sanitizeHeaderText(rawStatusText)
 
         var contentType = ""
         var contentEncoding = ""
@@ -897,7 +1290,7 @@ final class RetroWebProxy: @unchecked Sendable {
             if lk == "content-encoding" { contentEncoding = v }
         }
 
-        var body = isHeadRequest ? Data() : decompressBodyIfNeeded(upstream.body, encoding: contentEncoding)
+        var body = isHeadRequest ? Data() : try decompressBodyIfNeeded(upstream.body, encoding: contentEncoding)
         var rewrittenContentType: String?
 
         if !isHeadRequest && !body.isEmpty {
@@ -938,19 +1331,22 @@ final class RetroWebProxy: @unchecked Sendable {
         var outHeaders: [(String, String)] = []
         var emittedContentType = false
         for (name, value) in upstream.headers {
-            let lower = name.lowercased()
+            let cleanName = sanitizeHeaderText(name)
+            guard isValidHeaderName(cleanName) else { continue }
+            let cleanVal = sanitizeHeaderText(value)
+            let lower = cleanName.lowercased()
             if strippedHeaders.contains(lower) {
                 continue
             }
             if lower == "location" {
-                outHeaders.append(("Location", downgradeHTTPSString(value)))
+                outHeaders.append(("Location", downgradeHTTPSString(cleanVal)))
             } else if lower == "set-cookie" {
-                outHeaders.append(("Set-Cookie", sanitizeSetCookieHeader(value)))
+                outHeaders.append(("Set-Cookie", sanitizeSetCookieHeader(cleanVal)))
             } else if lower == "content-type", let rewrittenContentType {
                 outHeaders.append(("Content-Type", rewrittenContentType))
                 emittedContentType = true
             } else {
-                outHeaders.append((name, value))
+                outHeaders.append((cleanName, cleanVal))
             }
         }
         if let rewrittenContentType, !emittedContentType {
@@ -961,16 +1357,26 @@ final class RetroWebProxy: @unchecked Sendable {
 
         return DowngradedResponse(
             statusCode: normalizedStatus,
-            statusText: statusText,
+            statusText: statusText.isEmpty ? "OK" : statusText,
             headers: outHeaders,
             body: body
         )
     }
 
+    static func sanitizeHeaderText(_ text: String) -> String {
+        text.replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\0", with: "")
+    }
+
     static func serializeHTTPResponse(_ response: DowngradedResponse, includeBody: Bool) -> Data {
-        var head = "HTTP/1.1 \(response.statusCode) \(response.statusText)\r\n"
+        let safeStatus = sanitizeHeaderText(response.statusText)
+        var head = "HTTP/1.1 \(response.statusCode) \(safeStatus.isEmpty ? "OK" : safeStatus)\r\n"
         for (name, value) in response.headers {
-            head += "\(name): \(value)\r\n"
+            let safeName = sanitizeHeaderText(name)
+            guard isValidHeaderName(safeName) else { continue }
+            let safeValue = sanitizeHeaderText(value)
+            head += "\(safeName): \(safeValue)\r\n"
         }
         head += "\r\n"
         var wire = Data(head.utf8)
@@ -1000,43 +1406,6 @@ final class RetroWebProxy: @unchecked Sendable {
             }
         }
         return kept.joined(separator: "; ")
-    }
-
-    /// Splits a Foundation-merged `Set-Cookie` header back into separate cookies,
-    /// avoiding splitting inside `Expires=Wed, 21 Oct 2026 07:28:00 GMT`.
-    static func splitCombinedSetCookieHeader(_ combined: String) -> [String] {
-        var cookies: [String] = []
-        var current = ""
-        var inExpires = false
-        let chars = Array(combined)
-        var i = 0
-        while i < chars.count {
-            let ch = chars[i]
-            if ch == "," {
-                if inExpires {
-                    current.append(ch)
-                    inExpires = false
-                } else {
-                    let trimmed = current.trimmingCharacters(in: .whitespaces)
-                    if !trimmed.isEmpty { cookies.append(trimmed) }
-                    current = ""
-                }
-            } else {
-                current.append(ch)
-                if ch == "=" {
-                    let suffix = current.lowercased()
-                    if suffix.hasSuffix("expires=") {
-                        inExpires = true
-                    }
-                } else if ch == ";" {
-                    inExpires = false
-                }
-            }
-            i += 1
-        }
-        let tail = current.trimmingCharacters(in: .whitespaces)
-        if !tail.isEmpty { cookies.append(tail) }
-        return cookies
     }
 
     static func downgradeHTTPSString(_ input: String) -> String {
@@ -1077,9 +1446,6 @@ final class RetroWebProxy: @unchecked Sendable {
         return data
     }
 
-    /// Unwraps `<noscript>...</noscript>` fallback content so classic browsers
-    /// without modern JS render images and content, while skipping redirect
-    /// `<noscript><meta http-equiv="refresh"...></noscript>` blocks.
     static func unwrapNonRedirectNoscript(_ html: String) -> String {
         guard let regex = try? NSRegularExpression(
             pattern: #"<noscript\b[^>]*>([\s\S]*?)</noscript>"#,
@@ -1106,8 +1472,6 @@ final class RetroWebProxy: @unchecked Sendable {
         return output
     }
 
-    /// Promotes `data-src` / `data-lazy-src` / `data-original` attributes on
-    /// `<img>` tags when `src` is absent or holds an inline placeholder.
     static func promoteLazyImages(_ html: String) -> String {
         guard let imgRegex = try? NSRegularExpression(
             pattern: #"<img\b[^>]*>"#,
@@ -1251,12 +1615,10 @@ final class RetroWebProxy: @unchecked Sendable {
     private static func isWebPOrAVIFMagic(_ data: Data) -> Bool {
         if data.count >= 12 {
             let b = [UInt8](data.prefix(12))
-            // RIFF....WEBP
             if b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46 &&
                 b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50 {
                 return true
             }
-            // ....ftypavif / ....ftypavis
             if b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70 &&
                 b[8] == 0x61 && b[9] == 0x76 && b[10] == 0x69 {
                 return true
@@ -1266,10 +1628,27 @@ final class RetroWebProxy: @unchecked Sendable {
     }
 
     static func transcodeModernImage(_ data: Data) -> (data: Data, mimeType: String)? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
             return nil
         }
+        // Inspect image dimensions before decoding to defend against decompression bombs.
+        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+           let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+           let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue {
+            guard w > 0, h > 0,
+                  w <= maxImageDimension,
+                  h <= maxImageDimension,
+                  Int64(w) * Int64(h) <= Int64(maxImagePixels) else {
+                return nil
+            }
+        }
+        guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              cgImage.width <= maxImageDimension,
+              cgImage.height <= maxImageDimension,
+              Int64(cgImage.width) * Int64(cgImage.height) <= Int64(maxImagePixels) else {
+            return nil
+        }
+
         let hasAlpha = imageHasAlphaChannel(cgImage)
         let targetType: CFString = hasAlpha
             ? (UTType.png.identifier as CFString)
@@ -1303,19 +1682,29 @@ final class RetroWebProxy: @unchecked Sendable {
 
     // MARK: - Body Decompression (gzip / deflate / br)
 
-    static func decompressBodyIfNeeded(_ data: Data, encoding: String) -> Data {
+    static func decompressBodyIfNeeded(_ data: Data, encoding: String) throws -> Data {
         let lower = encoding.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty, lower != "identity", !data.isEmpty else { return data }
         if lower.contains("gzip") {
-            return gunzipData(data) ?? data
+            guard let decoded = gunzipData(data) else {
+                throw ProxyError.decompressionFailed("gzip")
+            }
+            return decoded
         }
         if lower.contains("deflate") {
-            return decompressRaw(data, algorithm: COMPRESSION_ZLIB)
-                ?? (data.count > 2 ? decompressRaw(Data(data.dropFirst(2)), algorithm: COMPRESSION_ZLIB) : nil)
-                ?? data
+            if let raw = decompressRaw(data, algorithm: COMPRESSION_ZLIB) {
+                return raw
+            }
+            if data.count > 2, let stripped = decompressRaw(Data(data.dropFirst(2)), algorithm: COMPRESSION_ZLIB) {
+                return stripped
+            }
+            throw ProxyError.decompressionFailed("deflate")
         }
         if lower.contains("br") {
-            return decompressRaw(data, algorithm: COMPRESSION_BROTLI) ?? data
+            guard let decoded = decompressRaw(data, algorithm: COMPRESSION_BROTLI) else {
+                throw ProxyError.decompressionFailed("br")
+            }
+            return decoded
         }
         return data
     }
@@ -1327,20 +1716,20 @@ final class RetroWebProxy: @unchecked Sendable {
         }
         let flags = bytes[3]
         var idx = 10
-        if (flags & 0x04) != 0 { // FEXTRA
+        if (flags & 0x04) != 0 {
             guard idx + 2 <= bytes.count else { return nil }
             let xlen = Int(bytes[idx]) | (Int(bytes[idx + 1]) << 8)
             idx += 2 + xlen
         }
-        if (flags & 0x08) != 0 { // FNAME
+        if (flags & 0x08) != 0 {
             while idx < bytes.count && bytes[idx] != 0 { idx += 1 }
             idx += 1
         }
-        if (flags & 0x10) != 0 { // FCOMMENT
+        if (flags & 0x10) != 0 {
             while idx < bytes.count && bytes[idx] != 0 { idx += 1 }
             idx += 1
         }
-        if (flags & 0x02) != 0 { // FHCRC
+        if (flags & 0x02) != 0 {
             idx += 2
         }
         guard idx < bytes.count - 8 else { return nil }
@@ -1402,10 +1791,40 @@ final class RetroWebProxy: @unchecked Sendable {
 
     // MARK: - Internal Helpers
 
+    private final class LockedBox<T>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: T
+
+        init(_ initial: T) {
+            self.value = initial
+        }
+
+        func get() -> T {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
+
+        func set(_ newValue: T) {
+            lock.lock()
+            value = newValue
+            lock.unlock()
+        }
+
+        func setIfNil<U>(_ newValue: U) -> Bool where T == U? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard value == nil else { return false }
+            value = newValue
+            return true
+        }
+    }
+
     enum ProxyError: LocalizedError {
         case invalidHTTP
         case bodyTooLarge
         case invalidUpstreamResponse
+        case decompressionFailed(String)
         case tlsOrConnectFailure(String)
         case socketEOF
         case socketTimeout
@@ -1414,25 +1833,12 @@ final class RetroWebProxy: @unchecked Sendable {
             switch self {
             case .invalidHTTP: return "Malformed HTTP message."
             case .bodyTooLarge: return "Message body exceeded size limit."
-            case .invalidUpstreamResponse: return "Upstream server returned a non-HTTP response."
+            case .invalidUpstreamResponse: return "Upstream server returned an invalid HTTP response."
+            case .decompressionFailed(let enc): return "Could not decompress \(enc) upstream payload."
             case .tlsOrConnectFailure(let msg): return msg
             case .socketEOF: return "Connection closed."
             case .socketTimeout: return "Connection timed out."
             }
-        }
-    }
-
-    private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-        func urlSession(
-            _ session: URLSession,
-            task: URLSessionTask,
-            willPerformHTTPRedirection response: HTTPURLResponse,
-            newRequest request: URLRequest,
-            completionHandler: @escaping (URLRequest?) -> Void
-        ) {
-            // Return the 3xx response to the downgrade pipeline so Location:
-            // is rewritten to http:// and every hop passes SSRF validation.
-            completionHandler(nil)
         }
     }
 

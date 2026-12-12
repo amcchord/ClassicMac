@@ -230,6 +230,8 @@ final class GuestScreenNSView: NSView {
             guard let self else { return }
             self.lastPresentedGeneration = 0
             self.lastFrameContents = nil
+            self.sharpBilinearRenderer?.layer.isHidden = true
+            self.imageLayer.isHidden = false
             self.imageLayer.contents = nil
             self.cursorLayer.contents = nil
             self.cursorLayer.isHidden = true
@@ -380,6 +382,9 @@ final class GuestScreenNSView: NSView {
         super.layout()
         guard surfaceSize.width > 0, surfaceSize.height > 0 else {
             imageRect = .zero
+            usesSharpBilinear = false
+            sharpBilinearRenderer?.layer.isHidden = true
+            imageLayer.isHidden = false
             imageLayer.frame = bounds
             updateCursorLayer()
             return

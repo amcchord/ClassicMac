@@ -364,6 +364,7 @@ final class VMStore: ObservableObject {
         duplicated.id = UUID()
         duplicated.name = newName
         duplicated.bundleURL = destination
+        Self.remapInBundlePaths(in: &duplicated, from: sourceBundle, to: destination)
 
         guard save(duplicated) else {
             try? fm.removeItem(at: destination)
@@ -372,6 +373,26 @@ final class VMStore: ObservableObject {
         NSDocumentController.shared.noteNewRecentDocumentURL(destination)
         selectedID = duplicated.id
         return duplicated
+    }
+
+    private nonisolated static func remapPath(_ path: String?, from sourceBundle: URL, to destBundle: URL) -> String? {
+        guard let path, !path.isEmpty else { return path }
+        let srcRoot = sourceBundle.standardizedFileURL.resolvingSymlinksInPath().path
+        let srcPrefix = srcRoot.hasSuffix("/") ? srcRoot : srcRoot + "/"
+        let resolved = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+        guard resolved.hasPrefix(srcPrefix) else { return path }
+        let relative = String(resolved.dropFirst(srcPrefix.count))
+        return destBundle.standardizedFileURL.appendingPathComponent(relative).path
+    }
+
+    private nonisolated static func remapInBundlePaths(in config: inout VMConfig, from sourceBundle: URL, to destBundle: URL) {
+        config.cdImagePath = remapPath(config.cdImagePath, from: sourceBundle, to: destBundle)
+        config.floppyImagePath = remapPath(config.floppyImagePath, from: sourceBundle, to: destBundle)
+        config.pippinROMPath = remapPath(config.pippinROMPath, from: sourceBundle, to: destBundle)
+        config.g5GraphicsROMPath = remapPath(config.g5GraphicsROMPath, from: sourceBundle, to: destBundle)
+        if let extras = config.extraDiskPaths {
+            config.extraDiskPaths = extras.compactMap { remapPath($0, from: sourceBundle, to: destBundle) }
+        }
     }
 
     func uniqueDuplicateName(basedOn baseName: String) -> String {
