@@ -192,7 +192,7 @@ jobs:
         if: inputs.use_github_runner
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential ninja-build python3-venv python3-pip libglib2.0-dev libpixman-1-dev libslirp-dev libgcrypt20-dev libpng-dev libzstd-dev libpulse-dev libasound2-dev libegl1-mesa-dev libgles2-mesa-dev patchelf xvfb libgtk-3-0t64 libnss3 libgbm1 libasound2t64 libatk-bridge2.0-0t64 libfuse2t64 fuse3 qt6-base-dev qt6-base-dev-tools qt6-qpa-plugins qt6-wayland libssl-dev zlib1g-dev cmake p7zip-full
+          sudo apt-get install -y build-essential ninja-build python3-venv python3-pip libglib2.0-dev libpixman-1-dev libslirp-dev libgcrypt20-dev libfdt1 libpng-dev libzstd-dev libpulse-dev libasound2-dev libegl1-mesa-dev libgles2-mesa-dev patchelf xvfb libgtk-3-0t64 libnss3 libgbm1 libasound2t64 libatk-bridge2.0-0t64 libfuse2t64 fuse3 qt6-base-dev qt6-base-dev-tools qt6-qpa-plugins qt6-wayland libssl-dev zlib1g-dev cmake p7zip-full
       - name: Stage Linux runtime and combined QEMU source archive
         run: |
           chmod +x \
