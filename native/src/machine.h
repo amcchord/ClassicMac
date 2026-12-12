@@ -32,6 +32,16 @@ QString resolvePippinROM(const Machine &m);
 QString g5GraphicsROMPath(const QString &card);
 QString resolveG5GraphicsROM(const Machine &m,
                              const QString &cardOverride = {});
+inline constexpr int kMaxExtraDisks = 4;
+struct OpticalDrive {
+  QString devicePath;
+  QString label;
+  QString volumeName;
+  bool hasMedia = false;
+};
+QList<OpticalDrive> detectHostOpticalDrives();
+bool isHostOpticalPath(const QString &path);
+bool supportsExtraDisks(const QString &family);
 bool supportsHostSharing();
 QString sanitizedName(const QString &raw);
 QProcessEnvironment hostEnvironment();

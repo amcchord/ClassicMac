@@ -271,4 +271,19 @@ final class MediaStateTests: XCTestCase {
             XCTAssertFalse(controller.busyIDs.contains(config.id))
         }
     }
+
+    func testHostOpticalDrivePathMatchingAndValidation() {
+        XCTAssertTrue(HostOpticalDrive.isHostOpticalPath("/dev/rdisk4"))
+        XCTAssertTrue(HostOpticalDrive.isHostOpticalPath("/dev/disk4"))
+        XCTAssertTrue(HostOpticalDrive.isHostOpticalPath("/dev/sr0"))
+        XCTAssertTrue(HostOpticalDrive.isHostOpticalPath("/dev/cdrom"))
+        XCTAssertFalse(HostOpticalDrive.isHostOpticalPath("/tmp/disc.iso"))
+        XCTAssertFalse(HostOpticalDrive.isHostOpticalPath("disk4"))
+        XCTAssertFalse(HostOpticalDrive.isHostOpticalPath("/dev/rdisk4\nquit"))
+
+        _ = HostOpticalDrive.detect()
+        XCTAssertNoThrow(try MediaCommand.validateImage("/dev/cdrom", device: .disc))
+        XCTAssertThrowsError(try MediaCommand.validateImage("/dev/rdisk99999", device: .disc))
+        XCTAssertThrowsError(try MediaCommand.validateImage("/dev/cdrom", device: .floppy))
+    }
 }

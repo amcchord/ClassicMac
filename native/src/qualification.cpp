@@ -1644,6 +1644,155 @@ int selfTest(const QString &fixtures, const QString &output) {
                 "CLI cached ZIP ISO payload matches");
       }
     }
+
+    // Issue #64 (localtime RTC), #60 (extraDiskPaths), #61 (physical CD/DVD), #59 (host sharing)
+    {
+      require(Model::supportsHostSharing(), "supportsHostSharing must be enabled on all platforms");
+      require(Model::supportsExtraDisks("powerMacG4") &&
+                  Model::supportsExtraDisks("quadra800") &&
+                  Model::supportsExtraDisks("powerMacOSX") &&
+                  Model::supportsExtraDisks("powerMacG5") &&
+                  !Model::supportsExtraDisks("pippin") &&
+                  !Model::supportsExtraDisks("powerMac7500"),
+              "supportsExtraDisks family check failed");
+
+      // Localtime RTC for Classic guests only
+      const auto g4Args = Model::argumentsFor({"/fixture/Test.classic", Model::freshConfig("G4", "powerMacG4")}, 6000, true);
+      const auto qArgs = Model::argumentsFor({"/fixture/Test.classic", Model::freshConfig("Q", "quadra800")}, 6000, true);
+      const auto pipArgs = Model::argumentsFor({"/fixture/Test.classic", Model::freshConfig("Pip", "pippin")}, 6000, true);
+      const auto osxArgs = Model::argumentsFor({"/fixture/Test.classic", Model::freshConfig("OSX", "powerMacOSX")}, 6000, true);
+      const auto g5Args = Model::argumentsFor({"/fixture/Test.classic", Model::freshConfig("G5", "powerMacG5")}, 6000, true);
+      auto rtcVal = [](const QStringList &a) {
+        const int idx = a.indexOf("-rtc");
+        return (idx >= 0 && idx + 1 < a.size()) ? a[idx + 1] : QString();
+      };
+      require(rtcVal(g4Args) == "base=localtime" &&
+                  rtcVal(qArgs) == "base=localtime" &&
+                  rtcVal(pipArgs) == "base=localtime" &&
+                  rtcVal(osxArgs) == "base=utc" &&
+                  rtcVal(g5Args) == "base=utc",
+              "RTC base parity mismatch across machine families");
+
+      // extraDiskPaths validation
+      auto expectValidateFail = [](const QJsonObject &obj, const QString &msg) {
+        bool threw = false;
+        try { (void)Model::validate(obj); } catch (const std::exception &) { threw = true; }
+        require(threw, msg);
+      };
+      auto tooMany = Model::freshConfig("TooMany", "powerMacG4");
+      tooMany["extraDiskPaths"] = QJsonArray{"/a.img", "/b.img", "/c.img", "/d.img", "/e.img"};
+      expectValidateFail(tooMany, "Must reject >4 extraDiskPaths");
+      auto emptyDisk = Model::freshConfig("Empty", "powerMacG4");
+      emptyDisk["extraDiskPaths"] = QJsonArray{"  "};
+      expectValidateFail(emptyDisk, "Must reject empty extraDiskPaths");
+      auto ctrlDisk = Model::freshConfig("Ctrl", "powerMacG4");
+      ctrlDisk["extraDiskPaths"] = QJsonArray{QString("/bad\ndisk.img")};
+      expectValidateFail(ctrlDisk, "Must reject control chars in extraDiskPaths");
+      auto dupDisk = Model::freshConfig("Dup", "powerMacG4");
+      dupDisk["extraDiskPaths"] = QJsonArray{"/tmp/a.img", "/tmp/a.img"};
+      expectValidateFail(dupDisk, "Must reject duplicate extraDiskPaths");
+      auto bootCollision = Model::freshConfig("BootCol", "powerMacG4");
+      bootCollision["extraDiskPaths"] = QJsonArray{"disk.img"};
+      expectValidateFail(bootCollision, "Must reject boot diskImageName collision");
+
+      auto pipExtra = Model::freshConfig("PipExtra", "pippin");
+      pipExtra["extraDiskPaths"] = QJsonArray{"/tmp/a.img"};
+      require(!Model::validate(pipExtra).contains("extraDiskPaths"),
+              "Pippin must strip extraDiskPaths");
+      auto copExtra = Model::freshConfig("CopExtra", "powerMac7500");
+      copExtra["extraDiskPaths"] = QJsonArray{"/tmp/a.img"};
+      require(!Model::validate(copExtra).contains("extraDiskPaths"),
+              "Copland must strip extraDiskPaths");
+
+      // Extra disk argument generation across all 4 supported families
+      const QJsonArray fourDisks{"/tmp/d1.img", "/tmp/d2.qcow2", "/tmp/d3.img", "/tmp/d4.QCOW2"};
+
+      auto qExtraCfg = Model::freshConfig("QExtra", "quadra800");
+      qExtraCfg["extraDiskPaths"] = fourDisks;
+      const auto qExtraArgs = Model::argumentsFor({"/fixture/Q.classic", qExtraCfg}, 6000, true);
+      require(qExtraArgs.contains("scsi-hd,scsi-id=1,drive=extra0") &&
+                  qExtraArgs.contains("scsi-hd,scsi-id=2,drive=extra1") &&
+                  qExtraArgs.contains("scsi-hd,scsi-id=5,drive=extra2") &&
+                  qExtraArgs.contains("scsi-hd,scsi-id=6,drive=extra3") &&
+                  qExtraArgs.contains("file=/tmp/d1.img,media=disk,format=raw,if=none,id=extra0") &&
+                  qExtraArgs.contains("file=/tmp/d2.qcow2,media=disk,format=qcow2,if=none,id=extra1") &&
+                  qExtraArgs.contains("file=/tmp/d4.QCOW2,media=disk,format=qcow2,if=none,id=extra3"),
+              "Quadra extraDiskPaths SCSI attachment mismatch");
+
+      auto g4ExtraCfg = Model::freshConfig("G4Extra", "powerMacG4");
+      g4ExtraCfg["tabletInput"] = false;
+      g4ExtraCfg["toolsCDInserted"] = false;
+      g4ExtraCfg["extraDiskPaths"] = fourDisks;
+      const auto g4ExtraArgs = Model::argumentsFor({"/fixture/G4.classic", g4ExtraCfg}, 6000, true);
+      require(g4ExtraArgs.contains("file=/tmp/d1.img,format=raw,media=disk,index=1") &&
+                  g4ExtraArgs.contains("file=/tmp/d2.qcow2,format=qcow2,if=none,id=extra1") &&
+                  g4ExtraArgs.contains("virtio-blk-pci,drive=extra1,addr=0x15") &&
+                  g4ExtraArgs.contains("virtio-blk-pci,drive=extra2,addr=0x16") &&
+                  g4ExtraArgs.contains("virtio-blk-pci,drive=extra3,addr=0x17") &&
+                  g4ExtraArgs.contains("boot-command=init-program go"),
+              "Power Mac G4 extraDiskPaths IDE + VirtIO attachment mismatch");
+
+      auto g4LegacyExtra = g4ExtraCfg;
+      g4LegacyExtra["useVirtioDisk"] = true;
+      g4LegacyExtra["useG4CPU"] = false;
+      const auto g4LegArgs = Model::argumentsFor({"/fixture/G4L.classic", g4LegacyExtra}, 6000, true);
+      require(g4LegArgs.contains("virtio-blk-pci,drive=extra0,addr=0x15") &&
+                  g4LegArgs.contains("virtio-blk-pci,drive=extra1,addr=0x16") &&
+                  g4LegArgs.contains("virtio-blk-pci,drive=extra2,addr=0x17") &&
+                  g4LegArgs.contains("virtio-blk-pci,drive=extra3,addr=0x18"),
+              "Legacy Power Mac G4 extraDiskPaths VirtIO slot allocation mismatch");
+
+      auto osxExtraCfg = Model::freshConfig("OSXExtra", "powerMacOSX");
+      osxExtraCfg["extraDiskPaths"] = fourDisks;
+      const auto osxExtraArgs = Model::argumentsFor({"/fixture/OSX.classic", osxExtraCfg}, 6000, true);
+      require(osxExtraArgs.contains("file=/tmp/d1.img,format=raw,media=disk,index=1") &&
+                  osxExtraArgs.contains("file=/tmp/d2.qcow2,format=qcow2,media=disk,index=3") &&
+                  osxExtraArgs.contains("usb-hub,id=osx-hub,bus=osx-usb.0") &&
+                  osxExtraArgs.contains("usb-storage,bus=osx-usb.0,port=3.1,drive=extra2") &&
+                  osxExtraArgs.contains("usb-storage,bus=osx-usb.0,port=3.2,drive=extra3"),
+              "Power Mac OS X extraDiskPaths attachment mismatch");
+
+      auto g5ExtraCfg = Model::freshConfig("G5Extra", "powerMacG5");
+      g5ExtraCfg["extraDiskPaths"] = fourDisks;
+      const auto g5ExtraArgs = Model::argumentsFor({"/fixture/G5.classic", g5ExtraCfg}, 6000, true);
+      require(g5ExtraArgs.contains("ide-hd,bus=sata.1,drive=sata1") &&
+                  g5ExtraArgs.contains("ide-hd,bus=ide.2,unit=1,drive=extra1") &&
+                  g5ExtraArgs.contains("usb-storage,bus=usb-bus.2,drive=extra2") &&
+                  g5ExtraArgs.contains("usb-storage,bus=usb-bus.2,drive=extra3"),
+              "Power Mac G5 extraDiskPaths attachment mismatch");
+
+      // Physical optical drive path detection & QEMU driver format
+      (void)Model::detectHostOpticalDrives();
+#ifdef Q_OS_WIN
+      require(Model::isHostOpticalPath("\\\\.\\D:") &&
+                  !Model::isHostOpticalPath("C:\\disc.iso"),
+              "Windows isHostOpticalPath check failed");
+      auto optCdCfg = Model::freshConfig("OptCD", "powerMacG4");
+      optCdCfg["cdImagePath"] = "\\\\.\\D:";
+      const auto optCdArgs = Model::argumentsFor({"/fixture/Opt.classic", optCdCfg}, 6000, true);
+      require(optCdArgs.contains("if=ide,index=3,media=cdrom,id=cd0,readonly=on,file=\\\\.\\D:,format=host_device"),
+              "Windows optical drive format=host_device missing");
+      auto winSndCfg = Model::freshConfig("WinAudio", "powerMacG4");
+      winSndCfg["sound"] = true;
+      winSndCfg["sharedFolderPath"] = "C:\\Users\\Test,User\\Share";
+      const auto winArgs = Model::qemuArguments({"/fixture/Win.classic", winSndCfg}, 6000);
+      require(winArgs.contains("dsound,id=snd0,latency=50000") &&
+                  winArgs.contains("local,id=share0,security_model=none,path=C:/Users/Test,,User/Share,macos_compat=on"),
+              "Windows dsound latency or 9pfs macos_compat/path escaping mismatch");
+#else
+      require(Model::isHostOpticalPath("/dev/sr0") &&
+                  Model::isHostOpticalPath("/dev/cdrom") &&
+                  !Model::isHostOpticalPath("/tmp/disc.iso"),
+              "POSIX isHostOpticalPath check failed");
+#ifdef Q_OS_LINUX
+      auto optCdCfg = Model::freshConfig("OptCD", "powerMacG4");
+      optCdCfg["cdImagePath"] = "/dev/sr0";
+      const auto optCdArgs = Model::argumentsFor({"/fixture/Opt.classic", optCdCfg}, 6000, true);
+      require(optCdArgs.contains("if=ide,index=3,media=cdrom,id=cd0,readonly=on,file=/dev/sr0,format=host_cdrom"),
+              "Linux optical drive format=host_cdrom missing");
+#endif
+#endif
+    }
   }
   if (!output.isEmpty())
     Model::writeJSON(output + "/self-test.json",
@@ -2177,9 +2326,11 @@ public:
         auto w = QApplication::activeModalWidget();
         if (!w) w = QApplication::activeWindow();
         if (w) {
-          auto combos = w->findChildren<PCombo *>();
+          auto combos = step.contains("object")
+                            ? QList<PCombo *>{qobject_cast<PCombo *>(namedWidget(step))}
+                            : w->findChildren<PCombo *>();
           combos.erase(std::remove_if(combos.begin(), combos.end(),
-              [](PCombo *combo) { return !combo->isVisible(); }), combos.end());
+              [](PCombo *combo) { return !combo || !combo->isVisible(); }), combos.end());
           const int i = step.value("index").toInt();
           if (i >= 0 && i < combos.size()) {
             combos[i]->showPopup();

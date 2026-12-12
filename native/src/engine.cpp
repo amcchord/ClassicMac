@@ -13,6 +13,9 @@
 #include <limits>
 #include <utility>
 #include <vector>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
 using Model::fail;
 namespace {
 bool readDiskBytes(QFile &f, quint64 offset, int count, quint64 fileSize,
@@ -508,9 +511,12 @@ void Engine::start() {
   const bool sharing =
       !cdBoot && family != "powerMacOSX" &&
       !machine.config["sharedFolderPath"].toString().isEmpty();
+  const auto extraDiskArr = machine.config["extraDiskPaths"].toArray();
+  const bool hasVirtioExtraDisks =
+      ppc && (legacy ? !extraDiskArr.isEmpty() : extraDiskArr.size() > 1);
   const bool needsNdrvLoader =
       ppc && (tools || machine.config["tabletInput"].toBool() || ati ||
-              legacy || compatCD || sharing);
+              legacy || compatCD || sharing || hasVirtioExtraDisks);
 
   auto executable = family == "quadra800"    ? "qemu-system-m68k"
                     : family == "powerMacOSX" ? "qemu-system-ppc-osx"
@@ -629,17 +635,40 @@ void Engine::start() {
   }
   if (tools)
     requireRuntimeFile("ClassicMacTools.iso");
-#ifndef Q_OS_WIN
   if (sharing) {
     const QFileInfo sf(machine.config["sharedFolderPath"].toString());
     if (!sf.exists() || !sf.isDir())
       fail("The shared folder could not be found. Choose it again in Media.");
   }
+  const QString cdPath = machine.config["cdImagePath"].toString();
+  if (!cdPath.isEmpty()) {
+    if (Model::isHostOpticalPath(cdPath)) {
+#ifdef Q_OS_WIN
+      const QString trimmed = cdPath.trimmed();
+      const wchar_t root[4] = {
+          static_cast<wchar_t>(trimmed.at(4).toUpper().unicode()), L':', L'\\',
+          L'\0'};
+      if (GetDriveTypeW(root) != DRIVE_CDROM)
+        fail("The selected physical optical drive is not available.");
+#else
+      if (cdPath != QLatin1String("/dev/cdrom") && !QFileInfo::exists(cdPath))
+        fail("The selected physical optical drive is not available.");
 #endif
-  for (auto key : {"cdImagePath", "floppyImagePath"})
-    if (!machine.config[key].toString().isEmpty() &&
-        !QFileInfo(machine.config[key].toString()).isFile())
+    } else if (!QFileInfo(cdPath).isFile()) {
       fail("The attached media image is missing. Choose it again in Media.");
+    }
+  }
+  const QString floppyPath = machine.config["floppyImagePath"].toString();
+  if (!floppyPath.isEmpty() && !QFileInfo(floppyPath).isFile())
+    fail("The attached media image is missing. Choose it again in Media.");
+  if (Model::supportsExtraDisks(family)) {
+    for (const auto &entry : extraDiskArr) {
+      const QString extraPath = entry.toString();
+      if (!QFileInfo(extraPath).isFile())
+        fail("An attached additional hard drive image is missing (" +
+             QFileInfo(extraPath).fileName() + "). Update it in Get Info.");
+    }
+  }
 
   initializing = true;
   auto guard = qScopeGuard([&] {
@@ -949,10 +978,18 @@ void Engine::insertMedia(const QString &device, const QString &path, bool force,
       fail("Mac OS is currently using the current disc. Eject it from the Mac desktop first, or choose Force Replace.");
   }
 
+  QString format = QStringLiteral("raw");
+  if (device == "cd0" && Model::isHostOpticalPath(path)) {
+#ifdef Q_OS_LINUX
+    format = QStringLiteral("host_cdrom");
+#else
+    format = QStringLiteral("host_device");
+#endif
+  }
   command("blockdev-change-medium",
           {{"device", device},
            {"filename", path},
-           {"format", "raw"},
+           {"format", format},
            {"force", device != "fd0" && (force || !drive.locked || drive.trayOpen)},
            {"read-only-mode",
             device == "fd0" ? QStringLiteral("read-write")

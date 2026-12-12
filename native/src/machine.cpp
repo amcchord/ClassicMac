@@ -6,6 +6,14 @@
 #include <io.h>
 #include <windows.h>
 #include <winioctl.h>
+#elif defined(Q_OS_LINUX)
+#include <fcntl.h>
+#include <linux/cdrom.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#elif defined(Q_OS_MACOS)
+#include <sys/stat.h>
 #endif
 namespace Model {
 QString runtime() {
@@ -443,6 +451,46 @@ QJsonObject validate(QJsonObject c) {
       c["bootFromCD"].toBool()) {
     c["bootFromFloppy"] = false;
   }
+  if (c.contains("extraDiskPaths") && !c["extraDiskPaths"].isNull()) {
+    if (!c["extraDiskPaths"].isArray())
+      fail("Invalid extraDiskPaths option.");
+    if (copland || pippin) {
+      c.remove("extraDiskPaths");
+    } else {
+      const auto rawArr = c["extraDiskPaths"].toArray();
+      if (rawArr.size() > kMaxExtraDisks)
+        fail("At most 4 additional hard drives are supported.");
+      const QString bootDiskName = c["diskImageName"].toString();
+      QSet<QString> seenPaths;
+      QJsonArray cleanedDisks;
+      for (const auto &entry : rawArr) {
+        if (!entry.isString())
+          fail("Invalid extraDiskPaths entry.");
+        const QString rawPath = entry.toString();
+        if (rawPath.contains(QRegularExpression("[\\x00-\\x1f\\x7f]")))
+          fail("Invalid additional hard drive path.");
+        const QString trimmed = rawPath.trimmed();
+        if (trimmed.isEmpty())
+          fail("Additional hard drive path cannot be empty.");
+        if (trimmed == bootDiskName)
+          fail("The boot hard drive cannot be attached again as an additional drive.");
+        QString norm = QDir::cleanPath(trimmed);
+#ifdef Q_OS_WIN
+        norm = norm.toLower();
+#endif
+        if (seenPaths.contains(norm))
+          fail("Duplicate additional hard drive path.");
+        seenPaths.insert(norm);
+        cleanedDisks.append(trimmed);
+      }
+      if (cleanedDisks.isEmpty())
+        c.remove("extraDiskPaths");
+      else
+        c["extraDiskPaths"] = cleanedDisks;
+    }
+  } else {
+    c.remove("extraDiskPaths");
+  }
   return c;
 }
 QJsonObject freshConfig(QString name, QString family) {
@@ -609,12 +657,134 @@ bool supportedVersion(const QString &minimum) {
   }
   return true;
 }
-bool supportsHostSharing() {
+bool supportsExtraDisks(const QString &family) {
+  return family != QLatin1String("pippin") &&
+         family != QLatin1String("powerMac7500");
+}
+bool isHostOpticalPath(const QString &path) {
+  const QString trimmed = path.trimmed();
+  if (trimmed.isEmpty() ||
+      trimmed.contains(QRegularExpression("[\\x00-\\x1f\\x7f]")))
+    return false;
 #ifdef Q_OS_WIN
-  return false;
+  return QRegularExpression("^(?:\\\\\\\\\\.\\\\|//\\./)[A-Za-z]:$")
+      .match(trimmed)
+      .hasMatch();
 #else
-  return true;
+  if (trimmed == QLatin1String("/dev/cdrom"))
+    return true;
+  return QRegularExpression(
+             "^/dev/(?:sr[0-9]+|scd[0-9]+|cdrom[0-9]*|r?disk[0-9]+)$")
+      .match(trimmed)
+      .hasMatch();
 #endif
+}
+QList<OpticalDrive> detectHostOpticalDrives() {
+  QList<OpticalDrive> drives;
+#ifdef Q_OS_WIN
+  wchar_t driveBuf[512] = {0};
+  const DWORD len = GetLogicalDriveStringsW(511, driveBuf);
+  const UINT prevMode =
+      SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+  for (const wchar_t *p = driveBuf; len > 0 && *p != L'\0';
+       p += wcslen(p) + 1) {
+    if (GetDriveTypeW(p) != DRIVE_CDROM)
+      continue;
+    const QChar letter = QChar(p[0]).toUpper();
+    OpticalDrive drive;
+    drive.devicePath = QStringLiteral("\\\\.\\%1:").arg(letter);
+    wchar_t volBuf[MAX_PATH + 1] = {0};
+    if (GetVolumeInformationW(p, volBuf, MAX_PATH + 1, nullptr, nullptr,
+                              nullptr, nullptr, 0)) {
+      drive.hasMedia = true;
+      drive.volumeName = QString::fromWCharArray(volBuf).trimmed();
+    }
+    drive.label =
+        drive.hasMedia && !drive.volumeName.isEmpty()
+            ? QStringLiteral("%1: — %2").arg(letter, drive.volumeName)
+            : QStringLiteral("%1: (CD/DVD Drive)").arg(letter);
+    drives.append(drive);
+  }
+  SetErrorMode(prevMode);
+#elif defined(Q_OS_LINUX)
+  QMap<QString, QString> labelsByTarget;
+  const QDir byLabelDir(QStringLiteral("/dev/disk/by-label"));
+  if (byLabelDir.exists()) {
+    for (const QFileInfo &info :
+         byLabelDir.entryInfoList(QDir::Files | QDir::System)) {
+      const QString target = info.canonicalFilePath();
+      if (!target.isEmpty() && !labelsByTarget.contains(target)) {
+        QString vol = info.fileName();
+        vol.replace(QStringLiteral("\\x20"), QStringLiteral(" "));
+        labelsByTarget.insert(target, vol);
+      }
+    }
+  }
+  QSet<QString> seenCanonical;
+  QStringList candidates;
+  for (int i = 0; i < 16; ++i)
+    candidates << QStringLiteral("/dev/sr%1").arg(i);
+  candidates << QStringLiteral("/dev/cdrom");
+  for (const QString &cand : candidates) {
+    const QByteArray native = QFile::encodeName(cand);
+    struct stat st {};
+    if (::stat(native.constData(), &st) != 0 || !S_ISBLK(st.st_mode))
+      continue;
+    const QString canon = QFileInfo(cand).canonicalFilePath();
+    const QString dedupKey = canon.isEmpty() ? cand : canon;
+    if (seenCanonical.contains(dedupKey))
+      continue;
+    seenCanonical.insert(dedupKey);
+
+    OpticalDrive drive;
+    drive.devicePath = cand;
+    const QString blockName = QFileInfo(dedupKey).fileName();
+    auto readSysText = [](const QString &sysPath) -> QString {
+      QFile f(sysPath);
+      if (!f.open(QFile::ReadOnly))
+        return {};
+      return QString::fromUtf8(f.readAll()).trimmed();
+    };
+    const QString vendor = readSysText(
+        QStringLiteral("/sys/block/%1/device/vendor").arg(blockName));
+    const QString model = readSysText(
+        QStringLiteral("/sys/block/%1/device/model").arg(blockName));
+    const QString hw = QStringList{vendor, model}
+                           .join(' ')
+                           .simplified();
+    const int fd = ::open(native.constData(), O_RDONLY | O_NONBLOCK);
+    if (fd >= 0) {
+      drive.hasMedia =
+          (::ioctl(fd, CDROM_DRIVE_STATUS, CDSL_CURRENT) == CDS_DISC_OK);
+      ::close(fd);
+    }
+    drive.volumeName = labelsByTarget.value(dedupKey);
+    if (drive.hasMedia && !drive.volumeName.isEmpty() && !hw.isEmpty())
+      drive.label =
+          QStringLiteral("%1 (%2 — %3)").arg(drive.volumeName, hw, cand);
+    else if (drive.hasMedia && !drive.volumeName.isEmpty())
+      drive.label = QStringLiteral("%1 (%2)").arg(drive.volumeName, cand);
+    else if (!hw.isEmpty())
+      drive.label = QStringLiteral("%1 (%2)").arg(hw, cand);
+    else
+      drive.label = QStringLiteral("Optical Drive (%1)").arg(cand);
+    drives.append(drive);
+  }
+#elif defined(Q_OS_MACOS)
+  const QByteArray cdPath("/dev/cdrom");
+  struct stat st {};
+  if (::stat(cdPath.constData(), &st) == 0 &&
+      (S_ISCHR(st.st_mode) || S_ISBLK(st.st_mode))) {
+    OpticalDrive drive;
+    drive.devicePath = QStringLiteral("/dev/cdrom");
+    drive.label = QStringLiteral("Optical Drive (/dev/cdrom)");
+    drives.append(drive);
+  }
+#endif
+  return drives;
+}
+bool supportsHostSharing() {
+  return true;
 }
 QString sanitizedName(const QString &raw) {
   QString s = raw;
@@ -814,9 +984,6 @@ QStringList qemuArguments(const Machine &m, int port,
                   ? opt(m.folder + "/" + s("flashImageName"))
                   : opt(m.folder + "/" + s("diskImageName"));
 #ifdef Q_OS_WIN
-  if (!s("sharedFolderPath").isEmpty())
-    fail("Host folder sharing requires Linux or macOS. Turn it off in Media "
-         "for Windows.");
   QString audio = "dsound";
 #elif defined(Q_OS_MACOS)
   QString audio = "coreaudio";
@@ -832,6 +999,51 @@ QStringList qemuArguments(const Machine &m, int port,
       fail("Unsupported audio backend.");
     audio = audioOverride;
   }
+  const QString audioOpt =
+      (audio == QLatin1String("dsound"))
+          ? QStringLiteral("dsound,id=snd0,latency=50000")
+          : (audio + QStringLiteral(",id=snd0"));
+  QStringList extraDisks;
+  if (supportsExtraDisks(m.family()) && c["extraDiskPaths"].isArray()) {
+    const QString bootPath = m.folder + "/" + s("diskImageName");
+    const QString bootCanon = QFileInfo(bootPath).canonicalFilePath();
+    const QString bootClean = QDir::cleanPath(bootPath);
+    for (const auto &entry : c["extraDiskPaths"].toArray()) {
+      const QString p = entry.toString();
+      const QString pCanon = QFileInfo(p).canonicalFilePath();
+      const QString pClean = QDir::cleanPath(p);
+#ifdef Q_OS_WIN
+      const Qt::CaseSensitivity pathCase = Qt::CaseInsensitive;
+#else
+      const Qt::CaseSensitivity pathCase = Qt::CaseSensitive;
+#endif
+      if ((!bootCanon.isEmpty() && pCanon.compare(bootCanon, pathCase) == 0) ||
+          pClean.compare(bootClean, pathCase) == 0)
+        fail("The boot hard drive cannot be attached again as an additional drive.");
+      extraDisks.append(p);
+    }
+  }
+  auto diskFormat = [](const QString &path) -> QString {
+    return path.trimmed().endsWith(QLatin1String(".qcow2"), Qt::CaseInsensitive)
+               ? QStringLiteral("qcow2")
+               : QStringLiteral("raw");
+  };
+  auto cdFormat = [](const QString &path) -> QString {
+    if (!isHostOpticalPath(path))
+      return QStringLiteral("raw");
+#ifdef Q_OS_LINUX
+    return QStringLiteral("host_cdrom");
+#else
+    return QStringLiteral("host_device");
+#endif
+  };
+  auto fsdevPath = [&](const QString &path) -> QString {
+#ifdef Q_OS_WIN
+    return opt(QDir::fromNativeSeparators(path));
+#else
+    return opt(path);
+#endif
+  };
   bool ppc = m.family() == "powerMacG4",
        g5 = m.family() == "powerMacG5",
        cdBoot = b("bootFromCD") && !s("cdImagePath").isEmpty(),
@@ -840,8 +1052,11 @@ QStringList qemuArguments(const Machine &m, int port,
        ati = ppc && !cdBoot && s("graphicsCard") == "atiRadeon",
        tools = ppc && b("toolsCDInserted") && !cdBoot,
        sharing = !cdBoot && !s("sharedFolderPath").isEmpty(),
+       hasVirtioExtraDisks =
+           ppc && (legacy ? !extraDisks.isEmpty() : extraDisks.size() > 1),
        needsNdrvLoader =
-           ppc && (tools || b("tabletInput") || ati || legacy || compatCD || sharing);
+           ppc && (tools || b("tabletInput") || ati || legacy || compatCD ||
+                   sharing || hasVirtioExtraDisks);
   const QString customNIC = s("networkNICModel");
   const QString nicModel =
       (!ppc && !isOSXFamily(m.family()))
@@ -930,7 +1145,7 @@ QStringList qemuArguments(const Machine &m, int port,
                    "-m",
                    QString::number(c["ramMB"].toInt()),
                    "-audiodev",
-                   audio + ",id=snd0",
+                   audioOpt,
                    "-display",
                    "vnc=127.0.0.1:" + QString::number(port - 5900) +
                        ",password=on,share=force-shared",
@@ -952,14 +1167,15 @@ QStringList qemuArguments(const Machine &m, int port,
     const QString pramPath = opt(m.folder + "/pram.img");
     a << "-accel" << "tcg,tb-size=512"
       << "-M" << QString("pippin,video-out=%1,audiodev=snd0").arg(videoOut)
-      << "-bios" << romPath << "-drive"
+      << "-bios" << romPath << "-rtc" << "base=localtime" << "-drive"
       << "file=" + disk + ",if=pflash,format=raw" << "-drive"
       << "file=" + nvramPath + ",if=mtd,index=0,format=raw" << "-drive"
       << "file=" + pramPath + ",if=mtd,index=1,format=raw";
     if (!s("cdImagePath").isEmpty())
       a << "-drive"
         << "file=" + opt(s("cdImagePath")) +
-               ",if=none,id=cd0,media=cdrom,readonly=on,format=raw";
+               ",if=none,id=cd0,media=cdrom,readonly=on,format=" +
+               cdFormat(s("cdImagePath"));
     else
       a << "-drive" << "if=none,id=cd0,media=cdrom,readonly=on";
     a << "-device"
@@ -977,7 +1193,8 @@ QStringList qemuArguments(const Machine &m, int port,
     const auto flash = opt(m.folder + "/nvram.img");
     QString cd = "if=ide,index=2,media=cdrom,id=cd0,readonly=on";
     if (!s("cdImagePath").isEmpty())
-      cd += ",file=" + opt(s("cdImagePath")) + ",format=raw";
+      cd += ",file=" + opt(s("cdImagePath")) + ",format=" +
+            cdFormat(s("cdImagePath"));
     QString osVersion;
     const QString tplPath = m.folder + "/template-info.json";
     if (QFileInfo::exists(tplPath)) {
@@ -1017,8 +1234,32 @@ QStringList qemuArguments(const Machine &m, int port,
       << (b("tabletInput")
               ? (tabletInset ? "usb-tablet,bus=osx-usb.0,macosx-compat=on"
                              : "usb-tablet,bus=osx-usb.0")
-              : "usb-mouse,bus=osx-usb.0")
-      << "-nic" << buildNicArg();
+              : "usb-mouse,bus=osx-usb.0");
+    if (extraDisks.size() >= 4)
+      a << "-device" << "usb-hub,id=osx-hub,bus=osx-usb.0";
+    for (int i = 0; i < extraDisks.size() && i < kMaxExtraDisks; ++i) {
+      const QString escapedExtra = opt(extraDisks[i]);
+      const QString fmt = diskFormat(extraDisks[i]);
+      if (i == 0) {
+        a << "-drive"
+          << QString("file=%1,format=%2,media=disk,index=1").arg(escapedExtra, fmt);
+      } else if (i == 1) {
+        a << "-drive"
+          << QString("file=%1,format=%2,media=disk,index=3").arg(escapedExtra, fmt);
+      } else if (i == 2) {
+        a << "-drive"
+          << QString("file=%1,format=%2,if=none,id=extra2").arg(escapedExtra, fmt)
+          << "-device"
+          << (extraDisks.size() >= 4
+                  ? "usb-storage,bus=osx-usb.0,port=3.1,drive=extra2"
+                  : "usb-storage,bus=osx-usb.0,drive=extra2");
+      } else if (i == 3) {
+        a << "-drive"
+          << QString("file=%1,format=%2,if=none,id=extra3").arg(escapedExtra, fmt)
+          << "-device" << "usb-storage,bus=osx-usb.0,port=3.2,drive=extra3";
+      }
+    }
+    a << "-nic" << buildNicArg();
     return a;
   }
   if (g5) {
@@ -1027,7 +1268,8 @@ QStringList qemuArguments(const Machine &m, int port,
     const auto flash = opt(m.folder + "/nvram.img");
     QString cd = "if=ide,index=0,media=cdrom,id=cd0,readonly=on";
     if (!s("cdImagePath").isEmpty())
-      cd += ",file=" + opt(s("cdImagePath")) + ",format=raw";
+      cd += ",file=" + opt(s("cdImagePath")) + ",format=" +
+            cdFormat(s("cdImagePath"));
     QString osVersion;
     const QString tplPath = m.folder + "/template-info.json";
     if (QFileInfo::exists(tplPath)) {
@@ -1051,6 +1293,24 @@ QStringList qemuArguments(const Machine &m, int port,
       << "-device" << "ide-hd,bus=sata.0,drive=sata0"
       << "-drive" << cd
       << "-boot" << (cdBoot ? "d" : "c");
+    for (int i = 0; i < extraDisks.size() && i < kMaxExtraDisks; ++i) {
+      const QString escapedExtra = opt(extraDisks[i]);
+      const QString fmt = diskFormat(extraDisks[i]);
+      if (i == 0) {
+        a << "-drive"
+          << QString("file=%1,format=%2,if=none,id=sata1").arg(escapedExtra, fmt)
+          << "-device" << "ide-hd,bus=sata.1,drive=sata1";
+      } else if (i == 1) {
+        a << "-drive"
+          << QString("file=%1,format=%2,if=none,id=extra1").arg(escapedExtra, fmt)
+          << "-device" << "ide-hd,bus=ide.2,unit=1,drive=extra1";
+      } else {
+        const QString id = QString("extra%1").arg(i);
+        a << "-drive"
+          << QString("file=%1,format=%2,if=none,id=%3").arg(escapedExtra, fmt, id)
+          << "-device" << "usb-storage,bus=usb-bus.2,drive=" + id;
+      }
+    }
     const QString card =
         cdBoot ? QStringLiteral("standard") : s("graphicsCard");
     QString romPath = resolveG5GraphicsROM(m, card);
@@ -1082,7 +1342,7 @@ QStringList qemuArguments(const Machine &m, int port,
       if (tag.isEmpty())
         tag = "Shared Files";
       a << "-fsdev"
-        << "local,id=hostshare,path=" + opt(s("sharedFolderPath")) +
+        << "local,id=hostshare,path=" + fsdevPath(s("sharedFolderPath")) +
                ",security_model=none,macos_compat=on"
         << "-device"
         << "virtio-9p-pci,bus=pcix1,addr=0x2,fsdev=hostshare,mount_tag=" +
@@ -1105,7 +1365,8 @@ QStringList qemuArguments(const Machine &m, int port,
     a << "-accel" << "tcg,tb-size=512" << "-M"
       << (legacy ? "mac99,via=cuda,usb=off,audiodev=snd0"
                  : "mac99,via=cuda,audiodev=snd0")
-      << "-cpu" << (b("useG4CPU") ? "7400" : "g3") << "-global"
+      << "-cpu" << (b("useG4CPU") ? "7400" : "g3") << "-rtc"
+      << "base=localtime" << "-global"
       << QString("macio-ide.dma-completion-delay-ns=%1")
              .arg(cdBoot ? 1000000 : 0)
       << "-prom-env" << "output-device=ttya";
@@ -1119,6 +1380,23 @@ QStringList qemuArguments(const Machine &m, int port,
         a << "-prom-env" << "boot-device=/pci@f2000000/scsi@f/disk:\\\\:tbxi";
     } else
       a << "-drive" << "file=" + disk + ",format=raw,media=disk";
+    for (int i = 0; i < extraDisks.size() && i < kMaxExtraDisks; ++i) {
+      const QString escapedExtra = opt(extraDisks[i]);
+      const QString fmt = diskFormat(extraDisks[i]);
+      if (!legacy && i == 0) {
+        a << "-drive"
+          << QString("file=%1,format=%2,media=disk,index=1").arg(escapedExtra, fmt);
+      } else {
+        const int slot = legacy ? (0x15 + i) : (0x15 + i - 1);
+        const QString id = QString("extra%1").arg(i);
+        a << "-drive"
+          << QString("file=%1,format=%2,if=none,id=%3").arg(escapedExtra, fmt, id)
+          << "-device"
+          << QString("virtio-blk-pci,drive=%1,addr=0x%2")
+                 .arg(id)
+                 .arg(slot, 0, 16);
+      }
+    }
     if (ati) {
       a << "-device" << "classicmac-display-control";
       int w = std::clamp(c["width"].toInt() / 8 * 8, 640, 1920),
@@ -1152,7 +1430,8 @@ QStringList qemuArguments(const Machine &m, int port,
                    .arg(cdBoot ? 2 : 3) +
                (s("cdImagePath").isEmpty()
                     ? QString()
-                    : ",file=" + opt(s("cdImagePath")) + ",format=raw");
+                    : ",file=" + opt(s("cdImagePath")) + ",format=" +
+                          cdFormat(s("cdImagePath")));
     if (!legacy)
       a << "-drive"
         << QString("if=ide,index=%1,media=cdrom,id=tools0,readonly=on")
@@ -1184,7 +1463,7 @@ QStringList qemuArguments(const Machine &m, int port,
     if (compatCD) {
       a << "-drive"
         << "if=none,id=bootcd,file=" + opt(s("cdImagePath")) +
-               ",format=raw,readonly=on"
+               ",format=" + cdFormat(s("cdImagePath")) + ",readonly=on"
         << "-device"
         << (legacy ? "virtio-blk-pci,drive=bootcd,addr=0xf"
                    : "virtio-blk-pci,drive=bootcd")
@@ -1198,23 +1477,35 @@ QStringList qemuArguments(const Machine &m, int port,
     } else if (legacy && !s("cdImagePath").isEmpty()) {
       a << "-drive"
         << "if=none,id=classicmac-cd,file=" + opt(s("cdImagePath")) +
-               ",format=raw,readonly=on"
+               ",format=" + cdFormat(s("cdImagePath")) + ",readonly=on"
         << "-device" << "virtio-blk-pci,drive=classicmac-cd,addr=0x11";
     }
   } else {
     a << "-M"
       << QString("q800%1,audiodev=snd0")
              .arg(b("useEnhancedFramebuffer") ? ",fb=none" : "")
-      << "-bios" << r + "/Quadra800.rom" << "-drive"
+      << "-bios" << r + "/Quadra800.rom" << "-rtc" << "base=localtime"
+      << "-drive"
       << "file=" + opt(m.folder + "/" + s("pramImageName")) +
              ",format=raw,if=mtd"
       << "-device" << "scsi-hd,scsi-id=0,drive=hd0" << "-drive"
-      << "file=" + disk + ",format=raw,if=none,id=hd0" << "-device"
+      << "file=" + disk + ",format=raw,if=none,id=hd0";
+    const int quadraScsiIDs[kMaxExtraDisks] = {1, 2, 5, 6};
+    for (int i = 0; i < extraDisks.size() && i < kMaxExtraDisks; ++i) {
+      const QString id = QString("extra%1").arg(i);
+      a << "-device"
+        << QString("scsi-hd,scsi-id=%1,drive=%2").arg(quadraScsiIDs[i]).arg(id)
+        << "-drive"
+        << QString("file=%1,media=disk,format=%2,if=none,id=%3")
+               .arg(opt(extraDisks[i]), diskFormat(extraDisks[i]), id);
+    }
+    a << "-device"
       << "scsi-cd,scsi-id=3,drive=cd0" << "-drive"
       << "media=cdrom,if=none,id=cd0,readonly=on" +
              (s("cdImagePath").isEmpty()
                   ? QString()
-                  : ",file=" + opt(s("cdImagePath")) + ",format=raw")
+                  : ",file=" + opt(s("cdImagePath")) + ",format=" +
+                        cdFormat(s("cdImagePath")))
       << "-device" << "scsi-cd,scsi-id=4,drive=tools0" << "-drive"
       << "media=cdrom,if=none,id=tools0,readonly=on" +
              (b("toolsCDInserted")
@@ -1260,7 +1551,10 @@ QStringList qemuArguments(const Machine &m, int port,
       dev += ",addr=0x14";
     a << "-fsdev"
       << "local,id=share0,security_model=none,path=" +
-             opt(s("sharedFolderPath"))
+             fsdevPath(s("sharedFolderPath"))
+#ifdef Q_OS_WIN
+             + ",macos_compat=on"
+#endif
       << "-device"
       << dev + ",fsdev=share0,mount_tag=" + opt(tag);
   }

@@ -130,6 +130,7 @@ enum MachineFamily: String, Codable, CaseIterable, Identifiable {
     var supportsCustomResolution: Bool { self != .powerMac7500 && self != .pippin }
     var supportsFloppyDisk: Bool { self == .quadra800 }
     var supportsHardDisk: Bool { self != .pippin }
+    var supportsExtraDisks: Bool { self != .pippin && self != .powerMac7500 }
     var usesPRAMImage: Bool { self == .quadra800 }
 }
 
@@ -386,6 +387,10 @@ struct VMConfig: Codable, Identifiable, Hashable {
     // Host folder shared with the guest (appears on the Mac desktop). Optional.
     var sharedFolderPath: String?
 
+    // Additional hard disk images attached alongside the boot disk (up to 4).
+    static let maxExtraDisks = 4
+    var extraDiskPaths: [String]?
+
     // Apple / Bandai Pippin options. Optional so existing bundles omit them.
     var pippinVideoOut: PippinVideoOut?
     var flashImageName: String?
@@ -410,7 +415,7 @@ struct VMConfig: Codable, Identifiable, Hashable {
         case cdImagePath, bootFromCD, floppyImagePath, bootFromFloppy
         case networking, networkMode, networkInterface, networkSubnetCIDR, networkMACAddress
         case networkNICModel, networkPortForwards, networkSocketMode, networkSocketEndpoint
-        case sound, printingEnabled, printerName, useG4CPU, useVirtioDisk, sharedFolderPath, graphicsCard
+        case sound, printingEnabled, printerName, useG4CPU, useVirtioDisk, sharedFolderPath, extraDiskPaths, graphicsCard
         case classicInputHelpers, legacyMouseTracking, mouseDPI, tabletInput, toolsCDInserted
         case toolsDeliveryVersion
         case pippinVideoOut, flashImageName, pippinROMPath, pippinControls
@@ -453,6 +458,7 @@ struct VMConfig: Codable, Identifiable, Hashable {
          legacyMouseTracking: Bool = true,
          mouseDPI: Int? = nil,
          sharedFolderPath: String? = nil,
+         extraDiskPaths: [String]? = nil,
          pippinVideoOut: PippinVideoOut? = nil,
          flashImageName: String? = nil,
          pippinROMPath: String? = nil,
@@ -500,6 +506,7 @@ struct VMConfig: Codable, Identifiable, Hashable {
         self.legacyMouseTracking = legacyMouseTracking
         self.mouseDPI = mouseDPI
         self.sharedFolderPath = sharedFolderPath
+        self.extraDiskPaths = extraDiskPaths
         self.pippinVideoOut = pippinVideoOut
         self.flashImageName = flashImageName
         self.pippinROMPath = pippinROMPath
@@ -608,6 +615,7 @@ struct VMConfig: Codable, Identifiable, Hashable {
         mouseDPI = try c.decodeIfPresent(Int.self, forKey: .mouseDPI)
         tabletInput = try c.decodeIfPresent(Bool.self, forKey: .tabletInput) ?? true
         sharedFolderPath = try c.decodeIfPresent(String.self, forKey: .sharedFolderPath)
+        extraDiskPaths = try c.decodeIfPresent([String].self, forKey: .extraDiskPaths)
         pippinVideoOut = try? c.decodeIfPresent(PippinVideoOut.self, forKey: .pippinVideoOut)
         flashImageName = try c.decodeIfPresent(String.self, forKey: .flashImageName)
         pippinROMPath = try c.decodeIfPresent(String.self, forKey: .pippinROMPath)
@@ -686,6 +694,31 @@ struct VMConfig: Codable, Identifiable, Hashable {
         }
         if !machineFamily.supportsSharedFolder {
             sharedFolderPath = nil
+        }
+        if !machineFamily.supportsExtraDisks {
+            extraDiskPaths = nil
+        } else if let rawExtraDisks = extraDiskPaths {
+            let bootStdPath = diskImageURL.standardizedFileURL.path
+            var seen = Set<String>()
+            var cleaned: [String] = []
+            for raw in rawExtraDisks {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty,
+                      !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+                    continue
+                }
+                let stdPath = URL(fileURLWithPath: trimmed).standardizedFileURL.path
+                if trimmed == diskImageName || stdPath == bootStdPath {
+                    continue
+                }
+                if seen.insert(stdPath).inserted {
+                    cleaned.append(trimmed)
+                    if cleaned.count >= Self.maxExtraDisks {
+                        break
+                    }
+                }
+            }
+            extraDiskPaths = cleaned.isEmpty ? nil : cleaned
         }
         if !machineFamily.supportsFloppyDisk {
             floppyImagePath = nil
@@ -885,6 +918,67 @@ struct VMConfig: Codable, Identifiable, Hashable {
     var hasSharedFolder: Bool {
         guard let path = sharedFolderPath else { return false }
         return !path.isEmpty
+    }
+
+    var effectiveExtraDiskPaths: [String] {
+        extraDiskPaths ?? []
+    }
+
+    static func diskFormat(for path: String) -> String {
+        path.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .hasSuffix(".qcow2") ? "qcow2" : "raw"
+    }
+
+    static func validateExtraDiskPath(
+        _ path: String,
+        existingPaths: [String] = [],
+        bootDiskURL: URL? = nil
+    ) throws {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            throw NSError(
+                domain: "ClassicMac.VMConfig",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Choose a valid disk image path without control characters."]
+            )
+        }
+        guard existingPaths.count < maxExtraDisks else {
+            throw NSError(
+                domain: "ClassicMac.VMConfig",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Up to \(maxExtraDisks) additional hard drives can be attached."]
+            )
+        }
+        let stdPath = URL(fileURLWithPath: trimmed).standardizedFileURL.path
+        if let bootDiskURL {
+            let bootStdPath = bootDiskURL.standardizedFileURL.path
+            if trimmed == bootDiskURL.lastPathComponent || stdPath == bootStdPath {
+                throw NSError(
+                    domain: "ClassicMac.VMConfig",
+                    code: 3,
+                    userInfo: [NSLocalizedDescriptionKey: "The boot hard drive cannot be attached again as an additional drive."]
+                )
+            }
+        }
+        let existingStd = Set(existingPaths.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
+        if existingStd.contains(stdPath) {
+            throw NSError(
+                domain: "ClassicMac.VMConfig",
+                code: 4,
+                userInfo: [NSLocalizedDescriptionKey: "That disk image is already attached."]
+            )
+        }
+        let url = URL(fileURLWithPath: trimmed)
+        let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isReadableKey])
+        guard values?.isRegularFile == true, values?.isReadable == true else {
+            throw NSError(
+                domain: "ClassicMac.VMConfig",
+                code: 5,
+                userInfo: [NSLocalizedDescriptionKey: "“\(url.lastPathComponent)” could not be read. Choose a valid disk image file."]
+            )
+        }
     }
 
     // Volume name shown on the Mac desktop for the shared folder. Classic Mac

@@ -560,4 +560,60 @@ final class VMConfigTests: XCTestCase {
         XCTAssertTrue(store.vms.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: orphanMedia.path))
     }
+
+    func testExtraDiskPathsSanitizationLimitsAndValidation() throws {
+        XCTAssertTrue(MachineFamily.quadra800.supportsExtraDisks)
+        XCTAssertTrue(MachineFamily.powerMacG4.supportsExtraDisks)
+        XCTAssertTrue(MachineFamily.powerMacOSX.supportsExtraDisks)
+        XCTAssertTrue(MachineFamily.powerMacG5.supportsExtraDisks)
+        XCTAssertFalse(MachineFamily.pippin.supportsExtraDisks)
+        XCTAssertFalse(MachineFamily.powerMac7500.supportsExtraDisks)
+
+        XCTAssertEqual(VMConfig.diskFormat(for: "/tmp/drive.qcow2"), "qcow2")
+        XCTAssertEqual(VMConfig.diskFormat(for: "/tmp/DRIVE.QCOW2"), "qcow2")
+        XCTAssertEqual(VMConfig.diskFormat(for: "/tmp/drive.img"), "raw")
+
+        let bundle = URL(fileURLWithPath: "/tmp/ExtraTest.classic")
+        let cfg = VMConfig(
+            name: "Extra Test",
+            machineFamily: .powerMacG4,
+            extraDiskPaths: [
+                "  /tmp/d1.img  ",
+                "",
+                "/tmp/bad\n.img",
+                "disk.img",
+                "/tmp/ExtraTest.classic/disk.img",
+                "/tmp/d1.img",
+                "/tmp/d2.qcow2",
+                "/tmp/d3.img",
+                "/tmp/d4.img",
+                "/tmp/d5.img",
+            ],
+            bundleURL: bundle
+        )
+        XCTAssertEqual(cfg.extraDiskPaths, ["/tmp/d1.img", "/tmp/d2.qcow2", "/tmp/d3.img", "/tmp/d4.img"])
+
+        let decoded = try JSONDecoder().decode(VMConfig.self, from: JSONEncoder().encode(cfg))
+        XCTAssertEqual(decoded.extraDiskPaths, ["/tmp/d1.img", "/tmp/d2.qcow2", "/tmp/d3.img", "/tmp/d4.img"])
+
+        let pippin = VMConfig(name: "Pippin", machineFamily: .pippin, extraDiskPaths: ["/tmp/d1.img"])
+        XCTAssertNil(pippin.extraDiskPaths)
+        let copland = VMConfig(name: "Copland", machineFamily: .powerMac7500, extraDiskPaths: ["/tmp/d1.img"])
+        XCTAssertNil(copland.extraDiskPaths)
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("extra-val-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let bootURL = dir.appendingPathComponent("disk.img")
+        let d1URL = dir.appendingPathComponent("d1.img")
+        try Data([1]).write(to: bootURL)
+        try Data([2]).write(to: d1URL)
+
+        XCTAssertThrowsError(try VMConfig.validateExtraDiskPath("", existingPaths: [], bootDiskURL: bootURL))
+        XCTAssertThrowsError(try VMConfig.validateExtraDiskPath("/tmp/a\nb.img", existingPaths: [], bootDiskURL: bootURL))
+        XCTAssertThrowsError(try VMConfig.validateExtraDiskPath(bootURL.path, existingPaths: [], bootDiskURL: bootURL))
+        XCTAssertThrowsError(try VMConfig.validateExtraDiskPath(d1URL.path, existingPaths: [d1URL.path], bootDiskURL: bootURL))
+        XCTAssertThrowsError(try VMConfig.validateExtraDiskPath(d1URL.path, existingPaths: ["/a", "/b", "/c", "/d"], bootDiskURL: bootURL))
+        XCTAssertNoThrow(try VMConfig.validateExtraDiskPath(d1URL.path, existingPaths: [], bootDiskURL: bootURL))
+    }
 }

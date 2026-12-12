@@ -450,4 +450,21 @@ final class PowerMacG5Tests: XCTestCase {
             XCTFail("Expected SHA mismatch failure")
         } catch {}
     }
+
+    func testExtraDiskPathsUseK2SATAUATAAndEHCIUSB() {
+        var vm = makeG5Config()
+        vm.extraDiskPaths = ["/tmp/sata1.img", "/tmp/uata1.qcow2", "/tmp/usb1.img", "/tmp/usb2.QCOW2"]
+        let args = QEMUManager.buildArguments(for: vm)
+        let drives = optionValues("-drive", in: args)
+        let devices = optionValues("-device", in: args)
+
+        XCTAssertTrue(drives.contains("file=/tmp/sata1.img,format=raw,if=none,id=sata1"))
+        XCTAssertTrue(devices.contains("ide-hd,bus=sata.1,drive=sata1"))
+        XCTAssertTrue(drives.contains("file=/tmp/uata1.qcow2,format=qcow2,if=none,id=extra1"))
+        XCTAssertTrue(devices.contains("ide-hd,bus=ide.2,unit=1,drive=extra1"))
+        XCTAssertTrue(drives.contains("file=/tmp/usb1.img,format=raw,if=none,id=extra2"))
+        XCTAssertTrue(devices.contains("usb-storage,bus=usb-bus.2,drive=extra2"))
+        XCTAssertTrue(drives.contains("file=/tmp/usb2.QCOW2,format=qcow2,if=none,id=extra3"))
+        XCTAssertTrue(devices.contains("usb-storage,bus=usb-bus.2,drive=extra3"))
+    }
 }
