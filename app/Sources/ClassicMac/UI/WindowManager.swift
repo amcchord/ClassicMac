@@ -28,8 +28,8 @@ final class WindowManager {
     private weak var updateWindow: PlatinumWindow?
     private var lastAutoPresentedUpdateVersion: String?
 
-    static let mainContentSize = NSSize(width: 780, height: 500)
-    static let mainMinimumContent = NSSize(width: 660, height: 440)
+    static let mainContentSize = NSSize(width: 780, height: 534)
+    static let mainMinimumContent = NSSize(width: 660, height: 474)
 
     var mainIsBlocked: Bool { mainWindow?.hasModalDialog ?? false }
 
@@ -43,6 +43,13 @@ final class WindowManager {
             .store(in: &subscriptions)
         manager.$lastError.compactMap { $0 }.receive(on: RunLoop.main)
             .sink { [weak self] error in self?.presentError(error) { manager.lastError = nil } }
+            .store(in: &subscriptions)
+        let garden = GardenModel.shared
+        garden.$lastError.compactMap { $0 }.receive(on: RunLoop.main)
+            .sink { [weak self] error in self?.presentError(error) { garden.lastError = nil } }
+            .store(in: &subscriptions)
+        manager.$runningIDs.receive(on: RunLoop.main)
+            .sink { running in garden.runningMacsChanged(running) }
             .store(in: &subscriptions)
         manager.$pendingMissingPippinROMVM.compactMap { $0 }.receive(on: RunLoop.main)
             .sink { [weak self] vm in
@@ -110,6 +117,17 @@ final class WindowManager {
         window.isExcludedFromWindowsMenu = true
         mainWindow = window
         window.makeKeyAndOrderFront(nil)
+    }
+
+    func showSoftware() {
+        HomeNavigation.shared.section = .software
+        showMain()
+    }
+
+    func presentLinkedMacs() {
+        presentDialog(title: "Garden Downloads", size: LinkedMacsDialog.size) { handle in
+            LinkedMacsDialog(handle: handle)
+        }
     }
 
     func showLibrary() {

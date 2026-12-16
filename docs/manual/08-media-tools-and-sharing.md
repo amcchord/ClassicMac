@@ -152,4 +152,20 @@ flowchart LR
 
 ---
 
+## Software Tab & Garden Downloads (macOS)
+
+The main window has two tabs: **Macs**, the list of machines, and **Software** (also **File → Find Software…**), which searches the Macintosh Garden website and downloads titles into one folder that any number of your Macs can share.
+
+1. **Link your Macs once.** Click **Link Macs…**, then **Link** beside each Mac. This sets its Shared Folder to `~/Documents/ClassicMac/Garden Downloads`, which ClassicMac creates. A Mac that is running gets the disk at its next startup. A Mac that already shares another folder keeps that folder.
+2. **Find a title.** Type in the search field and press Return to see the site's own results, or browse its pages. Choose a Mac in **Runs on**, and the bar below a title's page says whether its downloads should run there, judged from the systems and processors the page lists.
+3. **Click a download link** on the title's page (**www** or a mirror; FTP links don't work here). The file goes to Garden Downloads instead of your Downloads folder. Links to other sites open in your usual browser.
+   Files are moved into the folder whole, then appear on every linked Mac that is running.
+4. **Open it on the classic Mac** with StuffIt Expander or Disk Copy, then copy the program to the Mac's hard disk. An `.iso`, `.toast`, or `.cdr` download can go straight into a running Mac's CD drive with **Insert CD**.
+
+Names longer than 31 characters are shortened to fit classic Mac OS, keeping the extension. ClassicMac also writes a small `.idump` file beside a download to give it a Finder type and creator; the shared-folder driver hides these files from Mac OS 7–9.
+
+The Software tab shows the website itself and loads only the pages you open. ClassicMac never crawls the site or fetches pages ahead.
+
+---
+
 **Previous:** [7. Display, 3D Graphics, Browser Display & Sound](07-display-3d-graphics-and-sound.md) · **Next:** [9. Networking & Virtual Printing](09-networking-and-virtual-printing.md)
