@@ -1,6 +1,6 @@
 # ClassicMac 6.0.1 release preparation · December 18, 2026
 
-The 6.0.1 candidate uses the RetroBoot 7.5 catalog. It includes 37 RetroBoot images, including Mac OS 9.2.2 Mega Deluxe v9 and eight Windows images. New v9 imports leave the Tools volume ejected at startup so Finder and Launcher can open.
+The [6.0.1 draft](https://github.com/amcchord/ClassicMac/releases) targets `b2f318ba`. Its nine assets include the verified macOS app and disk image, checksums and six source archives. The candidate uses the RetroBoot 7.5 catalog. It includes 37 RetroBoot images, including Mac OS 9.2.2 Mega Deluxe v9 and eight Windows images. New v9 imports leave the Tools volume ejected at startup so Finder and Launcher can open.
 
 Windows and Linux native checks passed for the catalog change. Their QA host became unreachable before the final Tools change. Rebuild and retest the native packages there, check the release asset hashes and verify the updater before marking the release complete.
 
