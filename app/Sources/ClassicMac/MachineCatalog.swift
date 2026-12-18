@@ -24,10 +24,10 @@ enum MachineDownloadError: LocalizedError {
 
 struct MachineCatalog: Codable {
     static let defaultURL = URL(string: "https://mcchord.net/classicmac/catalog-v2.json")!
-    static let retroBootURL = URL(string: "https://mcchord.net/retroboot-downloads/catalog.json")!
+    static let retroBootURL = URL(string: "https://mcchord.net/retroboot-downloads/catalog-7.5.json")!
     static let maximumCatalogBytes: Int64 = 1_048_576
     static var currentAppVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "6.0.0"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "6.0.1"
     }
 
     let schemaVersion: Int
@@ -254,12 +254,18 @@ struct DownloadableMachine: Codable, Identifiable, Hashable {
               let minimum = AppReleaseVersion(minimumAppVersion) else {
             throw MachineDownloadError.unsupportedVersion(minimumAppVersion)
         }
-        // The Windows catalog names the RetroBoot release that introduced
-        // these profiles. ClassicMac first shipped them together in 6.0.
-        let retroPC = family == .windowsPC && archiveURL.host == "mcchord.net" &&
-            archiveURL.path.hasPrefix("/retroboot-downloads/") &&
-            ["7.0.0", "7.1.1"].contains(minimumAppVersion)
-        guard current >= (retroPC ? AppReleaseVersion("6.0.0")! : minimum) else {
+        // Only the official Windows images use RetroBoot release numbers.
+        // Unknown minimums must continue to require an update.
+        var required = minimum
+        if family == .windowsPC, archiveURL.host == "mcchord.net",
+           archiveURL.path.hasPrefix("/retroboot-downloads/") {
+            switch minimumAppVersion {
+            case "7.0.0", "7.1.1": required = AppReleaseVersion("6.0.0")!
+            case "7.3.0", "7.5.0": required = AppReleaseVersion("6.0.1")!
+            default: break
+            }
+        }
+        guard current >= required else {
             throw MachineDownloadError.unsupportedVersion(minimumAppVersion)
         }
     }

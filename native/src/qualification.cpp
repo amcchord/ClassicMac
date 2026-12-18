@@ -924,11 +924,27 @@ int selfTest(const QString &fixtures, const QString &output) {
           {"sha256", gzSha}};
     };
     {
+      require(QString::fromLatin1(Library::retroBootURL) ==
+                  "https://mcchord.net/retroboot-downloads/catalog-7.5.json",
+              "Use the RetroBoot 7.5 public catalog");
       auto pc = makeEntry("win-98-test");
       pc["machineFamily"] = "windowsPC";
       pc["guestOS"] = "win98";
       pc["archiveURL"] = "https://mcchord.net/retroboot-downloads/test.tar.gz";
       pc["minimumAppVersion"] = "7.1.1";
+      for (const auto &minimum : QStringList{"7.3.0", "7.5.0", "7.6.0"}) {
+        auto update = pc;
+        update["minimumAppVersion"] = minimum;
+        const auto parseMinimum = [](const QJsonObject &row) {
+          const QJsonObject catalog{{"schemaVersion", 1}, {"machines", QJsonArray{row}}};
+          return Library::parse(QJsonDocument(catalog).toJson()).first()
+              .toObject()["minimumAppVersion"].toString();
+        };
+        require(parseMinimum(update) == (minimum == "7.6.0" ? "7.6.0" : "6.0.1"),
+                "Only known Windows releases map to ClassicMac versions");
+        update["archiveURL"] = "https://example.com/retroboot-downloads/test.tar.gz";
+        require(parseMinimum(update) == minimum, "Respect third-party minimums");
+      }
       auto compact = makeEntry("system-6-test");
       compact["machineFamily"] = "compact68k";
       compact["compactModel"] = "macclassic";
@@ -966,6 +982,15 @@ int selfTest(const QString &fixtures, const QString &output) {
     require(atiMac.config["graphicsCard"].toString() == "atiRadeon" &&
                 atiMac.config["toolsCDInserted"].toBool(),
             "Library ATI edition recommendedSettings");
+    const auto megaEntry = makeEntry("os922-mega-deluxe-v9");
+    const auto megaCache = Library::cacheFile(megaEntry);
+    require(QFile::copy(cachePath, megaCache) || QFileInfo::exists(megaCache),
+            "Copy cache for Mega Deluxe v9");
+    const auto megaMac = Library::install(
+        megaEntry, libDest, "Mega Deluxe v9", libCancel, [](QString, qint64, qint64) {});
+    require(megaMac.config["graphicsCard"].toString() == "atiRadeon" &&
+                !megaMac.config["toolsCDInserted"].toBool(true),
+            "Mega Deluxe v9 starts with Radeon and no Tools volume");
     const Model::Machine full921Mac = Library::install(
         full921Entry, libDest, "OS 9.2.1 Full", libCancel, [](QString, qint64, qint64) {});
     require(full921Mac.config["graphicsCard"].toString() == "atiRadeon",

@@ -28,15 +28,15 @@
   <img src="docs/screenshots/powermacg4-macos92.png" width="410" alt="Mac OS 9.2.2 Mega Deluxe on the emulated Power Mac G4">
 </p>
 
-## Download ClassicMac 6.0.0
+## Download ClassicMac 6.0.1
 
 | System | Download | Requirements |
 | --- | --- | --- |
-| Windows | [Portable EXE](https://github.com/amcchord/ClassicMac/releases/download/v6.0.0/ClassicMac-6.0.0-windows-x64.exe) | Windows 11 x64; unsigned. |
-| macOS | [DMG](https://github.com/amcchord/ClassicMac/releases/download/v6.0.0/ClassicMac-6.0.0.dmg) · [ZIP](https://github.com/amcchord/ClassicMac/releases/download/v6.0.0/ClassicMac-6.0.0.zip) | Apple Silicon, macOS 15+; signed and notarized. |
-| Linux | [AppImage](https://github.com/amcchord/ClassicMac/releases/download/v6.0.0/ClassicMac-6.0.0-linux-x64.AppImage) | x64, glibc 2.39+ and a desktop. |
+| Windows | [Portable EXE](https://github.com/amcchord/ClassicMac/releases/download/v6.0.1/ClassicMac-6.0.1-windows-x64.exe) | Windows 11 x64; unsigned. |
+| macOS | [DMG](https://github.com/amcchord/ClassicMac/releases/download/v6.0.1/ClassicMac-6.0.1.dmg) · [ZIP](https://github.com/amcchord/ClassicMac/releases/download/v6.0.1/ClassicMac-6.0.1.zip) | Apple Silicon, macOS 15+; signed and notarized. |
+| Linux | [AppImage](https://github.com/amcchord/ClassicMac/releases/download/v6.0.1/ClassicMac-6.0.1-linux-x64.AppImage) | x64, glibc 2.39+ and a desktop. |
 
-[Release notes, checksums and engine sources](https://github.com/amcchord/ClassicMac/releases/tag/v6.0.0).
+[Release notes, checksums and engine sources](https://github.com/amcchord/ClassicMac/releases/tag/v6.0.1).
 Windows runs directly. Drag the Mac app to Applications. On Linux, mark the
 AppImage executable; use `--appimage-extract-and-run` if FUSE is unavailable.
 
@@ -56,9 +56,15 @@ See the full **[ClassicMac 6.0 User Manual](docs/manual/README.md)** (13 chapter
 - **Devices & I/O:** [Display, 3D Graphics & Sound](docs/manual/07-display-3d-graphics-and-sound.md) · [Media Drawer, Tools CD & Shared Folders](docs/manual/08-media-tools-and-sharing.md) · [Networking & Virtual Printing](docs/manual/09-networking-and-virtual-printing.md)
 - **Hosting & reference:** [Creating & Serving Custom Images](docs/manual/10-creating-and-serving-images.md) · [Checkpoints, Updates & Troubleshooting](docs/manual/11-checkpoints-updates-and-troubleshooting.md) · [Configuration, Bundles & CLI Reference](docs/manual/12-configuration-and-cli-reference.md)
 
+## New in ClassicMac 6.0.1
+
+- The Library uses the RetroBoot 7.5 catalog with 37 images. Mac OS 9.2.2 Mega Deluxe v9 includes 158 titles across eight Launcher tabs. All eight Windows editions are available, including Mega Deluxe for Windows 3.11 and Windows 98 SE.
+- On macOS, search by title and revision, such as `Mega Deluxe v9`. The Library shows the catalog highlights for newer revisions when the bundled list of applications is out of date.
+- Update ClassicMac, open **Library**, then download the edition as a new machine. Existing machines keep their disks and settings. Mega Deluxe v9 starts with the Tools disc ejected to prevent a stall while loading extensions.
+
 ## New in ClassicMac 6.0.0
 
-- **Library** supports all 35 current RetroBoot images. Use the System 1–6, System 7, Mac OS 8 or Windows filters to find the new compact Macs, Power Macintosh 7500 and PCs. Future machine types no longer hide supported downloads (#80).
+- **Library** supports the 35 RetroBoot images available in the original catalog. Use the System 1–6, System 7, Mac OS 8 or Windows filters to find the new compact Macs, Power Macintosh 7500 and PCs. Future machine types no longer hide supported downloads (#80).
 - **Firmware** for the compact Macs and Power Macintosh 7500 downloads separately from mcchord.net after confirmation. Only download firmware and software you have the right to use.
 - **Emulation** includes RetroBoot’s 68k CPU, display, SCSI, audio, input and PowerPC timing fixes. Windows guests use standard VGA. The new Library profiles have fixed device configurations without guest networking, host folder sharing or extra drives.
 - **Software** on macOS adds Macintosh Garden browsing, compatibility filters and downloads (#81).
@@ -485,7 +491,7 @@ See the [desktop build and platform support guide](desktop/README.md).
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/platinum/main-window.png" width="410" alt="ClassicMac 6.0.0 Home window with Apple Platinum chrome">
+  <img src="docs/screenshots/platinum/main-window.png" width="410" alt="ClassicMac 6.0.1 Home window with Apple Platinum chrome">
   <img src="docs/screenshots/manual/guest-osx-tiger.png" width="410" alt="Mac OS X 10.4.11 Tiger running inside ClassicMac 5.6.0">
 </p>
 

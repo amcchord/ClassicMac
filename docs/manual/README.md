@@ -3,8 +3,8 @@
 ClassicMac emulates compact and Quadra Macs, PowerPC Macs, Apple Pippin and Windows PCs. See the [Library guide](04-mac-os-library-and-editions.md) for the supported systems, firmware and host requirements.
 
 <p align="center">
-  <img src="../screenshots/manual/main-home-410.png" width="400" alt="ClassicMac 6.0.0 Platinum Home window showing installed classic Macs and screen preview">
-  <img src="../screenshots/manual/guest-os9-mega-deluxe.png" width="400" alt="Mac OS 9.2.2 Mega Deluxe running inside ClassicMac 4.10.0">
+  <img src="../screenshots/manual/main-home-410.png" width="400" alt="ClassicMac 6.0.1 Platinum Home window showing installed classic Macs and screen preview">
+  <img src="../screenshots/manual/guest-os9-mega-deluxe.png" width="400" alt="Mac OS 9.2.2 Mega Deluxe v9 running in ClassicMac 6.0.1">
 </p>
 
 ## How ClassicMac Fits Together

@@ -447,7 +447,7 @@ private struct LibraryDetail: View {
             PlatinumWell {
                 PlatinumScrollView(line: 14) {
                     VStack(alignment: .leading, spacing: 6) {
-                        if let edition = entry.edition {
+                        if let edition = entry.contentEdition {
                             ForEach(Array(edition.contents.enumerated()), id: \.offset) { _, group in
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text("\(group.category) (\(group.items.count))").platinumText(.emphasis)

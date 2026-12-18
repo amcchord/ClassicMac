@@ -206,6 +206,11 @@ enum MachineTemplateInstaller {
         if let recommended {
             applyRecommendedSettings(recommended, to: &fresh)
         }
+        // Mega Deluxe v9 can stall while loading extensions with the Tools
+        // volume attached. Only change the initial setting on a new import.
+        if effectiveFamily == .powerMacG4 && machine.id == "os922-mega-deluxe-v9" {
+            fresh.toolsCDInserted = false
+        }
         if effectiveFamily == .powerMacG5, let requestedCard = targetGraphicsCard {
             guard requestedCard == .standard || requestedCard.isG5Card else {
                 throw MachineDownloadError.unsafeArchive("Power Mac G5 does not support the selected graphics card.")

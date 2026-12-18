@@ -122,7 +122,7 @@ final class MachineDownloadTests: XCTestCase {
         for machine in entries {
             let id = machine.id.replacingOccurrences(of: "-v[0-9]+$", with: "", options: .regularExpression)
             guard let file = full ? machine.id + ".tar.gz" : smokeFiles[id] else { continue }
-            try machine.checkCompatibility(appVersion: "6.0.0")
+            try machine.checkCompatibility()
             let download = !full && machine.family == .quadra800
             let archive = (download ? directory! : fixturesDirectory).appendingPathComponent(file)
             if download {
@@ -135,6 +135,9 @@ final class MachineDownloadTests: XCTestCase {
             let config = try JSONDecoder().decode(VMConfig.self,
                 from: Data(contentsOf: bundle.appendingPathComponent("config.json")))
             XCTAssertEqual(config.machineFamily, machine.family)
+            if machine.id == "os922-mega-deluxe-v9" {
+                XCTAssertFalse(config.toolsCDInserted)
+            }
             if let capacity = machine.diskCapacityBytes {
                 let disk = bundle.appendingPathComponent("disk.img")
                 XCTAssertEqual(try disk.resourceValues(forKeys: [.fileSizeKey]).fileSize, Int(capacity))
@@ -235,6 +238,19 @@ final class MachineDownloadTests: XCTestCase {
         row["archiveURL"] = "https://mcchord.net/retroboot-downloads/example.tar.gz"
         XCTAssertNoThrow(try read().checkCompatibility(appVersion: "6.0.0"))
         XCTAssertThrowsError(try read().checkCompatibility(appVersion: "5.6.0"))
+        XCTAssertEqual(MachineCatalog.retroBootURL.absoluteString,
+                       "https://mcchord.net/retroboot-downloads/catalog-7.5.json")
+        for minimum in ["7.3.0", "7.5.0"] {
+            row["minimumAppVersion"] = minimum
+            row["archiveURL"] = "https://mcchord.net/retroboot-downloads/example.tar.gz"
+            XCTAssertNoThrow(try read().checkCompatibility(appVersion: "6.0.1"))
+            XCTAssertThrowsError(try read().checkCompatibility(appVersion: "6.0.0"))
+            row["archiveURL"] = "https://example.com/retroboot-downloads/example.tar.gz"
+            XCTAssertThrowsError(try read().checkCompatibility(appVersion: "6.0.1"))
+        }
+        row["archiveURL"] = "https://mcchord.net/retroboot-downloads/example.tar.gz"
+        row["minimumAppVersion"] = "7.6.0"
+        XCTAssertThrowsError(try read().checkCompatibility(appVersion: "6.0.1"))
         row["guestOS"] = "unknown"
         XCTAssertThrowsError(try read())
         row.removeValue(forKey: "guestOS")
@@ -1052,6 +1068,27 @@ final class MachineDownloadTests: XCTestCase {
         }
     }
 
+    func testMegaDeluxeV9StartsWithoutToolsVolume() throws {
+        let config = try JSONEncoder().encode(VMConfig(name: "Template", machineFamily: .powerMacG4,
+                                                     ramMB: 512, toolsCDInserted: true, useG4CPU: true))
+        let archive = try makeArchive([
+            Entry("config.json", data: config),
+            Entry("disk.img", data: Data(repeating: 0, count: 512))
+        ])
+        let data = try Data(contentsOf: archive)
+        for revision in [7, 9, 10] {
+            let id = "os922-mega-deluxe-v\(revision)"
+            let machine = fixtureMachine(bytes: data, installedBytes: Int64(config.count + 512), id: id)
+            let url = try MachineTemplateInstaller.installVerifiedArchive(
+                archive, machine: machine, name: id, in: directory)
+            let fresh = try JSONDecoder().decode(VMConfig.self,
+                from: Data(contentsOf: url.appendingPathComponent("config.json")))
+            XCTAssertEqual(fresh.toolsCDInserted, revision != 9)
+            XCTAssertTrue(fresh.useG4CPU)
+            XCTAssertEqual(fresh.ramMB, 512)
+        }
+    }
+
     func testRecommendedSettingsAppliedOnImportAndClampedByHostRAM() throws {
         // Test template config.json recommendedSettings overriding/applying on G4 (ram_mb + cpu == "g3").
         let g4Source = VMConfig(name: "Template", machineFamily: .powerMacG4, ramMB: 512, useG4CPU: true)
@@ -1202,8 +1239,9 @@ final class MachineDownloadTests: XCTestCase {
     }
 
     private func fixtureMachine(bytes: Data, installedBytes: Int64 = 1024,
-                                diskCapacityBytes: Int64? = nil, requiredStorageBytes: Int64? = nil) -> DownloadableMachine {
-        DownloadableMachine(id: "mac-os-9-v1", name: "Mac OS 9", summary: "A ready-to-run Mac.",
+                                diskCapacityBytes: Int64? = nil, requiredStorageBytes: Int64? = nil,
+                                id: String = "mac-os-9-v1") -> DownloadableMachine {
+        DownloadableMachine(id: id, name: "Mac OS 9", summary: "A ready-to-run Mac.",
             osVersion: "Mac OS 9.2.1", minimumAppVersion: "3.0.0",
             archiveURL: source, archiveBytes: Int64(bytes.count), installedBytes: installedBytes,
             sha256: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined(),

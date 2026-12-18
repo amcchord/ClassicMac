@@ -4,7 +4,7 @@
 #include <functional>
 namespace Library {
 constexpr const char *url = "https://mcchord.net/classicmac/catalog-v2.json";
-constexpr const char *retroBootURL = "https://mcchord.net/retroboot-downloads/catalog.json";
+constexpr const char *retroBootURL = "https://mcchord.net/retroboot-downloads/catalog-7.5.json";
 using Progress = std::function<void(QString, qint64, qint64)>;
 QJsonArray parse(const QByteArray &);
 void downloadRetroROM(const Model::RetroROM &, std::atomic_bool &, const Progress &);

@@ -57,7 +57,7 @@ The catalog and template `config.json` identify the hardware with `machineFamily
 | --- | --- | --- |
 | `compact68k` | `compactModel` is `mac512k`, `macplus`, `macse` or `macclassic`. Boolean `romDisk` is true only for Classic ROM boot. | 256-byte `pram.img`, optional `floppy.img` and `floppy2.img`, and `disk.img` for SCSI installations. Floppy and ROM-only images omit `diskCapacityBytes`. |
 | `oldworldPpc` | Power Macintosh 7500 (604e), distinct from Copland’s `powerMac7500`. | `disk.img`, 8192-byte `nvram.img` and 256-byte `pram.img`. |
-| `windowsPC` | `guestOS` is `win311`, `win95` or `win98`. | IDE `disk.img`. Official Windows entries with RetroBoot minimum versions 7.0.0 and 7.1.1 require ClassicMac 6.0.0. |
+| `windowsPC` | `guestOS` is `win311`, `win95` or `win98`. | IDE `disk.img`. Official Windows entries with RetroBoot minimum versions 7.0.0 and 7.1.1 require ClassicMac 6.0.0. Those with minimum versions 7.3.0 and 7.5.0 require ClassicMac 6.0.1. |
 
 The separate `ROMs` cache stores Apple firmware for the first two profiles. Catalog entries cannot specify a firmware URL. The optional `label` in each `networkPortForwards` entry is a local name of up to 64 characters. The native desktop host uses `sharedVolumeName` for a custom shared disk name and otherwise derives it from `sharedFolderPath`.
 
@@ -85,7 +85,7 @@ The separate `ROMs` cache stores Apple firmware for the first two profiles. Cata
 | `extraDiskPaths` | Array? | `null` | Array of up to `4` unique absolute paths to extra hard drive images (`.img`, `.dsk`, `.raw`, or `.qcow2`; no empty/control-char strings or collision with `diskImageName`). Disallowed on `pippin` and `powerMac7500`. | Configured in **Get Info → Sharing & Storage** while shut down; attaches `.qcow2` as `format=qcow2` and others as `format=raw`. |
 | `floppyImagePath` | String? | `null` | Absolute path to writable raw floppy image. Forced `null` outside `quadra800`. | Can be hot-swapped while running via **Media** (`fd0`) on Quadra. |
 | `bootFromFloppy` | Bool | `false` | `true` writes `00 00 0c a0` to Quadra PRAM `0x78..0x7B`. Forced `false` if not `quadra800`, if `floppyImagePath` is empty, or if `bootFromCD` is `true`. | Must stop VM to change boot preference. |
-| `toolsCDInserted` | Bool | `true` (`powerMacG4`), `false` (others) | `true` attaches `ClassicMacTools.iso` (`virtio-blk-pci` on Power Mac, SCSI ID 4 on Quadra). Forced `false` on `powerMacOSX`, `powerMacG5`, and `powerMac7500`. | Can also be toggled while running via **Media** (`tools0`). |
+| `toolsCDInserted` | Bool | `true` on Power Mac G4 except new Mega Deluxe v9 downloads, `false` otherwise | `true` attaches `ClassicMacTools.iso` (`virtio-blk-pci` on Power Mac, SCSI ID 4 on Quadra). Forced `false` on `powerMacOSX`, `powerMacG5`, and `powerMac7500`. | Can also be toggled while running via **Media** (`tools0`). |
 | `toolsDeliveryVersion` | Int | `1` | Internal migration version (`1`). Moves legacy 1.8.0 Power Mac VMs to Virtio Tools once, then preserves explicit user choice. | Persisted automatically on save. |
 | `sharedFolderPath` | String? | `null` | Absolute path to host directory (`quadra800`, `powerMacG4`, and PCI-X `virtio-9p-pci` `macos_compat=on` on `powerMacG5` for `osx9p`, across macOS, Linux, and Windows; `null` on `powerMacOSX`, `pippin`, and `powerMac7500`). | Inactive while `bootFromCD` is `true`. Derived guest volume name strips `:` / `,` and caps at 27 chars. |
 | `sharedVolumeName` | String? | `"Shared Files"` (Qt) / folder basename (macOS) | Optional explicit mount-tag override read by `native/src/machine.cpp` (`<= 27` chars, no `:` or control chars). | On macOS, `VMConfig.sharedVolumeName` is computed dynamically from `sharedFolderPath`. |
@@ -230,7 +230,7 @@ Used with an isolated `HOME` and `CFFIXED_USER_HOME` (see `docs/manual/scripts/c
 
 ## Command-Line Game Launching and Frontend Reference
 
-ClassicMac (`ClassicMac.app/Contents/MacOS/ClassicMac` on macOS, `ClassicMac-6.0.0-windows-x64.exe` / `classicmac.exe` on Windows, and `ClassicMac-6.0.0-linux-x64.AppImage` on Linux) supports unified direct-launch and fullscreen command-line options across all desktop platforms for **LaunchBox / Big Box**, **ES-DE**, **Playnite**, **Pegasus**, and shell scripts.
+ClassicMac (`ClassicMac.app/Contents/MacOS/ClassicMac` on macOS, `ClassicMac-6.0.1-windows-x64.exe` / `classicmac.exe` on Windows, and `ClassicMac-6.0.1-linux-x64.AppImage` on Linux) supports unified direct-launch and fullscreen command-line options across all desktop platforms for **LaunchBox / Big Box**, **ES-DE**, **Playnite**, **Pegasus**, and shell scripts.
 
 ### Informational & Direct-Launch CLI Flags
 
@@ -267,11 +267,11 @@ ClassicMac (`ClassicMac.app/Contents/MacOS/ClassicMac` on macOS, `ClassicMac-6.0
 ### LaunchBox Setup Examples (Pippin & PowerPC Mac)
 
 1. **Apple / Bandai Pippin (LaunchBox ROMs = `.iso`, `.cue`, `.bin`, or `.zip`):**
-   - **Emulator Application Path:** `ClassicMac-6.0.0-windows-x64.exe` (or macOS/Linux executable)
+   - **Emulator Application Path:** `ClassicMac-6.0.1-windows-x64.exe` (or macOS/Linux executable)
    - **Default Command-Line Parameters:** `--launch --fullscreen --pippin --cd`
    - **Check:** *Use file name only without file extension or folder path* = **Unchecked** (pass full quoted path)
 2. **PowerPC Mac Games on Mac OS 9 (LaunchBox ROMs = game CD images):**
-   - **Emulator Application Path:** `ClassicMac-6.0.0-windows-x64.exe`
+   - **Emulator Application Path:** `ClassicMac-6.0.1-windows-x64.exe`
    - **Default Command-Line Parameters:** `--launch --fullscreen --machine "Mac OS 9.2" --cd`
    - ClassicMac keeps `bootFromCD = false` so Mac OS 9 boots from its hard disk with ATI 3D acceleration and mounts the game CD directly on the desktop.
 3. **Per-game `.classic` Bundles (LaunchBox ROMs = `config.json` inside each `<Game>.classic` folder):**

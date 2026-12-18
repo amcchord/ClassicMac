@@ -216,9 +216,13 @@ QJsonArray parse(const QByteArray &data) {
     const QUrl source(m["archiveURL"].toString());
     // Windows images specify a minimum RetroBoot version.
     if (family == "windowsPC" && source.host() == "mcchord.net" &&
-        source.path().startsWith("/retroboot-downloads/") &&
-        QStringList{"7.0.0", "7.1.1"}.contains(m["minimumAppVersion"].toString()))
-      m["minimumAppVersion"] = "6.0.0";
+        source.path().startsWith("/retroboot-downloads/")) {
+      const auto minimum = m["minimumAppVersion"].toString();
+      if (minimum == "7.0.0" || minimum == "7.1.1")
+        m["minimumAppVersion"] = "6.0.0";
+      else if (minimum == "7.3.0" || minimum == "7.5.0")
+        m["minimumAppVersion"] = "6.0.1";
+    }
     result.append(m);
   }
   return result;
@@ -981,6 +985,9 @@ Model::Machine install(QJsonObject entry, const QString &parent,
       int((QFileInfo(folder + "/disk.img").size() + 1073741823) / 1073741824);
   c["toolsCDInserted"] =
       source.value("toolsCDInserted").toBool(family == "powerMacG4");
+  // Mega Deluxe v9 can stall during extension startup with Tools mounted.
+  if (effectiveFamily == "powerMacG4" && m["id"] == "os922-mega-deluxe-v9")
+    c["toolsCDInserted"] = false;
   if (family == "powerMacG4" &&
       QRegularExpression(
           "^(os922-(superdeluxe|deluxe|mega-deluxe|full)|os921-full|mac-os-9\\.2\\.1-ati-32gb)-v\\d+$")

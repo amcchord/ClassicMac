@@ -20,7 +20,7 @@ When you open **Mac OS Library…** (`Command-Shift-L` on macOS, or **Library…
 | Catalog | URL | Role |
 | :--- | :--- | :--- |
 | **ClassicMac Core Catalog** | `https://mcchord.net/classicmac/catalog-v2.json` | Core clean templates (`System 7.5.5`, `Mac OS 8.1`, `Mac OS 8.6 Base`, `Mac OS 9.2.1`), `Mac OS 9.2.2 Deluxe` / `SuperDeluxe`, and `Copland D11E4 Activities` |
-| **RetroBoot Downloads Catalog** | `https://mcchord.net/retroboot-downloads/catalog.json` | Compact and Quadra Macs, Power Macintosh 7500, Power Mac G4, Mac OS X and Windows editions |
+| **RetroBoot Downloads Catalog** | `https://mcchord.net/retroboot-downloads/catalog-7.5.json` | Compact and Quadra Macs, Power Macintosh 7500, Power Mac G4, Mac OS X and Windows editions |
 
 ClassicMac enforces a strict `1 MiB` (`1,048,576` bytes) cap per catalog, deduplicates entries by `id`, and warns you with a banner if one catalog is temporarily unreachable while still displaying editions from the other. Whenever a catalog entry includes a `thinArchive` object (`format: "retroboot-thin-1"`), ClassicMac automatically selects the smaller sparse-friendly thin archive instead of the legacy full-disk archive.
 
@@ -37,11 +37,11 @@ An unknown machine family is skipped. ClassicMac still validates recognized entr
 
 ## Resumable Downloads, SHA-256 Verification & Sparse Extraction
 
-Large editions such as **Mac OS 9.2.2 Mega Deluxe** (`~4.06 GiB`) or **Mac OS X 10.4.11 Tiger Deluxe** (`~8.03 GiB`) are protected by a multi-stage transfer and extraction pipeline designed for reliability and minimal disk usage.
+Large editions such as **Mac OS 9.2.2 Mega Deluxe** (`~4.22 GiB`) or **Mac OS X 10.4.11 Tiger Deluxe** (`~8.03 GiB`) are protected by a multi-stage transfer and extraction pipeline designed for reliability and minimal disk usage.
 
 ```mermaid
 flowchart LR
-    CAT["Fetch Dual HTTPS Catalogs (catalog-v2.json + retroboot-downloads/catalog.json)"] --> SPACE["Check Free Space (Cache + Sparse Required Bytes + 256 MiB Reserve)"]
+    CAT["Fetch Dual HTTPS Catalogs (catalog-v2.json + retroboot-downloads/catalog-7.5.json)"] --> SPACE["Check Free Space (Cache + Sparse Required Bytes + 256 MiB Reserve)"]
     SPACE --> DL["HTTP Range Transfer to .tar.gz.part (Advisory .lock File)"]
     DL -->|Cancel or Pause| PART["Saved .tar.gz.part Ready to Resume"]
     PART -->|Resume| DL
@@ -89,7 +89,7 @@ As a result, a clean **Mac OS 9.2.1** download with a `32 GB` logical startup di
 
 ## Complete Guide to Available Editions
 
-The tables cover the December 18, 2026 catalogs. Download sizes reflect the compressed archive. The Library calculates the required free space for your destination.
+ClassicMac 6.0.1 includes all 37 images from the December 18, 2026 RetroBoot 7.5 catalog alongside the ClassicMac catalog. To get Mac OS 9.2.2 Mega Deluxe v9, update ClassicMac, open **Library** and search for **Mega Deluxe v9**. Downloading a new edition creates a separate machine and leaves existing disks unchanged. Download sizes reflect the compressed archive. The Library calculates the required free space for your destination.
 
 ### Compact Macs, Power Macintosh 7500 and Windows
 
@@ -113,12 +113,14 @@ Compact Macs and the Power Macintosh 7500 need a model-specific Apple ROM. If yo
 | Power Macintosh 7500 | Mac OS 8.1 (Power Mac 7500) | `mac-os-8-1-ppc-v1` | 35.7 MiB |
 | Power Macintosh 7500 | Mac OS 8.6 (Power Mac 7500) | `mac-os-8-6-ppc-v1` | 60.6 MiB |
 | Power Macintosh 7500 | Mac OS 8.6 Deluxe (Power Mac 7500) | `mac-os-8-6-deluxe-v1` | 654.2 MiB |
-| Windows PC | Windows 98 SE Deluxe with Encarta 98 | `win-98-deluxe-v5` | 1897.1 MiB |
-| Windows PC | Windows 98 SE | `win-98-base-v2` | 308.8 MiB |
-| Windows PC | Windows 95 OSR2.5 Deluxe with Encarta 97 | `win-95-deluxe-v3` | 1255.9 MiB |
-| Windows PC | Windows 95 OSR2.5 | `win-95-base-v2` | 273.3 MiB |
-| Windows PC | Windows 3.11 for Workgroups Deluxe | `win-311-deluxe-v2` | 180.4 MiB |
-| Windows PC | Windows 3.11 for Workgroups | `win-311-base-v1` | 38.4 MiB |
+| Windows PC | Windows 98 SE Deluxe with Encarta 98 | `win-98-deluxe-v9` | 2419.8 MiB |
+| Windows PC | Windows 98 SE Mega Deluxe | `win-98-mega-deluxe-v5` | 2529.1 MiB |
+| Windows PC | Windows 98 SE | `win-98-base-v4` | 309.1 MiB |
+| Windows PC | Windows 95 OSR2.5 Deluxe with Encarta 97 | `win-95-deluxe-v5` | 1255.9 MiB |
+| Windows PC | Windows 95 OSR2.5 | `win-95-base-v4` | 273.5 MiB |
+| Windows PC | Windows 3.11 for Workgroups Deluxe | `win-311-deluxe-v4` | 181.2 MiB |
+| Windows PC | Windows 3.11 for Workgroups Mega Deluxe | `win-311-mega-deluxe-v3` | 180.5 MiB |
+| Windows PC | Windows 3.11 for Workgroups | `win-311-base-v3` | 38.6 MiB |
 
 ### System 7 (Quadra 800 · Motorola 68040)
 
@@ -156,7 +158,7 @@ Mac OS 8.1 runs on the 68040 **Quadra 800** (introducing HFS+ support and the cl
 All Mac OS 9 editions use a `32 GB` sparse virtual disk on the **Power Mac G4** (`mac99`). Editions marked **ATI Radeon** arrive preconfigured with Apple's ATI Radeon 3D drivers (for accelerated QuickDraw 3D RAVE and OpenGL games) and **RetroBoot Display** for live window resizing up to `1920 × 1440`.
 
 <p align="center">
-  <img src="../screenshots/manual/guest-os9-mega-deluxe.png" width="760" alt="Mac OS 9.2.2 Mega Deluxe running inside ClassicMac 4.10.0 with Launcher and ACTION GoMac">
+  <img src="../screenshots/manual/guest-os9-mega-deluxe.png" width="760" alt="Mac OS 9.2.2 Mega Deluxe v9 running in ClassicMac 6.0.1 with the Launcher open">
 </p>
 
 | Edition | Graphics | Catalog ID | Download | Free Space Needed (Sparse) | Highlights & Bundled Software |
@@ -166,9 +168,11 @@ All Mac OS 9 editions use a `32 GB` sparse virtual disk on the **Power Mac G4** 
 | **Mac OS 9.2.2** | ATI Radeon | `os922-full-v6` | 197.5 MiB | 509 MiB + reserve | Clean Mac OS 9.2.2 with QuickTime 6, AirPort, Classilla & iCab browsers, Acrobat 5, ATI 3D acceleration, and RetroBoot Display. |
 | **Mac OS 9.2.2 Deluxe** | ATI Radeon | `os922-deluxe-v11` | 969.2 MiB | 1579 MiB + reserve | 16 classic games (including *Quake*, *Quake III Arena Demo*, *Marathon 2*, *Myst*, *SimCity 2000*, *Escape Velocity*, *Glider PRO*, *Crystal Quest*), **ACTION GoMac** (2s bar delay), **After Dark 4.94** (*Flying Toasters*), **Audion 3** (with faces, visualizers & Groove Salad preset), **SoundJam MP**, **Transmit**, **Speedometer 4.02**, **MacBench 5.0**, **Gauge PRO**, **USB Overdrive**, **IE 5.1.7**, sample QuickTime movies, and on-demand *Myst* disc mounting. |
 | **Mac OS 9.2.2 SuperDeluxe** | ATI Radeon | `os922-superdeluxe-v8` | 1321.2 MiB | 2145 MiB + reserve | 59 classic games (including *Harry the Handsome Executive*, *Mighty Mike*, *Bub & Bob*, *Wolfenstein 3D*, *Angband*, *Nanosaur*, *Cro-Mag Rally*, *King's Quest VI*, *Civilization*, *SimTower*), **ClarisWorks 5.0**, **Claris Home Page 3**, **SoundEdit 16 2.0.7**, complete **After Dark** collection, **Audion 3**, **ACTION GoMac**, and classic utilities. |
-| **Mac OS 9.2.2 Mega Deluxe** | ATI Radeon | `os922-mega-deluxe-v7` | 4057.2 MiB | 6531 MiB + reserve | 146 classic games, creative apps, and utilities organized across 8 tabs in a 4-row **Launcher**, **ACTION Menus**, and **ACTION GoMac**—highlighted by *Kid Pix Studio Deluxe*, *Logical Journey of the Zoombinis*, *The Oregon Trail*, *SimCity*, and *ClarisWorks*, with on-demand Virtual CDs so the Desktop boots clean. |
+| **Mac OS 9.2.2 Mega Deluxe** | ATI Radeon | `os922-mega-deluxe-v9` | 4319.0 MiB | 6939 MiB + reserve | 158 titles in eight Launcher tabs, including Battle Chess Enhanced, BBEdit Lite, Kid Pix Studio Deluxe and RoboWar. |
 
 > [!TIP]
+**Mega Deluxe v9 startup.** New downloads keep the PowerPC G4 and ATI Radeon and start with **ClassicMac Tools** ejected. Starting this edition with Tools mounted can stop Mac OS 9 while it loads extensions. If needed, insert Tools from **Media** after Finder opens and eject it before the next startup.
+
 > In **Deluxe**, **SuperDeluxe**, and **Mega Deluxe**, a few older 2D games require 256 colors. Deluxe/SuperDeluxe game launchers switch color depth automatically when needed; in Deluxe, switch **Monitors** to 256 colors before launching *Prince of Persia*. Original shareware and demo limits in included classic titles remain intact.
 
 ### Mac OS X (Power Mac G4 or Power Mac G5)

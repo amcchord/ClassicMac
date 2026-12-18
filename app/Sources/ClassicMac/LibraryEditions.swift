@@ -263,18 +263,18 @@ struct LibraryEntry: Identifiable, Hashable {
             (machine.family == .powerMacOSX && PowerMacG5Machine.supportsG5(osVersion: machine.osVersion))
     }
 
-    private var usesEditionCopy: Bool {
-        guard let edition else { return false }
-        return family.version <= edition.baselineVersion
+    var contentEdition: LibraryEdition? {
+        guard let edition, family.version <= edition.baselineVersion else { return nil }
+        return edition
     }
 
     var tagline: String {
-        if usesEditionCopy, let edition { return edition.tagline }
+        if let edition = contentEdition { return edition.tagline }
         return Self.cleanSummary(machine.summary)
     }
 
     var description: String {
-        if usesEditionCopy, let edition { return edition.description }
+        if let edition = contentEdition { return edition.description }
         return Self.cleanSummary(machine.summary)
     }
 
@@ -313,7 +313,8 @@ struct LibraryEntry: Identifiable, Hashable {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
         var haystack = [title, osLabel, machine.family.label, tagline, description]
-        if let edition {
+        if let versionLabel { haystack.append("\(title) \(versionLabel)") }
+        if let edition = contentEdition {
             haystack.append(contentsOf: edition.contents.map(\.category))
             haystack.append(contentsOf: edition.contents.flatMap(\.items))
         }

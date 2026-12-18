@@ -187,7 +187,7 @@ Library templates are distributed as gzipped PAX/USTAR archives (including **GNU
 
 ### 5. ClassicMac 5.6 Engine, OpenBIOS, Audio & Retro Web Proxy Architecture
 
-ClassicMac 6.0.0 pairs clean-room host services (`app/` and `native/`) with targeted QEMU, OpenBIOS, and `qemu_vga.ndrv` improvements ported from [`dadanobel/ptolemy`](https://github.com/dadanobel/ptolemy) (GPL-2.0-or-later):
+ClassicMac 6.0.1 pairs clean-room host services (`app/` and `native/`) with targeted QEMU, OpenBIOS, and `qemu_vga.ndrv` improvements ported from [`dadanobel/ptolemy`](https://github.com/dadanobel/ptolemy) (GPL-2.0-or-later):
 
 - **Mac OS 9 Idle CPU Reduction (`sc` loop throttling):** Mac OS 9's NanoKernel spins tightly inside a `kSIGPGetTemp` supervisor-call (`sc`) idle loop when nothing is runnable. Detecting this idle `sc` pattern lets QEMU yield briefly between iterations, dropping idle Mac OS 9 host CPU consumption from ~100% of a core down to ~38% without regressing interactive or audio responsiveness.
 - **Screamer Audio DBDMA & Host-DAC Polish + Live Mute:** Completes Screamer input DBDMA buffers with silence when no capture source is active, trims output drift against the host DAC to eliminate gradual latency creep, and adds the HMP `classicmac-mute on|off` command across all three QEMU engines to zero host audio output right before the host DAC clip (0 ms mute tail while keeping guest audio DMA and timers running normally).

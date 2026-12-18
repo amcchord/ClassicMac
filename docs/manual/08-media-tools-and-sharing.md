@@ -93,7 +93,7 @@ ClassicMac bundles a custom **32 MiB Apple Partition Map + standard HFS** disc i
 
 ### Auto-Insertion & Behavior
 
-- **Power Mac G4:** Enabled by default (`toolsCDInserted: true`, governed by one-time migration marker `toolsDeliveryVersion: 1`). On hard-disk boots, `ClassicMacTools.iso` mounts automatically as a read-only Virtio disk (`classicmac-tools`) alongside your desktop volumes. While booting from a **user CD or installer CD** (`bootFromCD: true`), ClassicMac automatically defers Tools until your next hard-disk boot so installers never confuse the Tools volume with an install disc.
+- **Power Mac G4:** Enabled by default (`toolsCDInserted: true`, governed by one-time migration marker `toolsDeliveryVersion: 1`). **Mac OS 9.2.2 Mega Deluxe v9** starts with Tools ejected to prevent a stall while loading extensions. For that edition, insert Tools after startup and eject it before restarting. On hard-disk boots, `ClassicMacTools.iso` mounts automatically as a read-only Virtio disk (`classicmac-tools`) alongside your desktop volumes. While booting from a **user CD or installer CD** (`bootFromCD: true`), ClassicMac automatically defers Tools until your next hard-disk boot so installers never confuse the Tools volume with an install disc.
 - **Quadra 800:** Off by default on new VMs, or toggleable anytime in **Media → ClassicMac Tools** (`Insert` / `Reinsert` / `Eject`), mounting on dedicated SCSI ID 4 (`tools0`).
 
 ### Complete Tools Inventory

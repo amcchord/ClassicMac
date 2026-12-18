@@ -1,6 +1,6 @@
 # 10. Creating, Packaging & Serving Custom Images
 
-ClassicMac's **Mac OS Library** downloads ready-to-run virtual machines from HTTPS catalogs (`https://mcchord.net/classicmac/catalog-v2.json` and `https://mcchord.net/retroboot-downloads/catalog.json`). Using the repository's template preparation and packaging scripts, you can also build clean, sparse-aware `.tar.gz` machine archives and serve custom `catalog.json` feeds for your own organization, lab, or software distribution workflow.
+ClassicMac's **Mac OS Library** downloads ready-to-run virtual machines from HTTPS catalogs (`https://mcchord.net/classicmac/catalog-v2.json` and `https://mcchord.net/retroboot-downloads/catalog-7.5.json`). Using the repository's template preparation and packaging scripts, you can also build clean, sparse-aware `.tar.gz` machine archives and serve custom `catalog.json` feeds for your own organization, lab, or software distribution workflow.
 
 For background on how the Library downloads and extracts these archives on user machines, see [4. Mac OS Library & Downloadable Editions](04-mac-os-library-and-editions.md). For full field-by-field definitions of `config.json` and `template-info.json`, see [12. Configuration, Bundles & Environment Reference](12-configuration-and-cli-reference.md).
 

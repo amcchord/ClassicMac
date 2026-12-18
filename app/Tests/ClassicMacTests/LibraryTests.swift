@@ -29,6 +29,20 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(all.last, "os922-deluxe-v5")
     }
 
+    func testMegaDeluxeUsesCurrentCatalogDetails() throws {
+        let entries = LibraryEntry.entries(from: [
+            machine("os922-mega-deluxe-v7"),
+            machine("os922-mega-deluxe-v9", summary: "158 titles in eight Launcher tabs")
+        ], includeOlder: false)
+        XCTAssertEqual(entries.count, 1)
+        let entry = try XCTUnwrap(entries.first)
+        XCTAssertEqual(entry.versionLabel, "v9")
+        XCTAssertTrue(entry.matches(query: "Mega Deluxe v9", category: .all))
+        XCTAssertEqual(entry.description, "158 titles in eight Launcher tabs")
+        XCTAssertNil(entry.contentEdition)
+        XCTAssertEqual(entry.graphicsCard, .atiRadeon)
+    }
+
     func testEditionMetadataAndFallbacks() {
         let deluxe = LibraryEntry(machine: machine("os922-deluxe-v6"), edition: LibraryEdition.edition(for: "os922-deluxe-v6"))
         XCTAssertEqual(deluxe.title, "Mac OS 9.2.2 Deluxe")
