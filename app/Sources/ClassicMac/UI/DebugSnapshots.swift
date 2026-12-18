@@ -104,6 +104,7 @@ enum DebugSnapshots {
         let store = VMStore.shared
         switch step {
         case "library": manager.showLibrary()
+        case "software": manager.showSoftware()
         case "about": manager.showAbout()
         case "newmac": manager.presentNewMac()
         case "pippinwizard": manager.presentPippinWizard(parent: manager.libraryWindowRef ?? manager.mainWindow)

@@ -44,6 +44,7 @@ private enum TemplateOSCache {
 struct HomeView: View {
     @ObservedObject private var store = VMStore.shared
     @ObservedObject private var manager = QEMUManager.shared
+    @ObservedObject private var navigation = HomeNavigation.shared
     @State private var settingUp = VMStore.shared.vms.isEmpty
     @State private var dismissSetupOnShowMain = false
     @State private var isDropTargeted = false
@@ -61,13 +62,11 @@ struct HomeView: View {
                     if store.vms.isEmpty { settingUp = true }
                 }
             } else {
-                HStack(alignment: .top, spacing: 14) {
-                    machineColumn
-                    if let id = store.selectedID, let vm = store.vms.first(where: { $0.id == id }) {
-                        MachinePanel(vm: vm)
-                            .id(vm.id)
-                    } else {
-                        nothingSelected
+                VStack(alignment: .leading, spacing: 12) {
+                    HomeTabs(section: $navigation.section)
+                    switch navigation.section {
+                    case .macs: macs
+                    case .software: SoftwareView()
                     }
                 }
             }
@@ -110,6 +109,18 @@ struct HomeView: View {
             if dismissSetupOnShowMain && !store.vms.isEmpty {
                 dismissSetupOnShowMain = false
                 settingUp = false
+            }
+        }
+    }
+
+    private var macs: some View {
+        HStack(alignment: .top, spacing: 14) {
+            machineColumn
+            if let id = store.selectedID, let vm = store.vms.first(where: { $0.id == id }) {
+                MachinePanel(vm: vm)
+                    .id(vm.id)
+            } else {
+                nothingSelected
             }
         }
     }

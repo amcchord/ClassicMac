@@ -99,6 +99,8 @@ flowchart TD
 
 ## Tour of the Platinum Home Window
 
+On macOS, two tabs run across the top of this window: **Macs**, described here, and **Software**, which finds programs on the Macintosh Garden (see [Software Tab & Garden Downloads](08-media-tools-and-sharing.md)).
+
 Once at least one Mac exists in your Library, ClassicMac opens the Platinum **Home** window (`HomeView`).
 
 <p align="center">
