@@ -6,6 +6,8 @@ For background on how the Library downloads and extracts these archives on user 
 
 ---
 
+The packaging workflow below covers traditional hard disk templates. RetroBoot also publishes `compact68k`, `oldworldPpc` and `windowsPC` images. See the [configuration reference](12-configuration-and-cli-reference.md) for their files and catalog fields. Keep model ROMs out of these archives.
+
 ## End-to-End Template Pipeline
 
 ```mermaid

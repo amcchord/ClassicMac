@@ -4,6 +4,8 @@ Moving software, games, and documents into and out of a classic Mac works throug
 
 ---
 
+Compact Mac, Power Macintosh 7500 and Windows Library images use fixed startup media. The Media window and additional disks are unavailable on these profiles.
+
 ## The Media Window & Drive Differences
 
 You can open a machine's **Media** window from:
@@ -127,7 +129,7 @@ To transfer files smoothly between your modern computer and your classic Mac wit
 - **Where it works:** Supported on **Quadra 800**, **Power Mac G4**, and **Power Mac G5** (PCI-X `virtio-9p-pci` with `macos_compat=on`, for use with the `osx9p` guest extension inside Mac OS X) across **macOS**, **Linux**, and **Windows** (`virtio/cat7-9pfs-win32.patch` with `macos_compat=on` SFM character mapping and `.finf`/`.rsrc` sidecars on Windows). Unavailable for **Power Mac G4 — Mac OS X** (use HTTP/FTP/SMB or CD images instead), **Apple / Bandai Pippin** (boots optical discs with 128 KB Save Flash), and **Copland D11E4**.
 - **Default state:** Off by default (`sharedFolderPath: nil`) until you click **Choose Folder…** and select a folder (such as `~/Documents/ClassicMac/Shared Mac Files` or any folder you create). Click **Stop Sharing** to detach it.
 - **How it works:** ClassicMac passes `-fsdev local,id=share0,security_model=none,path=...` through **Virtio 9p** (`virtio-9p-pci` + `ndrvloader` on Power Mac; `virtio-9p-device` + `nubus-virtio-mmio` + `declrom` on Quadra 800). On boot, the folder appears directly on your classic Mac's desktop as a shared volume.
-- **Volume naming rules (`sharedVolumeName`):** Classic Mac HFS volume names cannot contain colons (`:`) or exceed **27 characters**. ClassicMac automatically replaces `:` (and `,` on macOS) with `-` and truncates the folder name to 27 characters (falling back to `Shared` / `Shared Files`).
+- On Windows and Linux, the shared disk uses the selected folder’s name, up to 27 characters. ClassicMac removes colons and replaces commas with hyphens. An explicit `sharedVolumeName` overrides it. The old default `Shared Files` follows the folder name.
 - **Booting from CD:** Shared folders are automatically hidden whenever **Start up from: CD** is active so OS installers never treat the shared folder as an install target.
 - **Virtual Printing Integration:** When **Printing** is set to **Save as PDF** and a Shared Folder is configured, ClassicMac saves printed PDFs straight into **`<Shared Folder>/Printed PDFs/`** so both your host Mac and your classic Mac can access them immediately (see [Chapter 9](09-networking-and-virtual-printing.md)).
 
@@ -153,6 +155,8 @@ flowchart LR
 ---
 
 ## Software Tab & Garden Downloads (macOS)
+
+![Software tab showing Macintosh Garden](../screenshots/manual/software.png)
 
 The main window has two tabs: **Macs**, the list of machines, and **Software** (also **File → Find Software…**), which searches the Macintosh Garden website and downloads titles into one folder that any number of your Macs can share.
 

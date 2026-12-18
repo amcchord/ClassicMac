@@ -251,7 +251,7 @@ int selfTest(const QString &fixtures, const QString &output) {
                   "virtio-blk-pci,drive=classicmac-cd,addr=0x11") &&
               (!Model::supportsHostSharing() ||
                legacyAllArgs.contains(
-                   "virtio-9p-pci,addr=0x13,fsdev=share0,mount_tag=Shared Files")) &&
+                   "virtio-9p-pci,addr=0x13,fsdev=share0,mount_tag=Shared")) &&
               legacyAllArgs.contains("virtio-tablet-pci,addr=0x14"),
           "8.6 multi-virtio PCI slot allocation");
   QTemporaryDir pramTmp;
@@ -923,6 +923,24 @@ int selfTest(const QString &fixtures, const QString &output) {
           {"diskCapacityBytes", 512},
           {"sha256", gzSha}};
     };
+    {
+      auto pc = makeEntry("win-98-test");
+      pc["machineFamily"] = "windowsPC";
+      pc["guestOS"] = "win98";
+      pc["archiveURL"] = "https://mcchord.net/retroboot-downloads/test.tar.gz";
+      pc["minimumAppVersion"] = "7.1.1";
+      auto compact = makeEntry("system-6-test");
+      compact["machineFamily"] = "compact68k";
+      compact["compactModel"] = "macclassic";
+      compact["romDisk"] = true;
+      compact.remove("diskCapacityBytes");
+      QJsonArray rows{QJsonObject{{"machineFamily", "future-model"}}, pc, compact};
+      const auto parsed = Library::parse(QJsonDocument(QJsonObject{
+          {"schemaVersion", 1}, {"machines", rows}}).toJson());
+      require(parsed.size() == 2 && parsed.first().toObject()["minimumAppVersion"] == "6.0.0" &&
+                  parsed.last().toObject()["compactModel"] == "macclassic",
+              "RetroBoot profiles must survive unknown catalog rows");
+    }
     const QJsonObject atiEntry = makeEntry("os922-deluxe-v6");
     const QJsonObject full921Entry = makeEntry("os921-full-v5");
     QJsonObject stdEntry = makeEntry("mac-os-8.6-base-v1");
@@ -1033,15 +1051,18 @@ int selfTest(const QString &fixtures, const QString &output) {
       fwd["hostAddress"] = "127.0.0.1";
       fwd["hostPort"] = 18022;
       fwd["guestPort"] = 22;
+      fwd["label"] = "SSH,hostfwd=ignored";
       fwds.append(fwd);
       netCfg["networkPortForwards"] = fwds;
       auto validNet = Model::validate(netCfg);
       require(validNet["networkMACAddress"].toString() == "52:54:00:aa:bb:cc",
               "networkMACAddress must normalize to lowercase");
+      require(validNet["networkPortForwards"].toArray().first().toObject()["label"] == "SSH,hostfwd=ignored",
+              "Port forward labels must survive validation");
       const Model::Machine netMac{"/fixture/Net.classic", validNet};
       const auto netArgs = Model::qemuArguments(netMac, 6000, QStringLiteral("none"), {});
       const int nIdx = netArgs.indexOf(QStringLiteral("-nic"));
-      require(nIdx >= 0 && netArgs[nIdx + 1].contains("mac=52:54:00:aa:bb:cc") &&
+      require(nIdx >= 0 && !netArgs[nIdx + 1].contains("ignored") && netArgs[nIdx + 1].contains("mac=52:54:00:aa:bb:cc") &&
                   netArgs[nIdx + 1].contains("hostfwd=tcp:127.0.0.1:18022-:22"),
               "SLIRP custom MAC and hostfwd must appear in -nic");
 
@@ -3099,7 +3120,7 @@ public:
         for (auto row : rows)
           if (row.toObject()["id"].toString() == id)
             found = row.toObject();
-        require(!found.isEmpty(), "Catalog entry missing: " + id);
+        require(!found.isEmpty(), "Catalog entry missing: " + id + " " + Library::partialWarning());
         std::atomic_bool cancel = false;
         auto m =
             Library::install(found, Model::documents(), step["name"].toString(),

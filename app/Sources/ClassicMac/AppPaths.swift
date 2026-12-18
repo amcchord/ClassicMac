@@ -30,8 +30,9 @@ enum AppPaths {
     // qemu-system executable.
     static func helperAppName(for family: MachineFamily) -> String {
         switch family {
-        case .quadra800: return "Quadra 800"
-        case .powerMacG4, .pippin: return "Power Mac G4"
+        case .windowsPC: return "Windows PC"
+        case .quadra800, .compact68k: return "Quadra 800"
+        case .powerMacG4, .pippin, .oldworldPpc: return "Power Mac G4"
         case .powerMacOSX: return "Power Mac G4 for OS X"
         case .powerMacG5: return "Power Mac G5"
         case .powerMac7500: return "Power Mac 7500"
@@ -64,8 +65,11 @@ enum AppPaths {
     // The emulator binary for a machine family.
     static func qemuBinary(for family: MachineFamily) -> URL {
         switch family {
-        case .quadra800: return qemuSystemBinary
-        case .powerMacG4, .pippin: return qemuSystemPPCBinary
+        case .windowsPC:
+            return helperBinary(app: helperAppName(for: family), binary: "qemu-system-i386") ??
+                developmentBuildDir.appendingPathComponent("qemu-system-i386")
+        case .quadra800, .compact68k: return qemuSystemBinary
+        case .powerMacG4, .pippin, .oldworldPpc: return qemuSystemPPCBinary
         case .powerMacOSX:
             return helperBinary(app: helperAppName(for: family), binary: "qemu-system-ppc") ??
                 developmentRepoRoot.appendingPathComponent("vendor/qemu-osx/build/qemu-system-ppc")
@@ -403,7 +407,9 @@ enum AppPaths {
     // driver that OpenBIOS passes to the guest.
     static func requiredFirmware(for family: MachineFamily) -> [URL] {
         switch family {
-        case .powerMac7500, .pippin: return [] // Validated against the machine / user ROM.
+        case .windowsPC:
+            return ["bios-256k.bin", "kvmvapic.bin", "vgabios-stdvga.bin"].map { pcBiosDir.appendingPathComponent($0) }
+        case .powerMac7500, .pippin, .compact68k, .oldworldPpc: return [] // Validated against the machine / user ROM.
         case .quadra800:
             return [quadraROM, pcBiosDir.appendingPathComponent("mac_qfb.rom")]
         case .powerMacOSX:

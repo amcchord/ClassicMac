@@ -16,6 +16,11 @@ enum MachineFamily: String, Codable, CaseIterable, Identifiable {
     case powerMac7500
     // Apple / Bandai Pippin console (qemu-system-ppc -M pippin).
     case pippin
+    case compact68k, oldworldPpc, windowsPC
+
+    var usesRetroBootProfile: Bool {
+        self == .compact68k || self == .oldworldPpc || self == .windowsPC
+    }
 
     var id: String { rawValue }
 
@@ -27,6 +32,9 @@ enum MachineFamily: String, Codable, CaseIterable, Identifiable {
         case .powerMacG4, .powerMacOSX: return "Power Mac G4"
         case .powerMacG5: return "Power Mac G5"
         case .powerMac7500: return "Power Mac 7500"
+        case .compact68k: return "Compact Macintosh"
+        case .oldworldPpc: return "Power Mac 7500"
+        case .windowsPC: return "Windows PC"
         case .pippin: return "Apple Pippin"
         }
     }
@@ -37,6 +45,9 @@ enum MachineFamily: String, Codable, CaseIterable, Identifiable {
         case .powerMacG4, .powerMacOSX: return "PowerPC G4"
         case .powerMacG5: return "PowerPC 970FX (G5)"
         case .powerMac7500: return "PowerPC 601"
+        case .compact68k: return "Motorola 68000"
+        case .oldworldPpc: return "PowerPC 604e"
+        case .windowsPC: return "x86"
         case .pippin: return "PowerPC 603"
         }
     }
@@ -47,6 +58,9 @@ enum MachineFamily: String, Codable, CaseIterable, Identifiable {
         case .powerMacG4, .powerMacOSX: return "Power Mac G4 - PowerPC"
         case .powerMacG5: return "Power Mac G5 - PowerPC 970FX"
         case .powerMac7500: return "Power Mac 7500 - PowerPC 601"
+        case .compact68k: return "Compact Macintosh - Motorola 68000"
+        case .oldworldPpc: return "Power Mac 7500 - PowerPC 604e"
+        case .windowsPC: return "Windows PC - x86"
         case .pippin: return "Apple / Bandai Pippin - PowerPC 603"
         }
     }
@@ -58,6 +72,9 @@ enum MachineFamily: String, Codable, CaseIterable, Identifiable {
         case .powerMacOSX: return "Mac OS X (PowerPC)"
         case .powerMacG5: return "Mac OS X 10.3.9 - 10.5 (PowerPC)"
         case .powerMac7500: return "Copland D11E4 (experimental)"
+        case .compact68k: return "System 1.1 - 7.1"
+        case .oldworldPpc: return "System 7.5.5 - Mac OS 8.6"
+        case .windowsPC: return "Windows 3.11, 95, 98 SE"
         case .pippin: return "Pippin OS"
         }
     }
@@ -69,6 +86,9 @@ enum MachineFamily: String, Codable, CaseIterable, Identifiable {
         case .powerMacOSX: return "Mac OS X"
         case .powerMacG5: return "Power Mac G5"
         case .powerMac7500: return "Copland D11E4"
+        case .compact68k: return "Compact Macintosh"
+        case .oldworldPpc: return "Power Mac 7500"
+        case .windowsPC: return "Windows PC"
         case .pippin: return "Apple Pippin"
         }
     }
@@ -82,6 +102,9 @@ enum MachineFamily: String, Codable, CaseIterable, Identifiable {
         case .powerMacOSX: return [256, 512, 768, 1024, 1536, 2048]
         case .powerMacG5: return [512, 1024, 2048, 4096, 8192, 16384]
         case .powerMac7500: return [32]
+        case .compact68k: return [4]
+        case .oldworldPpc: return [64, 128, 256, 512]
+        case .windowsPC: return [16, 32, 64, 128]
         case .pippin: return PippinMachine.ramPresets
         }
     }
@@ -93,6 +116,9 @@ enum MachineFamily: String, Codable, CaseIterable, Identifiable {
         case .powerMacOSX: return 1024
         case .powerMacG5: return PowerMacG5Machine.defaultRAMMB
         case .powerMac7500: return 32
+        case .compact68k: return 4
+        case .oldworldPpc: return 128
+        case .windowsPC: return 128
         case .pippin: return PippinMachine.defaultRAMMB
         }
     }
@@ -102,6 +128,9 @@ enum MachineFamily: String, Codable, CaseIterable, Identifiable {
         case .quadra800: return [1, 2, 4, 8, 16, 32, 64, 120]
         case .powerMacG4, .powerMacOSX, .powerMacG5: return [2, 4, 8, 16, 32, 64, 120]
         case .powerMac7500: return [1]
+        case .compact68k: return [1]
+        case .oldworldPpc: return [2]
+        case .windowsPC: return [1, 2, 4]
         case .pippin: return [0]
         }
     }
@@ -111,6 +140,9 @@ enum MachineFamily: String, Codable, CaseIterable, Identifiable {
         case .quadra800: return 2
         case .powerMacG4, .powerMacOSX, .powerMacG5: return 32
         case .powerMac7500: return 1
+        case .compact68k: return 1
+        case .oldworldPpc: return 2
+        case .windowsPC: return 4
         case .pippin: return 0
         }
     }
@@ -125,12 +157,12 @@ enum MachineFamily: String, Codable, CaseIterable, Identifiable {
     var supportsEnhancedFramebuffer: Bool { self == .quadra800 }
     var supportsSharedFolder: Bool { self == .quadra800 || self == .powerMacG4 || self == .powerMacG5 }
     var supportsSound: Bool { self != .powerMac7500 }
-    var supportsNetworking: Bool { self != .powerMac7500 && self != .pippin }
-    var supportsPrinting: Bool { self != .powerMac7500 && self != .pippin }
-    var supportsCustomResolution: Bool { self != .powerMac7500 && self != .pippin }
+    var supportsNetworking: Bool { !usesRetroBootProfile && self != .powerMac7500 && self != .pippin }
+    var supportsPrinting: Bool { !usesRetroBootProfile && self != .powerMac7500 && self != .pippin }
+    var supportsCustomResolution: Bool { !usesRetroBootProfile && self != .powerMac7500 && self != .pippin }
     var supportsFloppyDisk: Bool { self == .quadra800 }
     var supportsHardDisk: Bool { self != .pippin }
-    var supportsExtraDisks: Bool { self != .pippin && self != .powerMac7500 }
+    var supportsExtraDisks: Bool { !usesRetroBootProfile && self != .pippin && self != .powerMac7500 }
     var supportsUSBTransferDisk: Bool { self == .powerMacG4 || self == .powerMacOSX || self == .powerMacG5 }
     var usesPRAMImage: Bool { self == .quadra800 }
 }
@@ -298,6 +330,9 @@ struct VMConfig: Codable, Identifiable, Hashable {
     var id: UUID
     var name: String
     var machineFamily: MachineFamily
+    var compactModel: String?
+    var romDisk: Bool?
+    var guestOS: String?
     var ramMB: Int
     var diskImageName: String
     var pramImageName: String
@@ -411,7 +446,7 @@ struct VMConfig: Codable, Identifiable, Hashable {
 
     // Only the persisted fields are encoded; bundleURL is intentionally omitted.
     private enum CodingKeys: String, CodingKey {
-        case id, name, machineFamily, ramMB, diskImageName, pramImageName, diskSizeGB
+        case id, name, machineFamily, compactModel, romDisk, guestOS, ramMB, diskImageName, pramImageName, diskSizeGB
         case width, height, depth, useEnhancedFramebuffer, customResolution
         case useBrowserDisplay
         case cdImagePath, bootFromCD, floppyImagePath, bootFromFloppy
@@ -563,7 +598,14 @@ struct VMConfig: Codable, Identifiable, Hashable {
         } else {
             id = try c.decode(UUID.self, forKey: .id)
         }
-        name = try c.decode(String.self, forKey: .name)
+        compactModel = try c.decodeIfPresent(String.self, forKey: .compactModel)
+        romDisk = try c.decodeIfPresent(Bool.self, forKey: .romDisk)
+        guestOS = try c.decodeIfPresent(String.self, forKey: .guestOS)
+        if decoder.userInfo[Self.importingTemplate] as? Bool == true {
+            name = try c.decodeIfPresent(String.self, forKey: .name) ?? "RetroBoot"
+        } else {
+            name = try c.decode(String.self, forKey: .name)
+        }
         // VMs created before PPC support have no machineFamily key; they are
         // all Quadra 800s.
         machineFamily = try c.decodeIfPresent(MachineFamily.self, forKey: .machineFamily) ?? .quadra800
@@ -832,6 +874,12 @@ struct VMConfig: Codable, Identifiable, Hashable {
         if !machineFamily.supportsPrinting {
             printingEnabled = false
             printerName = nil
+        }
+        if machineFamily.usesRetroBootProfile {
+            if !machineFamily.ramPresets.contains(ramMB) { ramMB = machineFamily.defaultRAMMB }
+            tabletInput = false
+            toolsCDInserted = false
+            if machineFamily == .compact68k { width = 512; height = 342; depth = 1 }
         }
         if machineFamily != .pippin && ramMB < 8 {
             ramMB = machineFamily.defaultRAMMB

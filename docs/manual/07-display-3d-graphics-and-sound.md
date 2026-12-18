@@ -10,6 +10,8 @@ This chapter covers all display settings in **Get Info → Display**, how standa
 
 ---
 
+The Library’s compact Macs have a 512 × 342 monochrome display. Power Macintosh 7500 and Windows images use their guest display settings. The ATI 3D and enhanced Quadra framebuffer options apply only to the models described below.
+
 ## Standard Display Settings
 
 Open a shut-down Mac's **Get Info…** window and choose **Display** from the **Show:** menu to configure resolution presets, color depth, and Browser Display. **Graphics card** selection (`Standard`, Power Mac G4 `ATI Radeon`, or Power Mac G5 `ATI Radeon 9800` / `ATI Radeon 7000` plus ROM and host GL controls) lives in **Get Info… → General Information**.

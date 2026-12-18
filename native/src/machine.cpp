@@ -95,6 +95,48 @@ static int integer(QJsonObject &c, const QString &key, int fallback, int low,
     fail("Unsupported " + key + " setting.");
   return int(d);
 }
+QString sharedVolumeName(const QString &path, const QString &overrideName) {
+  // Earlier versions persisted the fixed default for every folder.
+  auto tag = overrideName.isEmpty() || overrideName == "Shared Files"
+                 ? QFileInfo(QString(path).replace('\\', '/')).fileName()
+                 : overrideName;
+  tag.remove(':');
+  tag.replace(',', '-');
+  tag.remove(QRegularExpression("[\\x00-\\x1f]"));
+  tag = tag.trimmed().left(27).trimmed();
+  return tag.isEmpty() ? QStringLiteral("Shared Files") : tag;
+}
+bool retroProfile(const QString &family) {
+  return family == "compact68k" || family == "oldworldPpc" || family == "windowsPC";
+}
+QString RetroROM::path() const { return dataDirectory() + "/ROMs/" + file; }
+bool RetroROM::installed() const {
+  QFile f(path());
+  QFileInfo info(f);
+  return bytes && !info.isSymLink() && info.isFile() && info.size() == bytes &&
+         f.open(QFile::ReadOnly) &&
+         QCryptographicHash::hash(f.read(bytes + 1), QCryptographicHash::Sha256).toHex() == digest;
+}
+RetroROM retroROM(const QJsonObject &config) {
+  const auto family = config["machineFamily"].toString();
+  if (family != "oldworldPpc" && family != "compact68k") return {};
+  const QString model = family == "oldworldPpc" ? QStringLiteral("pmac7500")
+                                                : config["compactModel"].toString();
+  if (family == "compact68k" && model == "pmac7500") return {};
+  static const QMap<QString, RetroROM> roms = {
+      {"mac512k", {"Macintosh 512K", "mac-512k-v1.rom", 65536,
+          "fe6a1ceff5b3eefe32f20efea967cdf8cd4cada291ede040600e7f6c9e2dfc0e"}},
+      {"macplus", {"Macintosh Plus", "mac-plus-v3.rom", 131072,
+          "dd908e2b65772a6b1f0c859c24e9a0d3dcde17b1c6a24f4abd8955846d7895e7"}},
+      {"macse", {"Macintosh SE", "mac-se-fdhd-v1.rom", 262144,
+          "bb0cb4786e2e004b701dda9bec475598bc82a4f27eb7b11e6b78dfcee1434f71"}},
+      {"macclassic", {"Macintosh Classic", "mac-classic-v1.rom", 524288,
+          "c1c47260bacac2473e21849925fbfdf48e5ab584aaef7c6d54569d0cb6b41cce"}},
+      {"pmac7500", {"Power Macintosh 7500", "pmac-7500-v2.rom", 4194304,
+          "098b588dbe12fdfa3d388636e431ccae69cd1c6e984801267b9b2602babbfd22"}},
+  };
+  return roms.value(model);
+}
 bool isOSXFamily(const QString &family) {
   return family == QLatin1String("powerMacOSX") ||
          family == QLatin1String("powerMacG5");
@@ -132,7 +174,7 @@ QJsonObject validate(QJsonObject c) {
                              : QStringLiteral("powerMacG4");
   auto family = c["machineFamily"].toString();
   if (!QStringList{"powerMacG4", "quadra800", "powerMac7500", "powerMacOSX",
-                   "powerMacG5", "pippin"}
+                   "powerMacG5", "pippin", "oldworldPpc", "compact68k", "windowsPC"}
            .contains(family))
     fail("Unknown Mac model.");
   auto name = c["name"].toString().trimmed();
@@ -149,14 +191,14 @@ QJsonObject validate(QJsonObject c) {
                          : osx     ? 1024
                          : pippin  ? 13
                                    : 512;
-  const int minRam = quad ? 16 : g5 ? 512 : osx ? 256 : pippin ? 5 : 32;
+  const int minRam = family == "windowsPC" ? 16 : quad ? 16 : g5 ? 512 : osx ? 256 : pippin ? 5 : 32;
   const int maxRam = quad      ? 1000
                      : copland ? 32
                      : g5      ? 16384
                      : osx     ? 2048
                      : pippin  ? 16
                                : 896;
-  int ram = integer(c, "ramMB", defaultRam, 5, 65536);
+  int ram = integer(c, "ramMB", defaultRam, family == "compact68k" ? 4 : 5, 65536);
   c["ramMB"] = std::clamp(ram, minRam, maxRam);
   if (g5) {
     int cpus = integer(c, "cpuCount", 2, 1, 64);
@@ -165,7 +207,7 @@ QJsonObject validate(QJsonObject c) {
     c.remove("cpuCount");
   }
   int width = integer(c, "width", 1024, 480, 3840);
-  int height = integer(c, "height", 768, 384, 2160);
+  int height = integer(c, "height", 768, family == "compact68k" ? 342 : 384, 2160);
   int depth = integer(c, "depth", 16, 1, 32);
   if (!QList<int>{1, 2, 4, 8, 16, 24, 32}.contains(depth))
     fail("Unsupported color depth.");
@@ -379,6 +421,8 @@ QJsonObject validate(QJsonObject c) {
           cleanObj["hostAddress"] = ha;
         cleanObj["hostPort"] = hp;
         cleanObj["guestPort"] = gp;
+        const auto label = obj["label"].toString().trimmed().left(64);
+        if (!label.isEmpty()) cleanObj["label"] = label;
         cleanedForwards.append(cleanObj);
       }
       if (cleanedForwards.isEmpty())
@@ -448,7 +492,23 @@ QJsonObject validate(QJsonObject c) {
     if (c.contains(key) && !c[key].isNull() &&
         (!c[key].isString() || c[key].toString().contains(QChar(0))))
       fail("Invalid media path.");
-  if (osx || pippin)
+  if (retroProfile(family)) {
+    c["toolsCDInserted"] = false;
+    c["networking"] = c["printingEnabled"] = c["retroWebProxy"] = false;
+    c["classicInputHelpers"] = c["tabletInput"] = false;
+    c["graphicsCard"] = "standard";
+    if (family == "compact68k") {
+      c["width"] = 512;
+      c["height"] = 342;
+      c["depth"] = 1;
+      c["ramMB"] = 4;
+    } else if (family == "oldworldPpc") {
+      c["ramMB"] = std::clamp(ram, 64, 512);
+    } else {
+      c["ramMB"] = std::clamp(ram, 16, 128);
+    }
+  }
+  if (osx || pippin || retroProfile(family))
     c.remove("sharedFolderPath");
   if (anyOsx || pippin)
     c.remove("floppyImagePath");
@@ -531,7 +591,15 @@ Machine readMachine(const QString &folder) {
   auto c = validate(raw);
   if (c["machineFamily"].toString() == "pippin")
     machineFile(folder, c["flashImageName"].toString("flash.img"));
-  else
+  else if (c["machineFamily"] == "compact68k") {
+    machineFile(folder, "pram.img");
+    if (QFileInfo::exists(folder + "/disk.img"))
+      machineFile(folder, "disk.img");
+    else if (!(c["compactModel"] == "macclassic" && c["romDisk"].toBool()))
+      machineFile(folder, "floppy.img");
+    if (QFileInfo::exists(folder + "/floppy2.img"))
+      machineFile(folder, "floppy2.img");
+  } else
     machineFile(folder, c["diskImageName"].toString());
   return {QFileInfo(folder).canonicalFilePath(), c};
 }
@@ -869,7 +937,7 @@ bool supportedVersion(const QString &minimum) {
   return true;
 }
 bool supportsExtraDisks(const QString &family) {
-  return family != QLatin1String("pippin") &&
+  return !retroProfile(family) && family != QLatin1String("pippin") &&
          family != QLatin1String("powerMac7500");
 }
 bool isHostOpticalPath(const QString &path) {
@@ -1375,6 +1443,52 @@ QStringList qemuArguments(const Machine &m, int port,
                    "none",
                    "-action",
                    "reboot=shutdown"};
+  if (retroProfile(m.family())) {
+    a << "-rtc" << "base=localtime";
+    if (m.family() == "windowsPC") {
+      const QString guest = s("guestOS");
+      const bool w98 = guest == "win98";
+      if (!w98 && guest != "win95" && guest != "win311")
+        fail("Invalid Windows profile.");
+      a << "-M" << (w98 ? "pc,acpi=on,vmport=off" : "pc,acpi=off")
+        << "-cpu" << (w98 ? "pentium2" : guest == "win95" ? "pentium" : "486")
+        << "-accel" << "tcg" << "-vga" << "std" << "-global" << "VGA.vgamem_mb=32"
+        << "-nic" << "none" << "-drive" << "file=" + disk + ",format=raw,if=ide,index=0,media=disk"
+        << "-device" << (w98 ? "ES1370,audiodev=snd0,addr=0x4" : "sb16,audiodev=snd0");
+      if (w98) a << "-global" << "PIIX4_PM.disable_s3=1";
+      return a;
+    }
+    const auto rom = retroROM(c);
+    if (!rom.bytes) fail("Invalid Macintosh ROM profile.");
+    a << "-bios" << rom.path();
+    const auto pram = opt(m.folder + "/pram.img");
+    if (m.family() == "oldworldPpc") {
+      a << "-M" << "pmac7500,audiodev=snd0" << "-accel" << "tcg,tb-size=256"
+        << "-drive" << "file=" + opt(m.folder + "/nvram.img") + ",if=mtd,index=0,format=raw"
+        << "-drive" << "file=" + pram + ",if=mtd,index=1,format=raw"
+        << "-drive" << "file=" + disk + ",if=none,id=hd0,format=raw"
+        << "-device" << "scsi-hd,bus=mesh-scsi.0,scsi-id=0,drive=hd0"
+        << "-drive" << "if=none,id=cd0,media=cdrom,readonly=on"
+        << "-device" << "scsi-cd,bus=mesh-scsi.0,scsi-id=3,drive=cd0,vendor=SONY    ,product=CD-ROM CDU-8003A,ver=1.9a,quirk_mode_page_apple_vendor=on,quirk_mode_sense_rom_use_dbd=on,quirk_mode_page_vendor_specific_apple=on,quirk_mode_page_truncated=on";
+    } else {
+      const auto model = s("compactModel");
+      const bool romBoot = model == "macclassic" && b("romDisk");
+      const int shift = model == "mac512k" ? 10 : model == "macplus" ? 8 : romBoot ? 9 : 6;
+      a[a.indexOf("-m") + 1] = model == "mac512k" ? "512K" : "4";
+      a << "-M" << model + (romBoot ? ",rom-disk=on" : "") + ",audiodev=snd0"
+        << "-accel" << "tcg,tb-size=64,thread=single" << "-icount" << QString("shift=%1,align=on").arg(shift)
+        << "-drive" << "file=" + pram + ",if=mtd,format=raw";
+      for (int i = 0; i < 2; ++i) {
+        const QString file = m.folder + (i ? "/floppy2.img" : "/floppy.img");
+        if (QFileInfo::exists(file))
+          a << "-drive" << "file=" + opt(file) + QString(",if=floppy,index=%1,format=raw").arg(i);
+      }
+      if (QFileInfo::exists(m.folder + "/disk.img"))
+        a << "-drive" << "file=" + opt(m.folder + "/disk.img") + ",if=none,id=hd0,format=raw"
+          << "-device" << "scsi-hd,scsi-id=0,drive=hd0";
+    }
+    return a;
+  }
   if (m.family() == "pippin") {
     const QString videoOut =
         c["pippinVideoOut"].toString(QStringLiteral("ntsc"));
@@ -1552,13 +1666,7 @@ QStringList qemuArguments(const Machine &m, int port,
     if (b("tabletInput"))
       a << "-device" << (tabletInset ? "usb-tablet,axis-inset=75" : "usb-tablet");
     if (sharing) {
-      QString tag = c.value("sharedVolumeName").toString("Shared Files");
-      if (tag.contains(QRegularExpression("[\\x00-\\x1f]")))
-        fail("Invalid shared volume name.");
-      tag.remove(':');
-      tag = tag.trimmed().left(27).trimmed();
-      if (tag.isEmpty())
-        tag = "Shared Files";
+      const auto tag = sharedVolumeName(s("sharedFolderPath"), s("sharedVolumeName"));
       a << "-fsdev"
         << "local,id=hostshare,path=" + fsdevPath(s("sharedFolderPath")) +
                ",security_model=none,macos_compat=on"
@@ -1754,13 +1862,7 @@ QStringList qemuArguments(const Machine &m, int port,
       a << "-boot" << "d";
   }
   if (sharing) {
-    QString tag = c.value("sharedVolumeName").toString("Shared Files");
-    if (tag.contains(QRegularExpression("[\\x00-\\x1f]")))
-      fail("Invalid shared volume name.");
-    tag.remove(':');
-    tag = tag.trimmed().left(27).trimmed();
-    if (tag.isEmpty())
-      tag = "Shared Files";
+    const auto tag = sharedVolumeName(s("sharedFolderPath"), s("sharedVolumeName"));
     QString dev = ppc ? QStringLiteral("virtio-9p-pci")
                       : QStringLiteral("virtio-9p-device");
     if (ppc && legacy)

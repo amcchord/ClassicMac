@@ -5,6 +5,15 @@ The macOS bundle keeps applicable license texts in
 `Contents/Resources/Licenses`; the iPad bundle includes its UTM license and
 third-party settings notices as application resources.
 
+## RetroBoot machine support
+
+ClassicMac 6.0.0 uses the compact Macintosh, Power Macintosh 7500, 68k CPU,
+SCSI, display, audio and input code in [RetroBoot 7.5.1](https://github.com/amcchord/RetroBoot/tree/a25b6a2b/emulator).
+See the retroboot directory and the matching QEMU source archives for the changes
+under the QEMU licenses. PC guests use QEMU's SeaBIOS and VGA BIOS firmware.
+The five additional Apple ROMs and the guest operating systems are separate
+downloads. ClassicMac does not grant rights to that software.
+
 ## UTM
 
 ClassicMac for iPad is built on the UTM SE application and its shared-framework
@@ -22,8 +31,8 @@ QEMU emulator as a whole is licensed under the GNU General Public License,
 version 2. Individual source and firmware files may carry compatible licenses,
 as described by QEMU's `LICENSE` file and their source headers.
 
-The exact corresponding source is reproducible from the ClassicMac 5.6.0
-source at <https://github.com/amcchord/ClassicMac/tree/v5.6.0>. The repository's
+The exact corresponding source is reproducible from the ClassicMac 6.0.0
+source at <https://github.com/amcchord/ClassicMac/tree/v6.0.0>. The repository's
 `scripts/build-qemu.sh` retrieves the pinned upstream QEMU 11.0.2 source and
 applies every ClassicMac modification stored in the repository.
 

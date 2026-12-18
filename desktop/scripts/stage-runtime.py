@@ -41,7 +41,7 @@ def stage(file, name=None):
             stage(candidate)
 
 
-for name in ('qemu-system-m68k.exe', 'qemu-system-ppc.exe', 'qemu-img.exe'):
+for name in ('qemu-system-i386.exe', 'qemu-system-m68k.exe', 'qemu-system-ppc.exe', 'qemu-img.exe'):
     stage(build / name)
 osx = root / 'vendor/qemu-osx'
 stage(osx / 'build/qemu-system-ppc.exe', 'qemu-system-ppc-osx.exe')
@@ -53,7 +53,7 @@ shutil.copytree(root / 'g5/firmware', out / 'qemu-g5', dirs_exist_ok=True)
 shutil.copytree(g5 / 'pc-bios/keymaps', out / 'qemu-g5/keymaps', dirs_exist_ok=True)
 firmware = out / 'qemu/pc-bios'
 firmware.mkdir(parents=True, exist_ok=True)
-for name in ('mac_qfb.rom', 'openbios-ppc', 'vgabios-stdvga.bin', 'qemu_vga.ndrv'):
+for name in ('bios-256k.bin', 'kvmvapic.bin', 'vgabios-cirrus.bin', 'mac_qfb.rom', 'openbios-ppc', 'vgabios-stdvga.bin', 'qemu_vga.ndrv'):
     shutil.copyfile(root / 'vendor/qemu/pc-bios' / name, firmware / name)
 shutil.copytree(root / 'vendor/qemu/pc-bios/keymaps', firmware / 'keymaps', dirs_exist_ok=True)
 for source, name in [

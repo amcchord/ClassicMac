@@ -2011,3 +2011,11 @@ consolidated root checks, publish and verify stable 4.1.1. Retain 4.1.0 for roll
   passed its signature check and all three engines ran. GitHub desktop
   package checks and source boundaries are in the
   [compatibility report](../retroboot-3.0.0-parity.md).
+
+## December 18, 2026 · Desktop 6.0.0 preparation
+
+- Started from 5.6.0 at `53166edb` in a clean worktree. Kept the original checkout and all local edits intact. Ported hardware and engine changes from RetroBoot 7.5.1 at `a25b6a2b`. Integrated #81 with HTTPS download restrictions and #68 with the existing WebP dependency.
+- The Library now handles the compact Macs, Old World 7500 and Windows. It ignores unknown families and validates recognized records. Compact floppy and ROM images can omit disk capacity. Hardware ROMs require confirmation and pinned SHA-256 checks.
+- Verified all 35 archives on the Mac Studio. Checked boot screens for all 20 new profiles, including Windows desktops and the Finder. Mac OS 8.1 can show its previous-shutdown warning. Refreshed screenshots in an isolated synthetic home. Apple accepted the macOS app and DMG. The stapled DMG and app passed release verification.
+- Used the Windows 11 and Ubuntu 24.04 VMs on the requested host for native builds, live imports, Get Info editing and device tests. No GitHub runners. Both hosts added and removed a shared folder and a disk and deleted a port forward. Clean 9.2.2 reached Finder on Windows. The VM detected no physical drive and had no hardware GL context.
+- Preserve v5.6.0, including all assets and source. If a release check fails after publishing, restore it as latest, withdraw the new release and revert the integration through a reviewed commit. Keep backups of user machines before opening them in an earlier version. New profile bundles require 6.0.0.

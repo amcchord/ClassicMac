@@ -27,18 +27,42 @@ struct MachineCatalog: Codable {
     static let retroBootURL = URL(string: "https://mcchord.net/retroboot-downloads/catalog.json")!
     static let maximumCatalogBytes: Int64 = 1_048_576
     static var currentAppVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "5.4.1"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "6.0.0"
     }
 
     let schemaVersion: Int
     let machines: [DownloadableMachine]
+
+    // Decode the family before the rest of each record. A future engine may
+    // require an entirely different record layout, even in a v1 catalog.
+    private struct Row: Decodable {
+        enum Key: CodingKey { case machineFamily }
+        let machine: DownloadableMachine?
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: Key.self)
+            if let family = try c.decodeIfPresent(String.self, forKey: .machineFamily),
+               MachineFamily(rawValue: family) == nil {
+                machine = nil
+            } else {
+                machine = try DownloadableMachine(from: decoder)
+            }
+        }
+    }
+    private struct Envelope: Decodable {
+        let schemaVersion: Int
+        let machines: [Row]
+    }
 
     static func decode(_ data: Data) throws -> Self {
         guard data.count <= maximumCatalogBytes else {
             throw MachineDownloadError.invalidCatalog("The catalog is too large.")
         }
         let result: Self
-        do { result = try JSONDecoder().decode(Self.self, from: data) }
+        do {
+            let raw = try JSONDecoder().decode(Envelope.self, from: data)
+            guard raw.machines.count <= 50 else { throw MachineDownloadError.invalidCatalog("Too many entries.") }
+            result = Self(schemaVersion: raw.schemaVersion, machines: raw.machines.compactMap(\.machine))
+        }
         catch { throw MachineDownloadError.invalidCatalog("Its format is not recognized.") }
         guard result.schemaVersion == 1 else {
             throw MachineDownloadError.invalidCatalog("Update ClassicMac to read this catalog version.")
@@ -91,6 +115,9 @@ struct DownloadableMachine: Codable, Identifiable, Hashable {
     let diskCapacityBytes: Int64?
     let requiredStorageBytes: Int64?
     let machineFamily: MachineFamily?
+    var compactModel: String?
+    var romDisk: Bool?
+    var guestOS: String?
     let thinArchive: ThinArchive?
     let tags: [String]?
     let highlights: [String]?
@@ -98,7 +125,9 @@ struct DownloadableMachine: Codable, Identifiable, Hashable {
     var family: MachineFamily { machineFamily ?? .powerMacG4 }
     private var archiveFirmware: (bytes: Int64, files: Int64) {
         switch family {
-        case .powerMacG4, .pippin: return (0, 0)
+        case .powerMacG4, .pippin, .windowsPC: return (0, 0)
+        case .compact68k: return (2_949_376, 3)
+        case .oldworldPpc: return (8_448, 2)
         case .powerMacOSX, .powerMacG5: return (16_384, 1)
         case .powerMac7500: return (4_202_513, 2)
         case .quadra800: return (1_049_088, 2)
@@ -132,7 +161,7 @@ struct DownloadableMachine: Codable, Identifiable, Hashable {
     private enum CodingKeys: String, CodingKey {
         case id, name, summary, osVersion, minimumAppVersion, archiveURL, archiveBytes
         case installedBytes, sha256, diskCapacityBytes, requiredStorageBytes, machineFamily
-        case thinArchive, tags, highlights, recommendedSettings
+        case thinArchive, tags, highlights, recommendedSettings, compactModel, romDisk, guestOS
     }
 
     init(from decoder: Decoder) throws {
@@ -149,6 +178,9 @@ struct DownloadableMachine: Codable, Identifiable, Hashable {
         diskCapacityBytes = try c.decodeIfPresent(Int64.self, forKey: .diskCapacityBytes)
         requiredStorageBytes = try c.decodeIfPresent(Int64.self, forKey: .requiredStorageBytes)
         machineFamily = try c.decodeIfPresent(MachineFamily.self, forKey: .machineFamily)
+        compactModel = try c.decodeIfPresent(String.self, forKey: .compactModel)
+        romDisk = try c.decodeIfPresent(Bool.self, forKey: .romDisk)
+        guestOS = try c.decodeIfPresent(String.self, forKey: .guestOS)
         let thin = try? c.decodeIfPresent(ThinArchive.self, forKey: .thinArchive)
         thinArchive = thin
         tags = try c.decodeIfPresent([String].self, forKey: .tags)
@@ -193,6 +225,13 @@ struct DownloadableMachine: Codable, Identifiable, Hashable {
               sha256.allSatisfy({ "0123456789abcdef".contains($0) }) else {
             throw MachineDownloadError.invalidCatalog("A machine contains invalid download information.")
         }
+        if family == .compact68k && (RetroROM.all[compactModel ?? ""] == nil || compactModel == "pmac7500" ||
+            (romDisk == true && compactModel != "macclassic")) {
+            throw MachineDownloadError.invalidCatalog("Invalid compact Macintosh model.")
+        }
+        if family == .windowsPC && !["win311", "win95", "win98"].contains(guestOS) {
+            throw MachineDownloadError.invalidCatalog("Invalid Windows version.")
+        }
         if let capacity = diskCapacityBytes {
             guard capacity >= 512, capacity % 512 == 0, capacity < installedBytes,
                   installedBytes - capacity <= 16 * 1_048_576 + 65_536 + archiveFirmware.bytes else {
@@ -212,7 +251,15 @@ struct DownloadableMachine: Codable, Identifiable, Hashable {
 
     func checkCompatibility(appVersion: String = MachineCatalog.currentAppVersion) throws {
         guard let current = AppReleaseVersion(appVersion),
-              let minimum = AppReleaseVersion(minimumAppVersion), current >= minimum else {
+              let minimum = AppReleaseVersion(minimumAppVersion) else {
+            throw MachineDownloadError.unsupportedVersion(minimumAppVersion)
+        }
+        // The Windows catalog names the RetroBoot release that introduced
+        // these profiles. ClassicMac first shipped them together in 6.0.
+        let retroPC = family == .windowsPC && archiveURL.host == "mcchord.net" &&
+            archiveURL.path.hasPrefix("/retroboot-downloads/") &&
+            ["7.0.0", "7.1.1"].contains(minimumAppVersion)
+        guard current >= (retroPC ? AppReleaseVersion("6.0.0")! : minimum) else {
             throw MachineDownloadError.unsupportedVersion(minimumAppVersion)
         }
     }

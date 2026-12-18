@@ -7,10 +7,10 @@ extension MachineFamily {
     /// The Platinum icon for this model.
     var iconName: String {
         switch self {
-        case .quadra800: return "quadra_800"
+        case .quadra800, .compact68k, .windowsPC: return "quadra_800"
         case .powerMacG4, .powerMacOSX: return "powermac_g4"
         case .powerMacG5: return "powermac_g5"
-        case .powerMac7500: return "powermac_7500"
+        case .oldworldPpc, .powerMac7500: return "powermac_7500"
         case .pippin: return "apple_pippin"
         }
     }
@@ -34,6 +34,8 @@ private enum TemplateOSCache {
         let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return family.osSupportLabel }
         guard trimmed.first?.isNumber == true else { return trimmed }
+        if family == .windowsPC { return "Windows \(trimmed)" }
+        if family == .compact68k { return "System \(trimmed)" }
         if family.isOSXFamily || trimmed.hasPrefix("10.") { return "Mac OS X \(trimmed)" }
         if trimmed.hasPrefix("7.") { return "System \(trimmed)" }
         return "Mac OS \(trimmed)"
@@ -159,7 +161,7 @@ struct HomeView: View {
                             store.selectedID = vm.id
                             MediaController.shared.present(for: vm.id)
                         }
-                        .disabled(vm.machineFamily == .powerMac7500)
+                        .disabled(vm.machineFamily == .powerMac7500 || vm.machineFamily.usesRetroBootProfile)
                         Button("Show in Finder") {
                             NSWorkspace.shared.activateFileViewerSelecting([vm.folder])
                         }
@@ -345,19 +347,19 @@ struct MachinePanel: View {
                     if vm.machineFamily == .powerMacG5 {
                         infoRow("Processors:", "\(vm.effectiveCPUCount) × PowerPC 970FX")
                     }
-                    infoRow("Mac OS:", osText)
+                    infoRow(vm.machineFamily == .windowsPC ? "System:" : "Mac OS:", osText)
                     infoRow("Memory:", ramText)
                     if vm.machineFamily == .pippin {
                         infoRow("Save Flash:", "128 KB")
                         infoRow("Video:", vm.effectivePippinVideoOut.label)
                     } else {
-                        infoRow("Hard disk:", diskText)
+                        infoRow(vm.machineFamily == .compact68k ? "Startup disk:" : "Hard disk:", diskText)
                         infoRow("Screen:", screenText)
                     }
                     if vm.machineFamily == .powerMacG4 || vm.machineFamily == .powerMacG5 {
                         infoRow("Graphics:", graphicsText)
                     }
-                    if vm.machineFamily != .pippin {
+                    if vm.machineFamily != .pippin && !vm.machineFamily.usesRetroBootProfile {
                         if vm.machineFamily.supportsNetworking {
                             infoRow("Network:", networkText)
                         }
@@ -369,7 +371,7 @@ struct MachinePanel: View {
                 VStack(alignment: .trailing, spacing: 10) {
                     PlatinumButton("Get Info…", minWidth: 86) { WindowManager.shared.presentSettings(for: vm.id) }
                     PlatinumButton("Checkpoints…", minWidth: 86) { WindowManager.shared.presentCheckpoints(for: vm.id) }
-                    if !copland {
+                    if !copland && !vm.machineFamily.usesRetroBootProfile {
                         PlatinumButton("Media…", minWidth: 86) { MediaController.shared.present(for: vm.id) }
                     }
                     PlatinumButton("Show in Finder", minWidth: 86) {
@@ -393,7 +395,11 @@ struct MachinePanel: View {
     }
 
     private var diskText: String {
-        if copland {
+        if vm.machineFamily == .compact68k {
+            if vm.romDisk == true { return "Built-in ROM" }
+            if !FileManager.default.fileExists(atPath: vm.diskImageURL.path) { return "Floppy disk" }
+        }
+        if copland || vm.machineFamily == .compact68k {
             let bytes = (try? vm.diskImageURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
             return ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .memory)
         }
@@ -415,6 +421,7 @@ struct MachinePanel: View {
     }
 
     private var ramText: String {
+        if vm.compactModel == "mac512k" { return "512 KB" }
         if vm.ramMB >= 1024 && vm.ramMB % 1024 == 0 {
             return "\(vm.ramMB / 1024) GB (\(vm.ramMB) MB)"
         }

@@ -118,6 +118,7 @@ HELPERS_DIR="$CONTENTS/Helpers"
 # The emulator binaries live inside per-family helper app bundles so the
 # running machine appears in the Dock and app switcher as "Quadra 800" /
 # "Power Mac G4" with a proper icon, not as a bare qemu-system executable.
+PC_APP="$HELPERS_DIR/Windows PC.app"
 QUADRA_APP="$HELPERS_DIR/Quadra 800.app"
 PPC_APP="$HELPERS_DIR/Power Mac G4.app"
 OSX_APP="$HELPERS_DIR/Power Mac G4 for OS X.app"
@@ -150,7 +151,7 @@ done
 #                        (ClassicMac build from ppcvid/ with live host-window
 #                        resizing; installed by build-qemu.sh)
 #   keymaps/            - QEMU keyboard maps required by the VNC input path
-PCBIOS_FILES=(mac_qfb.rom openbios-ppc vgabios-stdvga.bin qemu_vga.ndrv)
+PCBIOS_FILES=(bios-256k.bin kvmvapic.bin vgabios-cirrus.bin mac_qfb.rom openbios-ppc vgabios-stdvga.bin qemu_vga.ndrv)
 for fw in "${PCBIOS_FILES[@]}"; do
   [ -f "$QEMU_PCBIOS_DIR/$fw" ] || die "$fw firmware not found. Run scripts/build-qemu.sh first."
 done
@@ -188,6 +189,7 @@ NETHELPER_BIN="$APP_SRC_DIR/.build/release/ClassicMacNetHelper"
 log "Assembling staged app at $APP"
 [ ! -e "$APP" ] || die "Staging app path already exists: $APP"
 mkdir -p "$MACOS_DIR" "$QEMU_DEST" "$PCBIOS_DEST"
+mkdir -p "$PC_APP/Contents/MacOS" "$PC_APP/Contents/Frameworks" "$PC_APP/Contents/Resources"
 mkdir -p "$QUADRA_APP/Contents/MacOS" "$QUADRA_APP/Contents/Frameworks" "$QUADRA_APP/Contents/Resources"
 mkdir -p "$PPC_APP/Contents/MacOS" "$PPC_APP/Contents/Frameworks" "$PPC_APP/Contents/Resources"
 
@@ -217,9 +219,11 @@ cp "$APP_BIN" "$MACOS_DIR/ClassicMac"
 mkdir -p "$CONTENTS/Library/HelperTools" "$CONTENTS/Library/LaunchDaemons"
 cp "$NETHELPER_BIN" "$CONTENTS/Library/HelperTools/ClassicMacNetHelper"
 cp "$APP_SRC_DIR/Resources/com.classicmac.nethelper.plist" "$CONTENTS/Library/LaunchDaemons/com.classicmac.nethelper.plist"
+cp "$QEMU_BUILD_DIR/qemu-system-i386" "$PC_APP/Contents/MacOS/"
 cp "$QEMU_BUILD_DIR/qemu-system-m68k" "$QUADRA_APP/Contents/MacOS/"
 cp "$QEMU_BUILD_DIR/qemu-img" "$QUADRA_APP/Contents/MacOS/"
 cp "$QEMU_BUILD_DIR/qemu-system-ppc" "$PPC_APP/Contents/MacOS/"
+cp "$ROOT_DIR/Resources/MachineIcon.icns" "$PC_APP/Contents/Resources/MachineIcon.icns"
 cp "$ROOT_DIR/Resources/MachineIcon.icns" "$QUADRA_APP/Contents/Resources/MachineIcon.icns"
 cp "$ROOT_DIR/Resources/MachineIcon.icns" "$PPC_APP/Contents/Resources/MachineIcon.icns"
 cp "$ROM_SRC" "$RES_DIR/Quadra800.rom"
@@ -477,6 +481,7 @@ PLIST
   printf 'APPL????' > "$app/Contents/PkgInfo"
 }
 
+write_helper_plist "$PC_APP" "Windows PC" "com.classicmac.machine.windowspc" "qemu-system-i386"
 write_helper_plist "$QUADRA_APP" "Quadra 800" "com.classicmac.machine.quadra800" "qemu-system-m68k"
 write_helper_plist "$PPC_APP" "Power Mac G4" "com.classicmac.machine.powermacg4" "qemu-system-ppc"
 write_helper_plist "$OSX_APP" "Power Mac G4 for OS X" "com.classicmac.machine.powermacosx" "qemu-system-ppc"
@@ -489,6 +494,10 @@ write_helper_plist "$COPLAND_APP" "Power Mac 7500" "com.classicmac.machine.power
 log "Bundling dynamic libraries with dylibbundler"
 # @executable_path for each qemu binary is <helper>.app/Contents/MacOS, so
 # ../Frameworks resolves to that helper's Contents/Frameworks.
+dylibbundler -of -b \
+  -x "$PC_APP/Contents/MacOS/qemu-system-i386" \
+  -d "$PC_APP/Contents/Frameworks" -p "@executable_path/../Frameworks" -s "$(brew --prefix)/lib"
+
 dylibbundler -of -b \
   -x "$QUADRA_APP/Contents/MacOS/qemu-system-m68k" \
   -x "$QUADRA_APP/Contents/MacOS/qemu-img" \
@@ -527,6 +536,7 @@ dedupe_rpaths() {
 }
 
 log "Collapsing duplicate rpaths"
+dedupe_rpaths "$PC_APP/Contents/MacOS/qemu-system-i386"
 dedupe_rpaths "$QUADRA_APP/Contents/MacOS/qemu-system-m68k"
 dedupe_rpaths "$QUADRA_APP/Contents/MacOS/qemu-img"
 dedupe_rpaths "$PPC_APP/Contents/MacOS/qemu-system-ppc"
@@ -537,7 +547,7 @@ dedupe_rpaths "$G5_APP/Contents/MacOS/qemu-system-ppc64"
 # Replace them with verified, same-version official Sequoia bottles instead
 # of changing Mach-O minimum-version headers or dropping macOS 15 support.
 log "Staging verified macOS 15 runtime libraries"
-for helper in "$QUADRA_APP" "$PPC_APP" "$OSX_APP" "$G5_APP"; do
+for helper in "$PC_APP" "$QUADRA_APP" "$PPC_APP" "$OSX_APP" "$G5_APP"; do
   python3 "$ROOT_DIR/scripts/bundle-release-libraries.py" \
     --frameworks "$helper/Contents/Frameworks" \
     --cache "$ROOT_DIR/vendor/release-libraries"
@@ -624,7 +634,7 @@ else
   log "Code signing (identity: $SIGN_IDENTITY)"
 fi
 
-find "$QUADRA_APP/Contents/Frameworks" "$PPC_APP/Contents/Frameworks" "$OSX_APP/Contents/Frameworks" "$G5_APP/Contents/Frameworks" -name '*.dylib' -print0 | while IFS= read -r -d '' lib; do
+find "$PC_APP/Contents/Frameworks" "$QUADRA_APP/Contents/Frameworks" "$PPC_APP/Contents/Frameworks" "$OSX_APP/Contents/Frameworks" "$G5_APP/Contents/Frameworks" -name '*.dylib' -print0 | while IFS= read -r -d '' lib; do
   codesign --force --sign "$SIGN_IDENTITY" "$TIMESTAMP_FLAG" "$lib"
 done
 
@@ -642,7 +652,7 @@ codesign --force --sign "$SIGN_IDENTITY" "$TIMESTAMP_FLAG" \
 # for jit buffer: Invalid argument" at launch).
 codesign --force --sign "$SIGN_IDENTITY" "$TIMESTAMP_FLAG" \
   --options runtime --entitlements "$ENTITLEMENTS" \
-  "$QUADRA_APP"
+  "$PC_APP" "$QUADRA_APP"
 codesign --force --sign "$SIGN_IDENTITY" "$TIMESTAMP_FLAG" \
   --options runtime --entitlements "$ENTITLEMENTS" \
   "$PPC_APP"

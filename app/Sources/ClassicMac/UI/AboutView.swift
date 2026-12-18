@@ -20,7 +20,7 @@ struct AboutView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("ClassicMac").platinumText(.large)
                     Text(version).platinumText(.emphasis)
-                    Text("The whole classic Mac OS era, from System 7 through Mac OS 9, Mac OS X Panther & Tiger (Power Mac G4 and G5), Apple Pippin, and Copland, on this computer.")
+                    Text("Emulates 68k and PowerPC Macs, Apple Pippin and x86 PCs.")
                         .platinumText(.body)
                         .fixedSize(horizontal: false, vertical: true)
                 }

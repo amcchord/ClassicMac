@@ -157,6 +157,13 @@ QJsonArray parse(const QByteArray &data) {
   QJsonArray result;
   for (auto row : o["machines"].toArray()) {
     auto m = row.toObject();
+    const auto family = m.value("machineFamily").toString("powerMacG4");
+    if (m.contains("machineFamily") && !m["machineFamily"].isString())
+      fail("Invalid Library model.");
+    if (!Model::retroProfile(family) &&
+        !QStringList{"powerMacG4", "quadra800", "powerMac7500", "powerMacOSX",
+                     "powerMacG5", "pippin"}.contains(family))
+      continue; // Future engines must not hide the rest of this catalog.
     auto id = m["id"].toString();
     const QString name = m["name"].toString();
     const QString summary = m["summary"].toString();
@@ -185,13 +192,14 @@ QJsonArray parse(const QByteArray &data) {
     }
     if (m["installedBytes"].toDouble() < 512)
       fail("Invalid installed size.");
-    auto family = m.value("machineFamily").toString("powerMacG4");
-    if (!QStringList{"powerMacG4", "quadra800", "powerMac7500", "powerMacOSX",
-                     "powerMacG5", "pippin"}
-             .contains(family))
-      fail("Unknown Library Mac model.");
+    if (family == "compact68k" && (!Model::retroROM(m).bytes ||
+        !m["romDisk"].isBool() || (m["romDisk"].toBool() && m["compactModel"] != "macclassic")))
+      fail("Invalid compact Macintosh model.");
+    if (family == "windowsPC" &&
+        !QStringList{"win311", "win95", "win98"}.contains(m["guestOS"].toString()))
+      fail("Invalid Windows profile.");
     const auto installed = m["installedBytes"].toDouble();
-    const auto capacity = m["diskCapacityBytes"].toDouble();
+    const auto capacity = m.value("diskCapacityBytes").toDouble();
     if (m.contains("diskCapacityBytes") &&
         (capacity < 512 || capacity >= installed || capacity != qint64(capacity) ||
          qint64(capacity) % 512))
@@ -204,7 +212,14 @@ QJsonArray parse(const QByteArray &data) {
     }
     secureURL(m["archiveURL"].toString());
     seen.insert(id);
-    result.append(resolvedArchiveEntry(m));
+    m = resolvedArchiveEntry(m);
+    const QUrl source(m["archiveURL"].toString());
+    // Windows images specify a minimum RetroBoot version.
+    if (family == "windowsPC" && source.host() == "mcchord.net" &&
+        source.path().startsWith("/retroboot-downloads/") &&
+        QStringList{"7.0.0", "7.1.1"}.contains(m["minimumAppVersion"].toString()))
+      m["minimumAppVersion"] = "6.0.0";
+    result.append(m);
   }
   return result;
 }
@@ -758,6 +773,10 @@ void extract(const QString &archive, const QString &folder,
     const auto family = m["machineFamily"].toString();
     if (family == "quadra800")
       allowed << "Quadra800.rom" << "pram.img";
+    if (family == "compact68k")
+      allowed << "pram.img" << "floppy.img" << "floppy2.img";
+    if (family == "oldworldPpc")
+      allowed << "pram.img" << "nvram.img";
     if (Model::isOSXFamily(family))
       allowed << "nvram.img";
     if ((h[156] != 0 && h[156] != '0') || !allowed.contains(name) || seen.contains(name))
@@ -771,7 +790,10 @@ void extract(const QString &archive, const QString &folder,
          (size < 512 || size % 512 ||
           (m.contains("diskCapacityBytes") &&
            size != qint64(m["diskCapacityBytes"].toDouble())))) ||
-        (name == "nvram.img" && size != 16384) ||
+        (name == "nvram.img" && size != (family == "oldworldPpc" ? 8192 : 16384)) ||
+        (name == "pram.img" && Model::retroProfile(family) && size != 256) ||
+        ((name == "floppy.img" || name == "floppy2.img") &&
+         size != 409600 && size != 819200 && size != 1474560) ||
         (name == "Quadra800.rom" && size != 1048576) ||
         (name == "pram.img" && size != 256 && size != 512))
       fail("Archive member size does not match its catalog.");
@@ -813,7 +835,12 @@ void extract(const QString &archive, const QString &folder,
     if (pad && reader.read(pad) != zero.left(pad))
       fail("Invalid archive member padding.");
   }
-  if (total != installed || !seen.contains("disk.img") ||
+  const bool compact = m["machineFamily"] == "compact68k";
+  const bool alternateBoot = compact && !m.contains("diskCapacityBytes") &&
+                             (m["romDisk"].toBool() || seen.contains("floppy.img"));
+  if (total != installed || (!seen.contains("disk.img") && !alternateBoot) ||
+      (compact && (!seen.contains("pram.img") || (m["compactModel"] == "mac512k" && seen.contains("disk.img")))) ||
+      (m["machineFamily"] == "oldworldPpc" && (!seen.contains("nvram.img") || !seen.contains("pram.img"))) ||
       !seen.contains("config.json"))
     fail("Incomplete machine archive.");
 }
@@ -862,7 +889,7 @@ Model::Machine install(QJsonObject entry, const QString &parent,
   if (!Model::supportedVersion(m["minimumAppVersion"].toString()))
     fail("Update ClassicMac to install this edition.");
   auto family = m.value("machineFamily").toString("powerMacG4");
-  if (!QStringList{"powerMacG4", "quadra800", "powerMacOSX", "powerMacG5"}
+  if (!Model::retroProfile(family) && !QStringList{"powerMacG4", "quadra800", "powerMacOSX", "powerMacG5"}
            .contains(family))
     fail("This edition needs the macOS Copland engine.");
   const QString effectiveFamily =
@@ -928,6 +955,18 @@ Model::Machine install(QJsonObject entry, const QString &parent,
       fail("Could not prepare Power Mac G5 startup memory.");
   }
   auto c = Model::freshConfig(machineName, effectiveFamily);
+  if (family == "compact68k") {
+    if (!Model::retroROM(m).bytes || source["compactModel"] != m["compactModel"] ||
+        source["romDisk"] != m["romDisk"])
+      fail("The compact Macintosh settings do not match this download.");
+    c["compactModel"] = m["compactModel"];
+    c["romDisk"] = m["romDisk"];
+  }
+  if (family == "windowsPC") {
+    if (source["guestOS"] != m["guestOS"])
+      fail("The Windows settings do not match this download.");
+    c["guestOS"] = m["guestOS"];
+  }
   for (auto key : {"ramMB", "width", "height", "depth", "networking", "sound",
                    "useG4CPU", "useVirtioDisk", "tabletInput",
                    "classicInputHelpers", "useEnhancedFramebuffer",
@@ -1099,6 +1138,14 @@ static QString downloadVerifiedROMFile(const QStringList &urls,
     }
   }
   fail(failurePrefix + ": " + lastError);
+}
+
+void downloadRetroROM(const Model::RetroROM &rom, std::atomic_bool &cancel,
+                      const Progress &progress) {
+  if (!rom.bytes || rom.installed()) return;
+  downloadVerifiedROMFile({"https://mcchord.net/classicmac/roms/" + rom.file},
+                          rom.path(), ".retro.part", rom.bytes, rom.digest, rom.label,
+                          "mcchord.net", "Could not download the Apple ROM", cancel, progress);
 }
 
 QString downloadPippinROM(std::atomic_bool &cancel, const Progress &progress) {

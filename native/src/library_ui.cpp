@@ -16,6 +16,8 @@ QString bytesText(qint64 bytes) {
 }
 QString familyName(const QJsonObject &entry) {
   const auto family = entry.value("machineFamily").toString("powerMacG4");
+  if (family == "windowsPC") return "Windows PC";
+  if (family == "oldworldPpc" || family == "compact68k") return Model::retroROM(entry).label;
   return family == "quadra800"    ? "Quadra 800"
        : family == "powerMac7500" ? "Power Mac 7500"
        : family == "powerMacOSX"  ? "Power Mac G4 — Mac OS X"
@@ -25,6 +27,10 @@ QString familyName(const QJsonObject &entry) {
 }
 QString systemName(const QJsonObject &entry) {
   auto version = entry["osVersion"].toString();
+  if (entry["machineFamily"] == "compact68k") return "System " + version;
+  if (entry["machineFamily"] == "windowsPC")
+    return entry["guestOS"] == "win311" ? "Windows 3.11"
+         : entry["guestOS"] == "win95" ? "Windows 95" : "Windows 98 SE";
   if (!version.isEmpty() && version[0].isDigit())
     version.prepend(version.startsWith("10.") ? "Mac OS X "
                     : version.startsWith("7.") ? "System "
@@ -33,6 +39,8 @@ QString systemName(const QJsonObject &entry) {
 }
 QString systemCategory(const QJsonObject &entry) {
   auto version = systemName(entry);
+  if (entry["machineFamily"] == "windowsPC") return "Windows";
+  if (entry["machineFamily"] == "compact68k" && !version.startsWith("System 7")) return "System 1–6";
   return version.contains("Copland", Qt::CaseInsensitive) ? "Copland"
        : version.startsWith("Mac OS X ")                  ? "Mac OS X"
        : version.startsWith("System 7")                   ? "System 7"
@@ -298,9 +306,16 @@ Model::Machine App::install(QJsonObject entry, const QString &name,
   const auto archiveSize = qint64(entry["archiveBytes"].toDouble());
   const bool cachedComplete =
       archiveSize > 0 && Library::cachedBytes(entry) == archiveSize;
+  const auto rom = Model::retroROM(entry);
+  if (rom.bytes && !rom.installed() &&
+      !question(owner ? owner : this, "Download the " + rom.label + " ROM?",
+                "This machine needs Apple firmware from mcchord.net. Download it only if you have the right to use it. The download does not grant a license.",
+                "Download ROM"))
+    Model::fail("ROM download canceled.");
   auto machine = libraryTask<Model::Machine>(
       owner ? owner : this, cachedComplete ? "Create Mac" : "Download Mac", title,
       [=](std::atomic_bool &cancel, Library::Progress progress) {
+        Library::downloadRetroROM(rom, cancel, progress);
         return Library::install(entry, target, name, cancel, progress,
                                 targetFamily, targetGraphicsCard);
       },
@@ -364,7 +379,7 @@ void App::showLibrary() {
   filter->setObjectName("libraryFilter");
   filter->setAccessibleName("Filter by Mac OS");
   filter->addItems({"All systems", "System 7", "Mac OS 8", "Mac OS 9",
-                    "Mac OS X", "Copland"});
+                    "Mac OS X", "Copland", "System 1–6", "Windows"});
   filterRow->addWidget(filter);
   auto count = label("Loading editions…", &d, "small");
   count->setObjectName("libraryCount");

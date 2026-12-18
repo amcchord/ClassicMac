@@ -984,11 +984,15 @@ struct SettingsDialog: View {
                 Text("No port forwards configured (guest sees gateway 10.0.2.2).")
                     .platinumText(.detail)
             } else {
-                ForEach(portForwards) { rule in
+                ForEach($portForwards) { $rule in
                     HStack(spacing: 8) {
                         Text("\(rule.normalizedProto.uppercased()) \(rule.effectiveHostAddress):\(rule.hostPort) \u{2192} guest:\(rule.guestPort)")
                             .platinumText(.small)
                         Spacer()
+                        PlatinumTextField("Label", text: Binding(
+                            get: { rule.label ?? "" },
+                            set: { rule.label = $0.isEmpty ? nil : String($0.prefix(64)) }
+                        ), width: 124)
                         PlatinumButton("Remove", minWidth: 64) {
                             portForwards.removeAll { $0.id == rule.id }
                         }

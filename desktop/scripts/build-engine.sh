@@ -11,13 +11,13 @@ build_main() {
   python3 "$ROOT_DIR/desktop/scripts/prepare-windows-gl.py" "$qemu_dir"
   mkdir -p "$qemu_dir/build-windows"
   cd "$qemu_dir/build-windows"
-  ../configure --target-list=m68k-softmmu,ppc-softmmu --python=python3 \
+  ../configure --target-list=m68k-softmmu,ppc-softmmu,i386-softmmu --python=python3 \
     --enable-tcg --enable-slirp --enable-vnc --enable-gcrypt --enable-virtfs \
     --audio-drv-list=dsound \
     --disable-gtk --disable-sdl --disable-cocoa --disable-curses --disable-docs \
     --disable-guest-agent --disable-werror --disable-debug-info \
     --extra-cflags='-O2 -ffp-contract=off' --extra-ldflags='-lgdi32 -luser32 -lwinmm'
-  ninja -j "${CLASSICMAC_BUILD_JOBS:-3}" qemu-system-m68k.exe qemu-system-ppc.exe qemu-img.exe
+  ninja -j "${CLASSICMAC_BUILD_JOBS:-3}" qemu-system-m68k.exe qemu-system-ppc.exe qemu-system-i386.exe qemu-img.exe
 }
 
 build_osx() {

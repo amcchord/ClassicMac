@@ -5,14 +5,13 @@
 <h1 align="center">ClassicMac</h1>
 
 <p align="center">
-  <strong>The classic Mac OS era on macOS, Windows and Linux.</strong><br>
-  A self-contained desktop app that emulates a Motorola 68040 Quadra 800, PowerPC Power Mac G4<br>
-  (Mac OS 8/9 and Mac OS X), 64-bit Power Mac G5 (Mac OS X 10.3–10.4.11), Apple / Bandai Pippin, and experimental Power Mac 7500 (Copland on macOS) with the Apple Platinum appearance.
+  Emulates compact Macs, Quadra 800, PowerPC Macs, Apple Pippin and x86 PCs.<br>
+  Runs System 1.1 through Mac OS X Tiger, Copland on macOS, and Windows 3.11, 95 and 98 SE.
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-black" alt="Platform">
-  <img src="https://img.shields.io/badge/guests-System%207.1%20–%20Mac%20OS%20X%20Tiger-blueviolet" alt="Guest OS range">
+  <img src="https://img.shields.io/badge/guests-System%201.1%20–%20Mac%20OS%20X%20Tiger-blueviolet" alt="Guest OS range">
   <img src="https://img.shields.io/badge/QEMU-11.0.2%20%7C%2010.0.13%20%7C%2011.1.50%20G5-orange" alt="QEMU">
   <img src="https://img.shields.io/badge/UI-Apple%20Platinum-lightgrey" alt="Apple Platinum interface">
   <img src="https://img.shields.io/badge/3D-ATI%20Radeon%20(emulated)-c00" alt="Emulated ATI Radeon 3D">
@@ -29,15 +28,15 @@
   <img src="docs/screenshots/powermacg4-macos92.png" width="410" alt="Mac OS 9.2.2 Mega Deluxe on the emulated Power Mac G4">
 </p>
 
-## Download ClassicMac 5.6.0
+## Download ClassicMac 6.0.0
 
 | System | Download | Requirements |
 | --- | --- | --- |
-| Windows | [Portable EXE](https://github.com/amcchord/ClassicMac/releases/download/v5.6.0/ClassicMac-5.6.0-windows-x64.exe) | Windows 11 x64; unsigned. |
-| macOS | [DMG](https://github.com/amcchord/ClassicMac/releases/download/v5.6.0/ClassicMac-5.6.0.dmg) · [ZIP](https://github.com/amcchord/ClassicMac/releases/download/v5.6.0/ClassicMac-5.6.0.zip) | Apple Silicon, macOS 15+; signed and notarized. |
-| Linux | [AppImage](https://github.com/amcchord/ClassicMac/releases/download/v5.6.0/ClassicMac-5.6.0-linux-x64.AppImage) | x64, glibc 2.39+ and a desktop. |
+| Windows | [Portable EXE](https://github.com/amcchord/ClassicMac/releases/download/v6.0.0/ClassicMac-6.0.0-windows-x64.exe) | Windows 11 x64; unsigned. |
+| macOS | [DMG](https://github.com/amcchord/ClassicMac/releases/download/v6.0.0/ClassicMac-6.0.0.dmg) · [ZIP](https://github.com/amcchord/ClassicMac/releases/download/v6.0.0/ClassicMac-6.0.0.zip) | Apple Silicon, macOS 15+; signed and notarized. |
+| Linux | [AppImage](https://github.com/amcchord/ClassicMac/releases/download/v6.0.0/ClassicMac-6.0.0-linux-x64.AppImage) | x64, glibc 2.39+ and a desktop. |
 
-[Release notes, checksums and engine sources](https://github.com/amcchord/ClassicMac/releases/tag/v5.6.0).
+[Release notes, checksums and engine sources](https://github.com/amcchord/ClassicMac/releases/tag/v6.0.0).
 Windows runs directly. Drag the Mac app to Applications. On Linux, mark the
 AppImage executable; use `--appimage-extract-and-run` if FUSE is unavailable.
 
@@ -50,12 +49,23 @@ ClassicMac is a sister project to **[RetroBoot](https://github.com/amcchord/Retr
 
 ## User Manual & Complete Documentation
 
-See the full **[ClassicMac 5.6 User Manual](docs/manual/README.md)** (13 chapters with architecture diagrams, configuration schemas, and screenshots):
+See the full **[ClassicMac 6.0 User Manual](docs/manual/README.md)** (13 chapters with architecture diagrams, configuration schemas, and screenshots):
 
 - **Getting started & requirements:** [System Requirements](docs/manual/01-system-requirements.md) · [Architecture & How It Works](docs/manual/02-architecture-how-it-works.md) · [Installation & First Run](docs/manual/03-installation-and-first-run.md)
 - **Operating systems & consoles:** [Mac OS Library & Editions](docs/manual/04-mac-os-library-and-editions.md) · [Creating Custom Macs & Manual OS Installs](docs/manual/05-installing-your-own-mac-os.md) · [Everyday Use & Input](docs/manual/06-everyday-use-and-input.md) · [Apple / Bandai Pippin Support](docs/manual/13-apple-bandai-pippin.md)
 - **Devices & I/O:** [Display, 3D Graphics & Sound](docs/manual/07-display-3d-graphics-and-sound.md) · [Media Drawer, Tools CD & Shared Folders](docs/manual/08-media-tools-and-sharing.md) · [Networking & Virtual Printing](docs/manual/09-networking-and-virtual-printing.md)
 - **Hosting & reference:** [Creating & Serving Custom Images](docs/manual/10-creating-and-serving-images.md) · [Checkpoints, Updates & Troubleshooting](docs/manual/11-checkpoints-updates-and-troubleshooting.md) · [Configuration, Bundles & CLI Reference](docs/manual/12-configuration-and-cli-reference.md)
+
+## New in ClassicMac 6.0.0
+
+- **Library** supports all 35 current RetroBoot images. Use the System 1–6, System 7, Mac OS 8 or Windows filters to find the new compact Macs, Power Macintosh 7500 and PCs. Future machine types no longer hide supported downloads (#80).
+- **Firmware** for the compact Macs and Power Macintosh 7500 downloads separately from mcchord.net after confirmation. Only download firmware and software you have the right to use.
+- **Emulation** includes RetroBoot’s 68k CPU, display, SCSI, audio, input and PowerPC timing fixes. Windows guests use standard VGA. The new Library profiles have fixed device configurations without guest networking, host folder sharing or extra drives.
+- **Software** on macOS adds Macintosh Garden browsing, compatibility filters and downloads (#81).
+- **Networking** supports labels on port forwarding rules (#78).
+- **Windows and Linux** use the host folder name for shared disks. Fixed crashes when changing shares, adding or removing disks, deleting port forwards and opening the optical drive menu (#69, #70, #71, #73, #74, #75, #76). Added the missing Linux libfdt dependency (#68).
+
+[Library images and requirements](docs/manual/04-mac-os-library-and-editions.md)
 
 ## New in ClassicMac 5.6.0
 
@@ -475,7 +485,7 @@ See the [desktop build and platform support guide](desktop/README.md).
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/platinum/main-window.png" width="410" alt="ClassicMac 5.6.0 Home window with Apple Platinum chrome">
+  <img src="docs/screenshots/platinum/main-window.png" width="410" alt="ClassicMac 6.0.0 Home window with Apple Platinum chrome">
   <img src="docs/screenshots/manual/guest-osx-tiger.png" width="410" alt="Mac OS X 10.4.11 Tiger running inside ClassicMac 5.6.0">
 </p>
 
@@ -656,7 +666,7 @@ ClassicMac exists because of years of brilliant work by other engineers. The pat
 
 You can add more Macs later through **File → Mac OS Library…** (⇧⌘L).
 The current source reads the ClassicMac and [RetroBoot public image catalogs](https://mcchord.net/retroboot-downloads/#macs).
-It imports standard and sparse archives for Quadra, Classic PowerPC and PowerPC Mac OS X.
+It imports standard and sparse archives for compact Macs, Quadra, PowerPC Macs and Windows PCs.
 For a manual installation, choose **File → New Mac…** (⌘N): a Quadra 800
 (System 7.1–8.1) or Power Mac G4 (Mac OS 8.5–9.2.2), memory, a virtual disk up
 to 120 GB and your Mac OS CD image. The Mac starts from the CD; once Mac OS is

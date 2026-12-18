@@ -87,6 +87,7 @@ G5_HELPER="$APP/Contents/Helpers/Power Mac G5.app"
 G5_QEMU="$G5_HELPER/Contents/MacOS/qemu-system-ppc64"
 COPLAND_HELPER="$APP/Contents/Helpers/Power Mac 7500.app"
 COPLAND_ENGINE="$COPLAND_HELPER/Contents/MacOS/dingusppc"
+PC_QEMU="$APP/Contents/Helpers/Windows PC.app/Contents/MacOS/qemu-system-i386"
 PPC_NDRV="$APP/Contents/Resources/qemu/pc-bios/qemu_vga.ndrv"
 DECLROM="$APP/Contents/Resources/declrom"
 NDRVLOADER="$APP/Contents/Resources/ndrvloader"
@@ -100,7 +101,7 @@ PAKO_LICENSE="$APP/Contents/Resources/Licenses/pako-MIT.txt"
 NOTICES_BUNDLE="$APP/Contents/Resources/ThirdPartyNotices.md"
 ASSETS_CAR="$APP/Contents/Resources/Assets.car"
 
-for required in "$MAIN_BIN" "$COPLAND_HELPER/Contents/Info.plist" "$COPLAND_ENGINE" \
+for required in "$PC_QEMU" "$APP/Contents/Resources/qemu/pc-bios/bios-256k.bin" "$MAIN_BIN" "$COPLAND_HELPER/Contents/Info.plist" "$COPLAND_ENGINE" \
   "$PLIST" "$PPC_HELPER/Contents/Info.plist" "$QUADRA_HELPER/Contents/Info.plist" \
   "$PPC_QEMU" "$QUADRA_QEMU" "$QUADRA_QEMU_IMG" "$PPC_NDRV" "$DECLROM" "$NDRVLOADER" \
   "$TOOLS_CD" "$VNC_KEYMAP" "$BROWSER_INDEX" "$BROWSER_SCALE" "$BROWSER_RFB" \

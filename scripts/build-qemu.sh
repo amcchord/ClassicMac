@@ -40,6 +40,20 @@ STARTUP_DIR="$ROOT_DIR/startup"
 # Files only earlier releases patched (GXMetal's ui/input.c, bochs-vbe.h) stay
 # listed so an existing vendor tree is reset correctly.
 PATCHED_FILES=(
+  audio/alsaaudio.c
+  hw/block/Kconfig
+  hw/block/meson.build
+  hw/input/virtio-input.c
+  hw/m68k/meson.build
+  hw/pci-host/Kconfig
+  hw/pci-host/meson.build
+  hw/scsi/esp.c
+  include/hw/audio/asc.h
+  include/hw/scsi/esp.h
+  target/m68k/fpu_helper.c
+  target/m68k/helper.h
+  target/m68k/op_helper.c
+  target/m68k/translate.c
   hw/display/macfb.c
   include/hw/display/macfb.h
   hw/m68k/q800.c
@@ -188,6 +202,7 @@ PATCHED_FILES=(
 # Untracked files created by patches (git apply refuses to create them again)
 # or copied by earlier releases; removed before the patches are applied.
 UNTRACKED_PATCH_FILES=(
+  include/hw/ppc/mac-via-boot.h
   ui/classicmac-display.c
   hw/display/ati_3d.c
   hw/display/ati_3d.h
@@ -695,6 +710,23 @@ git -C "$QEMU_DIR" apply "$PIPPIN_DIR/qemu-pippin-scsi-cd.patch" || die "Failed 
 git -C "$QEMU_DIR" apply "$PIPPIN_DIR/qemu-pippin-build.patch" || die "Failed to apply Pippin build patch"
 
 # ---------------------------------------------------------------------------
+# RetroBoot machines share the Pippin Grand Central and MESH devices.
+RB="$ROOT_DIR/retroboot"
+cp "$ROOT_DIR/retroboot/compact68k/hw_block_mac_iwm.c" "$QEMU_DIR/hw/block/mac_iwm.c"
+cp "$ROOT_DIR/retroboot/compact68k/hw_m68k_mac_compact.c" "$QEMU_DIR/hw/m68k/mac_compact.c"
+cp "$ROOT_DIR/retroboot/compact68k/hw_scsi_ncr5380.c" "$QEMU_DIR/hw/scsi/ncr5380.c"
+cp "$ROOT_DIR/retroboot/compact68k/include_hw_block_mac_iwm.h" "$QEMU_DIR/include/hw/block/mac_iwm.h"
+cp "$ROOT_DIR/retroboot/compact68k/include_hw_m68k_mac_compact.h" "$QEMU_DIR/include/hw/m68k/mac_compact.h"
+cp "$ROOT_DIR/retroboot/compact68k/include_hw_scsi_ncr5380.h" "$QEMU_DIR/include/hw/scsi/ncr5380.h"
+cp "$ROOT_DIR/retroboot/oldworld/hw_display_mac_control.c" "$QEMU_DIR/hw/display/mac_control.c"
+cp "$ROOT_DIR/retroboot/oldworld/hw_pci-host_bandit.c" "$QEMU_DIR/hw/pci-host/bandit.c"
+cp "$ROOT_DIR/retroboot/oldworld/hw_ppc_mac_pmac7500.c" "$QEMU_DIR/hw/ppc/mac_pmac7500.c"
+cp "$ROOT_DIR/retroboot/oldworld/include_hw_display_mac_control.h" "$QEMU_DIR/include/hw/display/mac_control.h"
+cp "$ROOT_DIR/retroboot/oldworld/include_hw_pci-host_bandit.h" "$QEMU_DIR/include/hw/pci-host/bandit.h"
+cp "$ROOT_DIR/retroboot/oldworld/include_hw_ppc_mac_pmac7500.h" "$QEMU_DIR/include/hw/ppc/mac_pmac7500.h"
+git -C "$QEMU_DIR" apply "$RB/integration.patch" || die "Failed to apply RetroBoot machines"
+git -C "$QEMU_DIR" apply "$RB/power.patch" || die "Failed to apply RetroBoot Cuda timing"
+
 # 3h. Transparent SLIRP HTTP proxy redirect & live host audio mute
 # ---------------------------------------------------------------------------
 log "Installing SLIRP web proxy redirect and live audio mute HMP command"
@@ -715,7 +747,7 @@ fi
 QEMU_CFLAGS="-O3 -ffp-contract=off"
 CONFIGURE_ARGS=(
   --python="$PYTHON_BIN"
-  --target-list=m68k-softmmu,ppc-softmmu
+  --target-list=m68k-softmmu,ppc-softmmu,i386-softmmu
   --enable-cocoa
   --enable-slirp
   --enable-tcg
@@ -772,7 +804,7 @@ fi
 # ---------------------------------------------------------------------------
 JOBS="$(sysctl -n hw.ncpu)"
 log "Building with $JOBS jobs (this can take a while)"
-ninja -C "$BUILD_DIR" qemu-system-m68k qemu-system-ppc qemu-img
+ninja -C "$BUILD_DIR" qemu-system-m68k qemu-system-ppc qemu-system-i386 qemu-img
 
 # ---------------------------------------------------------------------------
 # 6. Verify required devices are present

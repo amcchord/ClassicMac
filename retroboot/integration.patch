@@ -1,0 +1,2954 @@
+diff --git a/audio/alsaaudio.c b/audio/alsaaudio.c
+index dc99ccb..8300c70 100644
+--- a/audio/alsaaudio.c
++++ b/audio/alsaaudio.c
+@@ -181,7 +181,12 @@ static void alsa_poll_handler (void *opaque)
+         return;
+     }
+ 
+-    if (!(revents & hlp->mask)) {
++    if (revents & POLLNVAL) {
++        alsa_fini_poll(hlp);
++        return;
++    }
++
++    if (!(revents & (hlp->mask | POLLERR | POLLHUP))) {
+         trace_alsa_revents(revents);
+         return;
+     }
+@@ -193,7 +198,9 @@ static void alsa_poll_handler (void *opaque)
+         break;
+ 
+     case SND_PCM_STATE_XRUN:
+-        alsa_recover (hlp->handle);
++        if (!alsa_recover(hlp->handle)) {
++            audio_run(hlp->s, "alsa run (xrun)");
++        }
+         break;
+ 
+     case SND_PCM_STATE_SUSPENDED:
+@@ -208,8 +215,13 @@ static void alsa_poll_handler (void *opaque)
+         audio_run(hlp->s, "alsa run (running)");
+         break;
+ 
++    case SND_PCM_STATE_DISCONNECTED:
++        alsa_fini_poll(hlp);
++        break;
++
+     default:
+         warn_report("alsa: Unexpected state %d", state);
++        alsa_fini_poll(hlp);
+     }
+ }
+ 
+diff --git a/hw/audio/asc.c b/hw/audio/asc.c
+index 1ce92d6..ba68e94 100644
+--- a/hw/audio/asc.c
++++ b/hw/audio/asc.c
+@@ -274,6 +274,11 @@ static int generate_fifo(ASCState *s, int maxsamples)
+     } else {
+         /* FIFO contains data, reset empty time */
+         s->fifo_empty_ns = 0;
++        s->idle_callbacks = 0;
++        s->audio_paused = false;
++        if (s->fifo_irq_timer) {
++            timer_del(s->fifo_irq_timer);
++        }
+     }
+ 
+     return wcount;
+@@ -343,24 +348,57 @@ static void asc_out_cb(void *opaque, int free_b)
+ 
+     if (!generated) {
+         /*
+-         * No samples were produced: either the ASC is off, or MacOS left the
+-         * FIFO engine running with an empty FIFO. Always feed the backend
+-         * silence for the whole free region rather than leaving it unwritten.
+-         *
+-         * The original code only wrote silence after half a FIFO cycle had
+-         * elapsed (a workaround aimed at the Windows dsound backend). On a
+-         * live backend such as CoreAudio, leaving the buffer unwritten makes
+-         * the mixer replay stale ring-buffer contents, which is heard as a
+-         * constant hum/buzz whenever the emulated Mac is not actively playing
+-         * a sound. Writing silence unconditionally keeps the output clean.
++         * Feed silence while the host mixer drains its ring, then pause the
++         * ALSA stream if no audio has been produced for ~500 ms so the host
++         * main loop stops waking at 100 Hz while idle.
+          */
+         audio_be_write(s->audio_be, s->voice, s->silentbuf, samples << s->shift);
++        if (++s->idle_callbacks >= 50 && !s->audio_paused) {
++            s->audio_paused = true;
++            audio_be_set_active_out(s->audio_be, s->voice, 0);
++            if (s->regs[ASC_MODE] == 1 && s->fifo_irq_timer &&
++                s->fifos[0].cnt == 0 && s->fifos[1].cnt == 0 &&
++                !(s->fifos[0].int_status & ASC_FIFO_STATUS_FULL_EMPTY)) {
++                timer_mod(s->fifo_irq_timer,
++                          qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ASC_FIFO_CYCLE_TIME);
++            }
++        }
+         return;
+     }
+ 
++    s->idle_callbacks = 0;
+     audio_be_write(s->audio_be, s->voice, s->mixbuf, generated << s->shift);
+ }
+ 
++static void asc_fifo_irq_timer_cb(void *opaque)
++{
++    ASCState *s = opaque;
++
++    if (!s->audio_paused || s->regs[ASC_MODE] != 1) {
++        return;
++    }
++    if (s->fifos[0].cnt == 0 && s->fifos[1].cnt == 0) {
++        s->fifos[0].int_status |= ASC_FIFO_STATUS_HALF_FULL |
++                                  ASC_FIFO_STATUS_FULL_EMPTY;
++        s->fifos[1].int_status |= ASC_FIFO_STATUS_HALF_FULL |
++                                  ASC_FIFO_STATUS_FULL_EMPTY;
++        s->fifo_empty_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        asc_raise_irq(s);
++    }
++}
++
++static inline void asc_wake_audio(ASCState *s)
++{
++    s->idle_callbacks = 0;
++    if (s->audio_paused && s->regs[ASC_MODE] != 0) {
++        s->audio_paused = false;
++        if (s->fifo_irq_timer) {
++            timer_del(s->fifo_irq_timer);
++        }
++        audio_be_set_active_out(s->audio_be, s->voice, 1);
++    }
++}
++
+ static uint64_t asc_fifo_read(void *opaque, hwaddr addr,
+                               unsigned size)
+ {
+@@ -378,6 +416,7 @@ static void asc_fifo_write(void *opaque, hwaddr addr, uint64_t value,
+     bool fifo_half_irq_enabled = fs->extregs[ASC_EXTREGS_INTCTRL] & 1;
+ 
+     trace_asc_write_fifo('A' + fs->index, addr, size, fs->wptr, fs->cnt, value);
++    asc_wake_audio(s);
+ 
+     if (s->regs[ASC_MODE] == 1) {
+         fs->fifo[fs->wptr++] = value;
+@@ -444,6 +483,11 @@ static uint64_t asc_read(void *opaque, hwaddr addr,
+         s->fifos[0].int_status = 0;
+         s->fifos[1].int_status = 0;
+         asc_lower_irq(s);
++        if (s->audio_paused && s->regs[ASC_MODE] == 1 && s->fifo_irq_timer &&
++            s->fifos[0].cnt == 0 && s->fifos[1].cnt == 0) {
++            timer_mod(s->fifo_irq_timer,
++                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ASC_FIFO_CYCLE_TIME);
++        }
+         value = prev;
+         break;
+     default:
+@@ -467,6 +511,11 @@ static void asc_write(void *opaque, hwaddr addr, uint64_t value,
+             asc_fifo_reset(&s->fifos[0]);
+             asc_fifo_reset(&s->fifos[1]);
+             asc_lower_irq(s);
++            s->idle_callbacks = 0;
++            s->audio_paused = false;
++            if (s->fifo_irq_timer) {
++                timer_del(s->fifo_irq_timer);
++            }
+             if (value != 0) {
+                 audio_be_set_active_out(s->audio_be, s->voice, 1);
+             } else {
+@@ -482,6 +531,9 @@ static void asc_write(void *opaque, hwaddr addr, uint64_t value,
+         }
+         break;
+     case ASC_WAVECTRL:
++        if (value & 0x0f) {
++            asc_wake_audio(s);
++        }
+         break;
+     case ASC_VOLUME:
+         {
+@@ -541,6 +593,11 @@ static const MemoryRegionOps asc_extregs_ops = {
+ static int asc_post_load(void *opaque, int version)
+ {
+     ASCState *s = ASC(opaque);
++    int vol = s->regs[ASC_VOLUME] & 0xe0;
++
++    /* The new output voice has its own gain. Apply the saved register
++     * just as asc_write does, before the first resumed sample. */
++    audio_be_set_volume_out_lr(s->audio_be, s->voice, 0, vol, vol);
+ 
+     if (s->regs[ASC_MODE] != 0) {
+         audio_be_set_active_out(s->audio_be, s->voice, 1);
+@@ -618,6 +675,11 @@ static void asc_reset_hold(Object *obj, ResetType type)
+     asc_fifo_reset(&s->fifos[0]);
+     asc_fifo_reset(&s->fifos[1]);
+     s->fifo_empty_ns = 0;
++    s->idle_callbacks = 0;
++    s->audio_paused = false;
++    if (s->fifo_irq_timer) {
++        timer_del(s->fifo_irq_timer);
++    }
+ 
+     if (s->type == ASC_TYPE_ASC) {
+         /* FIFO half full IRQs enabled by default */
+@@ -631,6 +693,9 @@ static void asc_unrealize(DeviceState *dev)
+     ASCState *s = ASC(dev);
+ 
+     g_free(s->mixbuf);
++    if (s->fifo_irq_timer) {
++        timer_free(s->fifo_irq_timer);
++    }
+     g_free(s->silentbuf);
+ }
+ 
+@@ -650,6 +715,7 @@ static void asc_realize(DeviceState *dev, Error **errp)
+ 
+     s->voice = audio_be_open_out(s->audio_be, s->voice, "asc.out", s, asc_out_cb,
+                             &as);
++    s->fifo_irq_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, asc_fifo_irq_timer_cb, s);
+     if (!s->voice) {
+         error_setg(errp, "Initializing audio stream failed");
+         return;
+diff --git a/hw/block/Kconfig b/hw/block/Kconfig
+index 737dbcd..bb712f7 100644
+--- a/hw/block/Kconfig
++++ b/hw/block/Kconfig
+@@ -32,3 +32,6 @@ config VHOST_USER_BLK
+ 
+ config SWIM
+     bool
++
++config MAC_IWM
++    bool
+diff --git a/hw/block/meson.build b/hw/block/meson.build
+index d646323..6fbb26c 100644
+--- a/hw/block/meson.build
++++ b/hw/block/meson.build
+@@ -11,6 +11,7 @@ system_ss.add(when: 'CONFIG_PFLASH_CFI02', if_true: files('pflash_cfi02.c'))
+ system_ss.add(when: 'CONFIG_SSI_M25P80', if_true: files('m25p80.c'))
+ system_ss.add(when: 'CONFIG_SSI_M25P80', if_true: files('m25p80_sfdp.c'))
+ system_ss.add(when: 'CONFIG_SWIM', if_true: files('swim.c'))
++system_ss.add(when: 'CONFIG_MAC_IWM', if_true: files('mac_iwm.c'))
+ system_ss.add(when: 'CONFIG_XEN_BUS', if_true: files('xen-block.c'))
+ 
+ system_ss.add(when: 'CONFIG_VIRTIO_BLK', if_true: files('virtio-blk.c'))
+diff --git a/hw/display/Kconfig b/hw/display/Kconfig
+index f11dd6e..e2760d8 100644
+--- a/hw/display/Kconfig
++++ b/hw/display/Kconfig
+@@ -142,6 +142,10 @@ config PIPPIN_TAOS
+     bool
+     select FRAMEBUFFER
+ 
++config MAC_CONTROL
++    bool
++    select FRAMEBUFFER
++
+ config XLNX_DISPLAYPORT
+     bool
+     # defaults to "N", enabled by specific boards
+diff --git a/hw/display/mac_qfb.c b/hw/display/mac_qfb.c
+index 7264f3c..9c1794d 100644
+--- a/hw/display/mac_qfb.c
++++ b/hw/display/mac_qfb.c
+@@ -83,6 +83,36 @@ typedef void qfb_draw_line_func(QfbState *s, uint8_t *d, uint32_t addr,
+ 
+ static void qfb_try_patch_decl_rom(MemoryRegion *rom, QfbState *ms);
+ 
++static void qfb_update_palette_entry(QfbState *s, int i)
++{
++    uint8_t r = s->gamma_red[s->palette_red[i]];
++    uint8_t g = s->gamma_green[s->palette_green[i]];
++    uint8_t b = s->gamma_blue[s->palette_blue[i]];
++    s->palette_xrgb[i] = rgb_to_pixel32(r, g, b);
++}
++
++static void qfb_rebuild_palette(QfbState *s)
++{
++    for (int i = 0; i < 256; i++) {
++        qfb_update_palette_entry(s, i);
++    }
++}
++
++static void qfb_rebuild_gamma(QfbState *s)
++{
++    for (int i = 0; i < 32; i++) {
++        uint8_t c5 = (i << 3) | (i >> 2);
++        s->gamma_r5_xrgb[i] = rgb_to_pixel32(s->gamma_red[c5], 0, 0);
++        s->gamma_g5_xrgb[i] = rgb_to_pixel32(0, s->gamma_green[c5], 0);
++        s->gamma_b5_xrgb[i] = rgb_to_pixel32(0, 0, s->gamma_blue[c5]);
++    }
++    for (int i = 0; i < 256; i++) {
++        s->gamma_r8_xrgb[i] = rgb_to_pixel32(s->gamma_red[i], 0, 0);
++        s->gamma_g8_xrgb[i] = rgb_to_pixel32(0, s->gamma_green[i], 0);
++        s->gamma_b8_xrgb[i] = rgb_to_pixel32(0, 0, s->gamma_blue[i]);
++    }
++}
++
+ static inline uint8_t qfb_read_byte(QfbState *s, uint32_t addr)
+ {
+     return s->vram[addr % QFB_VRAM_SIZE];
+@@ -92,22 +122,39 @@ static inline uint8_t qfb_read_byte(QfbState *s, uint32_t addr)
+ static void qfb_draw_line1(QfbState *s, uint8_t *d, uint32_t addr,
+                            int width)
+ {
+-    uint8_t r, g, b;
+-    int x;
++    const uint32_t c0 = s->palette_xrgb[0];
++    const uint32_t c1 = s->palette_xrgb[1];
++    uint32_t *out = (uint32_t *)d;
++    int x = 0;
++
++    addr %= QFB_VRAM_SIZE;
++    if (likely(addr + (uint32_t)((width + 7) >> 3) <= QFB_VRAM_SIZE)) {
++        const uint8_t *src = s->vram + addr;
++        for (; x + 8 <= width; x += 8) {
++            uint8_t b = *src++;
++            out[x + 0] = (b & 0x80) ? c1 : c0;
++            out[x + 1] = (b & 0x40) ? c1 : c0;
++            out[x + 2] = (b & 0x20) ? c1 : c0;
++            out[x + 3] = (b & 0x10) ? c1 : c0;
++            out[x + 4] = (b & 0x08) ? c1 : c0;
++            out[x + 5] = (b & 0x04) ? c1 : c0;
++            out[x + 6] = (b & 0x02) ? c1 : c0;
++            out[x + 7] = (b & 0x01) ? c1 : c0;
++        }
++        if (x < width) {
++            uint8_t b = *src;
++            for (; x < width; x++) {
++                out[x] = (b & (0x80u >> (x & 7))) ? c1 : c0;
++            }
++        }
++        return;
++    }
+ 
+-    for (x = 0; x < width; x++) {
++    for (; x < width; x++) {
+         int bit = x & 7;
+         int idx = (qfb_read_byte(s, addr) >> (7 - bit)) & 1;
+-        r = s->palette_red[idx];
+-        g = s->palette_green[idx];
+-        b = s->palette_blue[idx];
+         addr += (bit == 7);
+-        r = s->gamma_red[r];
+-        g = s->gamma_green[g];
+-        b = s->gamma_blue[b];
+-
+-        *(uint32_t *)d = rgb_to_pixel32(r, g, b);
+-        d += 4;
++        out[x] = s->palette_xrgb[idx];
+     }
+ }
+ 
+@@ -115,22 +162,34 @@ static void qfb_draw_line1(QfbState *s, uint8_t *d, uint32_t addr,
+ static void qfb_draw_line2(QfbState *s, uint8_t *d, uint32_t addr,
+                            int width)
+ {
+-    uint8_t r, g, b;
+-    int x;
++    const uint32_t *pal = s->palette_xrgb;
++    uint32_t *out = (uint32_t *)d;
++    int x = 0;
+ 
+-    for (x = 0; x < width; x++) {
++    addr %= QFB_VRAM_SIZE;
++    if (likely(addr + (uint32_t)((width + 3) >> 2) <= QFB_VRAM_SIZE)) {
++        const uint8_t *src = s->vram + addr;
++        for (; x + 4 <= width; x += 4) {
++            uint8_t b = *src++;
++            out[x + 0] = pal[(b >> 6) & 3];
++            out[x + 1] = pal[(b >> 4) & 3];
++            out[x + 2] = pal[(b >> 2) & 3];
++            out[x + 3] = pal[b & 3];
++        }
++        if (x < width) {
++            uint8_t b = *src;
++            for (; x < width; x++) {
++                out[x] = pal[(b >> ((3 - (x & 3)) << 1)) & 3];
++            }
++        }
++        return;
++    }
++
++    for (; x < width; x++) {
+         int bit = (x & 3);
+         int idx = (qfb_read_byte(s, addr) >> ((3 - bit) << 1)) & 3;
+-        r = s->palette_red[idx];
+-        g = s->palette_green[idx];
+-        b = s->palette_blue[idx];
+         addr += (bit == 3);
+-        r = s->gamma_red[r];
+-        g = s->gamma_green[g];
+-        b = s->gamma_blue[b];
+-
+-        *(uint32_t *)d = rgb_to_pixel32(r, g, b);
+-        d += 4;
++        out[x] = pal[idx];
+     }
+ }
+ 
+@@ -138,22 +197,29 @@ static void qfb_draw_line2(QfbState *s, uint8_t *d, uint32_t addr,
+ static void qfb_draw_line4(QfbState *s, uint8_t *d, uint32_t addr,
+                            int width)
+ {
+-    uint8_t r, g, b;
+-    int x;
++    const uint32_t *pal = s->palette_xrgb;
++    uint32_t *out = (uint32_t *)d;
++    int x = 0;
+ 
+-    for (x = 0; x < width; x++) {
++    addr %= QFB_VRAM_SIZE;
++    if (likely(addr + (uint32_t)((width + 1) >> 1) <= QFB_VRAM_SIZE)) {
++        const uint8_t *src = s->vram + addr;
++        for (; x + 2 <= width; x += 2) {
++            uint8_t b = *src++;
++            out[x + 0] = pal[b >> 4];
++            out[x + 1] = pal[b & 15];
++        }
++        if (x < width) {
++            out[x] = pal[*src >> 4];
++        }
++        return;
++    }
++
++    for (; x < width; x++) {
+         int bit = x & 1;
+         int idx = (qfb_read_byte(s, addr) >> ((1 - bit) << 2)) & 15;
+-        r = s->palette_red[idx];
+-        g = s->palette_green[idx];
+-        b = s->palette_blue[idx];
+         addr += (bit == 1);
+-        r = s->gamma_red[r];
+-        g = s->gamma_green[g];
+-        b = s->gamma_blue[b];
+-
+-        *(uint32_t *)d = rgb_to_pixel32(r, g, b);
+-        d += 4;
++        out[x] = pal[idx];
+     }
+ }
+ 
+@@ -161,21 +227,27 @@ static void qfb_draw_line4(QfbState *s, uint8_t *d, uint32_t addr,
+ static void qfb_draw_line8(QfbState *s, uint8_t *d, uint32_t addr,
+                            int width)
+ {
+-    uint8_t r, g, b;
+-    int x;
+-
+-    for (x = 0; x < width; x++) {
+-        int idx = qfb_read_byte(s, addr);
+-        r = s->palette_red[idx];
+-        g = s->palette_green[idx];
+-        b = s->palette_blue[idx];
+-        addr++;
+-        r = s->gamma_red[r];
+-        g = s->gamma_green[g];
+-        b = s->gamma_blue[b];
+-
+-        *(uint32_t *)d = rgb_to_pixel32(r, g, b);
+-        d += 4;
++    const uint32_t *pal = s->palette_xrgb;
++    uint32_t *out = (uint32_t *)d;
++    int x = 0;
++
++    addr %= QFB_VRAM_SIZE;
++    if (likely(addr + (uint32_t)width <= QFB_VRAM_SIZE)) {
++        const uint8_t *src = s->vram + addr;
++        for (; x + 4 <= width; x += 4) {
++            out[x]     = pal[src[x]];
++            out[x + 1] = pal[src[x + 1]];
++            out[x + 2] = pal[src[x + 2]];
++            out[x + 3] = pal[src[x + 3]];
++        }
++        for (; x < width; x++) {
++            out[x] = pal[src[x]];
++        }
++        return;
++    }
++
++    for (; x < width; x++) {
++        out[x] = pal[qfb_read_byte(s, addr + x)];
+     }
+ }
+ 
+@@ -183,25 +255,36 @@ static void qfb_draw_line8(QfbState *s, uint8_t *d, uint32_t addr,
+ static void qfb_draw_line16(QfbState *s, uint8_t *d, uint32_t addr,
+                             int width)
+ {
+-    uint8_t r, g, b;
+-    int x;
+-
+-    for (x = 0; x < width; x++) {
+-        uint16_t pixel;
+-        pixel = (qfb_read_byte(s, addr) << 8) | qfb_read_byte(s, addr + 1);
+-        r = ((pixel >> 10) & 0x1f) << 3;
+-        r = r | (r >> 5);
+-        g = ((pixel >> 5) & 0x1f) << 3;
+-        g = g | (g >> 5);
+-        b = (pixel & 0x1f) << 3;
+-        b = b | (b >> 5);
+-        addr += 2;
+-        r = s->gamma_red[r];
+-        g = s->gamma_green[g];
+-        b = s->gamma_blue[b];
++    const uint32_t *gr = s->gamma_r5_xrgb;
++    const uint32_t *gg = s->gamma_g5_xrgb;
++    const uint32_t *gb = s->gamma_b5_xrgb;
++    uint32_t *out = (uint32_t *)d;
++    int x = 0;
+ 
+-        *(uint32_t *)d = rgb_to_pixel32(r, g, b);
+-        d += 4;
++    addr %= QFB_VRAM_SIZE;
++    if (likely(addr + (uint32_t)width * 2 <= QFB_VRAM_SIZE)) {
++        const uint8_t *src = s->vram + addr;
++        for (; x + 4 <= width; x += 4, src += 8) {
++            uint16_t p0 = lduw_be_p(src);
++            uint16_t p1 = lduw_be_p(src + 2);
++            uint16_t p2 = lduw_be_p(src + 4);
++            uint16_t p3 = lduw_be_p(src + 6);
++            out[x + 0] = gr[(p0 >> 10) & 0x1f] | gg[(p0 >> 5) & 0x1f] | gb[p0 & 0x1f];
++            out[x + 1] = gr[(p1 >> 10) & 0x1f] | gg[(p1 >> 5) & 0x1f] | gb[p1 & 0x1f];
++            out[x + 2] = gr[(p2 >> 10) & 0x1f] | gg[(p2 >> 5) & 0x1f] | gb[p2 & 0x1f];
++            out[x + 3] = gr[(p3 >> 10) & 0x1f] | gg[(p3 >> 5) & 0x1f] | gb[p3 & 0x1f];
++        }
++        for (; x < width; x++, src += 2) {
++            uint16_t px = lduw_be_p(src);
++            out[x] = gr[(px >> 10) & 0x1f] | gg[(px >> 5) & 0x1f] | gb[px & 0x1f];
++        }
++        return;
++    }
++
++    for (; x < width; x++) {
++        uint16_t pixel = (qfb_read_byte(s, addr) << 8) | qfb_read_byte(s, addr + 1);
++        addr += 2;
++        out[x] = gr[(pixel >> 10) & 0x1f] | gg[(pixel >> 5) & 0x1f] | gb[pixel & 0x1f];
+     }
+ }
+ 
+@@ -209,20 +292,32 @@ static void qfb_draw_line16(QfbState *s, uint8_t *d, uint32_t addr,
+ static void qfb_draw_line24(QfbState *s, uint8_t *d, uint32_t addr,
+                             int width)
+ {
+-    uint8_t r, g, b;
+-    int x;
++    const uint32_t *gr = s->gamma_r8_xrgb;
++    const uint32_t *gg = s->gamma_g8_xrgb;
++    const uint32_t *gb = s->gamma_b8_xrgb;
++    uint32_t *out = (uint32_t *)d;
++    int x = 0;
+ 
+-    for (x = 0; x < width; x++) {
+-        r = qfb_read_byte(s, addr + 1);
+-        g = qfb_read_byte(s, addr + 2);
+-        b = qfb_read_byte(s, addr + 3);
+-        addr += 4;
+-        r = s->gamma_red[r];
+-        g = s->gamma_green[g];
+-        b = s->gamma_blue[b];
++    addr %= QFB_VRAM_SIZE;
++    if (likely(addr + (uint32_t)width * 4 <= QFB_VRAM_SIZE)) {
++        const uint8_t *src = s->vram + addr;
++        for (; x + 4 <= width; x += 4, src += 16) {
++            out[x + 0] = gr[src[1]]  | gg[src[2]]  | gb[src[3]];
++            out[x + 1] = gr[src[5]]  | gg[src[6]]  | gb[src[7]];
++            out[x + 2] = gr[src[9]]  | gg[src[10]] | gb[src[11]];
++            out[x + 3] = gr[src[13]] | gg[src[14]] | gb[src[15]];
++        }
++        for (; x < width; x++, src += 4) {
++            out[x] = gr[src[1]] | gg[src[2]] | gb[src[3]];
++        }
++        return;
++    }
+ 
+-        *(uint32_t *)d = rgb_to_pixel32(r, g, b);
+-        d += 4;
++    for (; x < width; x++) {
++        out[x] = gr[qfb_read_byte(s, addr + 1)] |
++                 gg[qfb_read_byte(s, addr + 2)] |
++                 gb[qfb_read_byte(s, addr + 3)];
++        addr += 4;
+     }
+ }
+ 
+@@ -318,6 +413,9 @@ static void qfb_draw_graphic(QfbState *s)
+         ram_addr_t off;
+         bool dirty = false;
+ 
++        if (len == 0) {
++            return;
++        }
+         if (first + len > QFB_VRAM_SIZE) {
+             first = 0;              /* the screen wraps: the whole VRAM */
+             len = QFB_VRAM_SIZE;    /* (qfb_check_dirty wraps each line) */
+@@ -332,6 +430,11 @@ static void qfb_draw_graphic(QfbState *s)
+         if (!dirty) {
+             return;
+         }
++        /*
++         * The precheck can skip an idle refresh. Once any page is dirty,
++         * snapshot the entire visible range: the vCPU can write elsewhere
++         * before the snapshot atomically clears the dirty bitmap words.
++         */
+         snap = memory_region_snapshot_and_clear_dirty(&s->mem_vram, first, len,
+                                                       DIRTY_MEMORY_VGA);
+     }
+@@ -479,6 +582,8 @@ static void qfb_reset(QfbState *s)
+         s->gamma_green[i] = i;
+         s->gamma_blue[i] = i;
+     }
++    qfb_rebuild_palette(s);
++    qfb_rebuild_gamma(s);
+     memset(s->vram, 0, QFB_VRAM_SIZE);
+     s->width = s->regs[QFB_CUSTOM_WIDTH >> 2];
+     s->height = s->regs[QFB_CUSTOM_HEIGHT >> 2];
+@@ -583,6 +688,7 @@ static void qfb_ctrl_write(void *opaque,
+         s->palette_red[s->palette_current] = (val >> 16) & 255;
+         s->palette_green[s->palette_current] = (val >> 8) & 255;
+         s->palette_blue[s->palette_current] = val & 255;
++        qfb_update_palette_entry(s, s->palette_current);
+         qfb_invalidate_display(s);
+         break;
+     case QFB_LUT_INDEX:
+@@ -593,6 +699,8 @@ static void qfb_ctrl_write(void *opaque,
+         s->gamma_red[s->gamma_current] = (val >> 16) & 255;
+         s->gamma_green[s->gamma_current] = (val >> 8) & 255;
+         s->gamma_blue[s->gamma_current] = val & 255;
++        qfb_rebuild_palette(s);
++        qfb_rebuild_gamma(s);
+         qfb_invalidate_display(s);
+         break;
+     case QFB_IRQ_MASK:
+@@ -637,6 +745,8 @@ static const MemoryRegionOps qfb_ctrl_ops = {
+ 
+ static int qfb_post_load(void *opaque, int version_id)
+ {
++    qfb_rebuild_palette(opaque);
++    qfb_rebuild_gamma(opaque);
+     qfb_update_mode(opaque);
+     return 0;
+ }
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+index a5bb4ee..c22c7cf 100644
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -33,6 +33,7 @@ system_ss.add(when: 'CONFIG_CG3', if_true: files('cg3.c'))
+ system_ss.add(when: 'CONFIG_MACFB', if_true: files('macfb.c'))
+ system_ss.add(when: 'CONFIG_MAC_QFB', if_true: files('mac_qfb.c'))
+ system_ss.add(when: 'CONFIG_PIPPIN_TAOS', if_true: files('pippin_taos.c'))
++system_ss.add(when: 'CONFIG_MAC_CONTROL', if_true: files('mac_control.c'))
+ system_ss.add(when: 'CONFIG_NEXTCUBE', if_true: files('next-fb.c'))
+ 
+ system_ss.add(when: 'CONFIG_VGA', if_true: files('vga.c'))
+diff --git a/hw/input/virtio-input.c b/hw/input/virtio-input.c
+index 6494cfb..32237cb 100644
+--- a/hw/input/virtio-input.c
++++ b/hw/input/virtio-input.c
+@@ -8,6 +8,7 @@
+ #include "qapi/error.h"
+ #include "qemu/iov.h"
+ #include "qemu/module.h"
++#include "qemu/rcu.h"
+ #include "trace.h"
+ 
+ #include "hw/virtio/virtio.h"
+@@ -48,7 +49,9 @@ void virtio_input_send(VirtIOInput *vinput, virtio_input_event *event)
+         elem = virtqueue_pop(vinput->evt, sizeof(VirtQueueElement));
+         if (!elem) {
+             while (--i >= 0) {
+-                virtqueue_unpop(vinput->evt, vinput->queue[i].elem, 0);
++                elem = vinput->queue[i].elem;
++                virtqueue_unpop(vinput->evt, elem, 0);
++                g_free(elem);
+             }
+             vinput->qindex = 0;
+             trace_virtio_input_queue_full();
+@@ -57,14 +60,16 @@ void virtio_input_send(VirtIOInput *vinput, virtio_input_event *event)
+         vinput->queue[i].elem = elem;
+     }
+ 
+-    /* ... and finally pass them to the guest */
++    /* Publish a complete input report with one used-ring update. */
++    RCU_READ_LOCK_GUARD();
+     for (i = 0; i < vinput->qindex; i++) {
+         elem = vinput->queue[i].elem;
+         len = iov_from_buf(elem->in_sg, elem->in_num,
+                            0, &vinput->queue[i].event, sizeof(virtio_input_event));
+-        virtqueue_push(vinput->evt, elem, len);
++        virtqueue_fill(vinput->evt, elem, len, i);
+         g_free(elem);
+     }
++    virtqueue_flush(vinput->evt, vinput->qindex);
+     virtio_notify(VIRTIO_DEVICE(vinput), vinput->evt);
+     vinput->qindex = 0;
+ }
+diff --git a/hw/m68k/Kconfig b/hw/m68k/Kconfig
+index a8c5725..1419807 100644
+--- a/hw/m68k/Kconfig
++++ b/hw/m68k/Kconfig
+@@ -37,6 +37,18 @@ config Q800
+     select IOSB
+     select ASC
+ 
++config MAC_COMPACT
++    bool
++    default y
++    depends on M68K
++    select MOS6522
++    select ESCC
++    select ADB
++    select OR_IRQ
++    select MAC_IWM
++    select NCR5380
++    select FRAMEBUFFER
++
+ config M68K_VIRT
+     bool
+     default y
+diff --git a/hw/m68k/meson.build b/hw/m68k/meson.build
+index 84bc68f..379d7fc 100644
+--- a/hw/m68k/meson.build
++++ b/hw/m68k/meson.build
+@@ -3,6 +3,7 @@ m68k_ss.add(when: 'CONFIG_AN5206', if_true: files('an5206.c', 'mcf5206.c'))
+ m68k_ss.add(when: 'CONFIG_MCF5208', if_true: files('mcf5208.c', 'mcf_intc.c'))
+ m68k_ss.add(when: 'CONFIG_NEXTCUBE', if_true: files('next-kbd.c', 'next-cube.c'))
+ m68k_ss.add(when: 'CONFIG_Q800', if_true: files('q800.c', 'q800-glue.c'))
++m68k_ss.add(when: 'CONFIG_MAC_COMPACT', if_true: files('mac_compact.c'))
+ m68k_ss.add(when: 'CONFIG_M68K_VIRT', if_true: files('virt.c'))
+ 
+ hw_arch += {'m68k': m68k_ss}
+diff --git a/hw/m68k/q800.c b/hw/m68k/q800.c
+index 879bcec..3ade158 100644
+--- a/hw/m68k/q800.c
++++ b/hw/m68k/q800.c
+@@ -319,6 +319,11 @@ static void q800_machine_init(MachineState *machine)
+                           &m->macio, "mac-io.alias", IO_SIZE - IO_SLICE);
+     memory_region_add_subregion(get_system_memory(), IO_BASE + IO_SLICE,
+                                 &m->macio_alias);
++    memory_region_init_alias(&m->macio_50f, OBJECT(machine), "mac-io.50f",
++                             &m->macio, 0, IO_SLICE);
++    memory_region_add_subregion_overlap(get_system_memory(),
++                                        IO_BASE + 0x00f00000,
++                                        &m->macio_50f, 1);
+ 
+     memory_region_init_io(&m->machine_id, NULL, &machine_id_ops, NULL,
+                           "Machine ID", 4);
+@@ -492,10 +497,9 @@ static void q800_machine_init(MachineState *machine)
+                        qemu_irq_invert(
+                            qdev_get_gpio_in(DEVICE(&m->via2),
+                                                    VIA2_IRQ_SCSI_DATA_BIT)));
++    /* Map ESP registers (+0x000) and PDMA (+0x100) as one 4KB page to avoid subpage dispatch */
+     memory_region_add_subregion(&m->macio, ESP_BASE - IO_BASE,
+-                                sysbus_mmio_get_region(sysbus, 0));
+-    memory_region_add_subregion(&m->macio, ESP_PDMA - IO_BASE,
+-                                sysbus_mmio_get_region(sysbus, 1));
++                                sysbus_mmio_get_region(sysbus, 2));
+ 
+     scsi_bus_legacy_handle_cmdline(&esp->bus);
+ 
+@@ -796,6 +800,7 @@ static void q800_init(Object *obj)
+ static GlobalProperty hw_compat_q800[] = {
+     /* RetroBoot: Mac OS's Restart is a system reset (guest-reset) */
+     { M68K_CPU_TYPE_NAME("m68040"), "restart-resets", "on" },
++    { M68K_CPU_TYPE_NAME("m68040"), "fast-branch", "on" },
+     { "scsi-hd", "quirk_mode_page_vendor_specific_apple", "on" },
+     { "scsi-hd", "quirk_mode_page_apple_vendor", "on" },
+     { "scsi-hd", "vendor", "IBM OEM " },
+diff --git a/hw/misc/macio/cuda.c b/hw/misc/macio/cuda.c
+index 48302ec..1d102dc 100644
+--- a/hw/misc/macio/cuda.c
++++ b/hw/misc/macio/cuda.c
+@@ -181,6 +181,10 @@ static void cuda_update(CUDAState *s)
+                     /* Host terminated open-ended transfer by negating TIP */
+                     s->data_in_size = 0;
+                     s->data_in_index = 0;
++                    if (s->treq_on_tip_abort) {
++                        ms->b |= TREQ;
++                        adb_autopoll_unblock(adb_bus);
++                    }
+                 }
+                 packet_received = (s->data_out_index > 0);
+                 /* always an IRQ at the end of transfer */
+@@ -964,6 +968,7 @@ static const Property cuda_properties[] = {
+     DEFINE_PROP_BOOL("sr-int-on-access", CUDAState, sr_int_on_access, true),
+     DEFINE_PROP_BOOL("sync-sr-hold", CUDAState, sync_sr_hold, true),
+     DEFINE_PROP_BOOL("adb-reply-cmd", CUDAState, adb_reply_cmd, false),
++    DEFINE_PROP_BOOL("treq-on-tip-abort", CUDAState, treq_on_tip_abort, false),
+ };
+ 
+ static void cuda_class_init(ObjectClass *oc, const void *data)
+@@ -1013,6 +1018,7 @@ static const Property mos6522_cuda_properties[] = {
+     DEFINE_PROP_BOOL("t2-hold", MOS6522State, t2_hold, true),
+     DEFINE_PROP_UINT32("x-t2-hold-quiet-us", MOS6522State, t2_hold_quiet_us, 100),
+     DEFINE_PROP_UINT32("x-t2-hold-max-us", MOS6522State, t2_hold_max_us, 4000),
++    DEFINE_PROP_UINT32("t2-boot-cap-us", MOS6522State, t2_boot_cap_us, 0),
+ };
+ 
+ static void mos6522_cuda_class_init(ObjectClass *oc, const void *data)
+diff --git a/hw/misc/macio/grandcentral.c b/hw/misc/macio/grandcentral.c
+index 0729845..e43924a 100644
+--- a/hw/misc/macio/grandcentral.c
++++ b/hw/misc/macio/grandcentral.c
+@@ -150,6 +150,163 @@ static uint64_t gc_enet_rom_read(void *opaque, hwaddr addr, unsigned size)
+     return gc_mac_address[(addr >> 4) & 7];
+ }
+ 
++static uint64_t gc_curio_read(void *opaque, hwaddr addr, unsigned size)
++{
++    GrandCentralState *s = GRANDCENTRAL(opaque);
++    uint32_t reg = (addr >> 4) & 0x0FU;
++    uint8_t val = 0;
++
++    switch (reg) {
++    case 0x02: /* FIFO */
++        if (s->curio_fifo_len > 0) {
++            val = s->curio_fifo[0];
++            memmove(s->curio_fifo, s->curio_fifo + 1, --s->curio_fifo_len);
++        }
++        break;
++    case 0x04: /* RSTAT */
++        val = s->curio_stat;
++        break;
++    case 0x05: /* RINTR */
++        val = s->curio_intr;
++        s->curio_stat &= ~0x80U;
++        s->curio_intr = 0;
++        break;
++    case 0x06: /* RSEQ */
++        val = 0;
++        break;
++    case 0x07: /* RFLAGS */
++        val = s->curio_fifo_len & 0x1FU;
++        break;
++    default:
++        val = s->curio_regs[reg];
++        break;
++    }
++    return val;
++}
++
++static void gc_curio_write(void *opaque, hwaddr addr, uint64_t val64, unsigned size)
++{
++    GrandCentralState *s = GRANDCENTRAL(opaque);
++    uint32_t reg = (addr >> 4) & 0x0FU;
++    uint8_t val = (uint8_t)val64;
++
++    if (reg == 0x02) {
++        if (s->curio_fifo_len < (int)sizeof(s->curio_fifo)) {
++            s->curio_fifo[s->curio_fifo_len++] = val;
++        }
++        return;
++    }
++    if (reg == 0x03) { /* CMD */
++        uint8_t cmd = val & 0x7FU;
++        switch (cmd) {
++        case 0x01: /* FLUSH */
++            s->curio_fifo_len = 0;
++            break;
++        case 0x02: /* CHIP RESET */
++            memset(s->curio_regs, 0, sizeof(s->curio_regs));
++            s->curio_fifo_len = 0;
++            s->curio_stat = 0;
++            s->curio_intr = 0;
++            break;
++        case 0x03: /* BUS RESET */
++            s->curio_fifo_len = 0;
++            if (!(s->curio_regs[0x08] & 0x40U)) {
++                s->curio_stat = 0x80U;
++                s->curio_intr = 0x80U;
++            }
++            break;
++        case 0x41: /* SEL */
++        case 0x42: /* SELATN */
++        case 0x43: /* SELATNS */
++        case 0x44: /* ENABLE SEL */
++            /* No external targets attached: selection timeout (INTR_DC) */
++            s->curio_fifo_len = 0;
++            s->curio_stat = 0x80U;
++            s->curio_intr = 0x20U;
++            break;
++        default:
++            break;
++        }
++        return;
++    }
++    s->curio_regs[reg] = val;
++}
++
++static const MemoryRegionOps gc_curio_ops = {
++    .read = gc_curio_read,
++    .write = gc_curio_write,
++    .endianness = DEVICE_BIG_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++    .impl = { .min_access_size = 1, .max_access_size = 1 },
++};
++
++static uint64_t gc_board_id_read(void *opaque, hwaddr addr, unsigned size)
++{
++    GrandCentralState *s = GRANDCENTRAL(opaque);
++    return s->board_id;
++}
++
++static const MemoryRegionOps gc_board_id_ops = {
++    .read = gc_board_id_read,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static uint64_t gc_swim3_read(void *opaque, hwaddr addr, unsigned size)
++{
++    GrandCentralState *s = GRANDCENTRAL(opaque);
++    uint32_t reg = (addr >> 4) & 0x0FU;
++
++    switch (reg) {
++    case 0x02: { /* error: clear on read */
++        uint8_t err = s->swim3_regs[0x02];
++        s->swim3_regs[0x02] = 0;
++        return err;
++    }
++    case 0x06: /* mode0 / control */
++        return s->swim3_mode;
++    case 0x07: /* status / mode1: bit 2 = SENSE high (no floppy drive) */
++        return (s->swim3_mode & ~0x04U) | 0x04U;
++    case 0x08: { /* intr: clear on read */
++        uint8_t intr = s->swim3_regs[0x08];
++        s->swim3_regs[0x08] = 0;
++        return intr;
++    }
++    default:
++        return s->swim3_regs[reg];
++    }
++}
++
++static void gc_swim3_write(void *opaque, hwaddr addr, uint64_t val64, unsigned size)
++{
++    GrandCentralState *s = GRANDCENTRAL(opaque);
++    uint32_t reg = (addr >> 4) & 0x0FU;
++    uint8_t val = (uint8_t)val64;
++
++    switch (reg) {
++    case 0x06: /* control_bic / mode0 */
++        s->swim3_mode &= ~val;
++        break;
++    case 0x07: /* control_bis / mode1 */
++        s->swim3_mode |= val;
++        break;
++    case 0x08: /* intr (read-only flags) */
++        break;
++    default:
++        s->swim3_regs[reg] = val;
++        break;
++    }
++}
++
++static const MemoryRegionOps gc_swim3_ops = {
++    .read = gc_swim3_read,
++    .write = gc_swim3_write,
++    .endianness = DEVICE_BIG_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++    .impl = { .min_access_size = 1, .max_access_size = 1 },
++};
++
+ static const MemoryRegionOps gc_enet_rom_ops = {
+     .read = gc_enet_rom_read,
+     .endianness = DEVICE_BIG_ENDIAN,
+@@ -181,6 +338,20 @@ static const MemoryRegionOps gc_nvram_addr_ops = {
+     },
+ };
+ 
++static const MemoryRegionOps gc_nvram_addr_le_ops = {
++    .read = gc_nvram_addr_read,
++    .write = gc_nvram_addr_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++    },
++    .impl = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++    },
++};
++
+ static uint64_t gc_nvram_data_read(void *opaque, hwaddr addr, unsigned size)
+ {
+     GrandCentralState *s = GRANDCENTRAL(opaque);
+@@ -264,7 +435,8 @@ static void grandcentral_realize(PCIDevice *d, Error **errp)
+     memory_region_add_subregion(&s->bar, 0x08000,
+                                 sysbus_mmio_get_region(sbd, 0));
+ 
+-    memory_region_init_io(&s->curio_mr, OBJECT(d), &gc_stub_ops, s,
++    memory_region_init_io(&s->curio_mr, OBJECT(d),
++                          s->curio_stub ? &gc_curio_ops : &gc_stub_ops, s,
+                           "gc-curio-stub", 0x1000);
+     memory_region_add_subregion(&s->bar, 0x10000, &s->curio_mr);
+ 
+@@ -298,12 +470,20 @@ static void grandcentral_realize(PCIDevice *d, Error **errp)
+     sysbus_connect_irq(sbd, 2, qdev_get_gpio_in(dev, GC_IRQ_DMA_AUDIO_IN));
+     macio_screamer_register_dma(&s->screamer, &s->dbdma, 0x10, 0x12);
+ 
+-    memory_region_init_io(&s->swim3_mr, OBJECT(d), &gc_stub_ops, s,
++    memory_region_init_io(&s->swim3_mr, OBJECT(d),
++                          s->swim3_stub ? &gc_swim3_ops : &gc_stub_ops, s,
+                           "gc-swim3-stub", 0x1000);
+     memory_region_add_subregion(&s->bar, 0x15000, &s->swim3_mr);
+ 
+     qdev_prop_set_uint64(DEVICE(&s->cuda), "timebase-frequency", s->frequency);
+     qdev_prop_set_bit(DEVICE(&s->cuda), "adb-reply-cmd", true);
++    if (s->treq_on_tip_abort) {
++        qdev_prop_set_bit(DEVICE(&s->cuda), "treq-on-tip-abort", true);
++    }
++    if (s->t2_boot_cap_us) {
++        qdev_prop_set_uint32(DEVICE(&s->cuda.mos6522_cuda),
++                             "t2-boot-cap-us", s->t2_boot_cap_us);
++    }
+     if (s->cuda.idle_irq_ms == 0 && s->cuda_idle_irq_ms > 0) {
+         qdev_prop_set_uint32(DEVICE(&s->cuda), "idle-irq-ms", s->cuda_idle_irq_ms);
+     }
+@@ -329,6 +509,12 @@ static void grandcentral_realize(PCIDevice *d, Error **errp)
+                           "gc-enet-rom", 0x1000);
+     memory_region_add_subregion(&s->bar, 0x19000, &s->enet_rom_mr);
+ 
++    if (s->board_id) {
++        memory_region_init_io(&s->board_id_mr, OBJECT(d), &gc_board_id_ops, s,
++                              "gc-board-id", 0x1000);
++        memory_region_add_subregion(&s->bar, 0x1A000, &s->board_id_mr);
++    }
++
+     if (s->nvram_blk) {
+         int64_t len = blk_getlength(s->nvram_blk);
+         if (len != GC_NVRAM_SIZE) {
+@@ -346,7 +532,9 @@ static void grandcentral_realize(PCIDevice *d, Error **errp)
+         }
+     }
+ 
+-    memory_region_init_io(&s->nvram_addr_mr, OBJECT(d), &gc_nvram_addr_ops, s,
++    memory_region_init_io(&s->nvram_addr_mr, OBJECT(d),
++                          s->nvram_le ? &gc_nvram_addr_le_ops : &gc_nvram_addr_ops,
++                          s,
+                           "gc-nvram-addr", 0x1000);
+     memory_region_add_subregion(&s->bar, 0x1D000, &s->nvram_addr_mr);
+ 
+@@ -365,6 +553,12 @@ static void grandcentral_reset(DeviceState *dev)
+     s->int_mask = 0;
+     s->int_levels = 0;
+     s->nvram_addr_hi = 0;
++    memset(s->curio_regs, 0, sizeof(s->curio_regs));
++    s->curio_fifo_len = 0;
++    s->curio_stat = 0;
++    s->curio_intr = 0;
++    memset(s->swim3_regs, 0, sizeof(s->swim3_regs));
++    s->swim3_mode = 0;
+     gc_update_cpu_irq(s);
+ }
+ 
+@@ -387,6 +581,12 @@ static const Property grandcentral_properties[] = {
+     DEFINE_PROP_UINT64("frequency", GrandCentralState, frequency, 16500000),
+     DEFINE_PROP_DRIVE("nvram-drive", GrandCentralState, nvram_blk),
+     DEFINE_PROP_UINT32("cuda-idle-irq-ms", GrandCentralState, cuda_idle_irq_ms, 50),
++    DEFINE_PROP_BOOL("nvram-le", GrandCentralState, nvram_le, false),
++    DEFINE_PROP_UINT32("board-id", GrandCentralState, board_id, 0),
++    DEFINE_PROP_BOOL("curio-stub", GrandCentralState, curio_stub, false),
++    DEFINE_PROP_BOOL("swim3-stub", GrandCentralState, swim3_stub, false),
++    DEFINE_PROP_BOOL("treq-on-tip-abort", GrandCentralState, treq_on_tip_abort, false),
++    DEFINE_PROP_UINT32("t2-boot-cap-us", GrandCentralState, t2_boot_cap_us, 0),
+ };
+ 
+ static const VMStateDescription vmstate_grandcentral = {
+diff --git a/hw/misc/mos6522.c b/hw/misc/mos6522.c
+index d329add..2cb0d89 100644
+--- a/hw/misc/mos6522.c
++++ b/hw/misc/mos6522.c
+@@ -150,11 +150,22 @@ static uint64_t get_load_time(MOS6522State *s, MOS6522Timer *ti)
+     }
+ }
+ 
++/*
++ * A host preemption can consume a complete 1 ms calibration period before
++ * the 68k timing loop even starts. Clock these loads by PPC execution at
++ * a nominal 200 MHz (604e) so both the IRQ and counter follow the vCPU.
++ * Only the 7500 board supplies a callback. Normal T2 loads use the timebase.
++ */
++#define T2_BOOT_STEPS 200000U
++
+ static unsigned int get_counter(MOS6522State *s, MOS6522Timer *ti)
+ {
+     int64_t d;
+     unsigned int counter;
+ 
++    if (ti->index == 1 && s->t2_boot_steps) {
++        return muldiv64(ti->counter_value, s->t2_boot_steps, T2_BOOT_STEPS);
++    }
+     d = get_counter_value(s, ti);
+ 
+     if (ti->index == 0) {
+@@ -171,10 +182,31 @@ static unsigned int get_counter(MOS6522State *s, MOS6522Timer *ti)
+     return counter;
+ }
+ 
++static void mos6522_cancel_boot_timer(MOS6522State *s)
++{
++    if (s->t2_boot_steps) {
++        s->t2_boot_steps = 0;
++        s->t2_boot_request(s->t2_boot_opaque, false);
++    }
++}
++
+ static void set_counter(MOS6522State *s, MOS6522Timer *ti, unsigned int val)
+ {
+     trace_mos6522_set_counter(1 + ti->index, val);
+     if (ti->index == 1) {
++        mos6522_cancel_boot_timer(s);
++        if (s->t2_boot_cap_us && s->t2_boot_calib_left > 0 &&
++            (s->ier & T2_INT) && val == 0x030c && ti->frequency) {
++            uint32_t cap = muldiv64(s->t2_boot_cap_us, ti->frequency, 1000000);
++            if (s->t2_boot_request && s->coherent_timers &&
++                cpu_translation_watch()) {
++                s->t2_boot_steps = T2_BOOT_STEPS;
++                s->t2_boot_request(s->t2_boot_opaque, true);
++            } else if (cap > 0 && val > cap) {
++                val = cap;
++            }
++            s->t2_boot_calib_left--;
++        }
+         s->t2_held_since = 0;
+         if (s->t2_hold && !s->t2_watch) {
+             s->t2_watch = cpu_translation_watch();
+@@ -274,8 +306,11 @@ static void mos6522_timer1_update(MOS6522State *s, MOS6522Timer *ti,
+     }
+     ti->next_irq_time = get_next_irq_time(s, ti, current_time);
+     if ((s->ier & T1_INT) == 0 || (s->acr & T1MODE) != T1MODE_CONT) {
+-        timer_del(ti->timer);
+-    } else {
++        if (timer_pending(ti->timer)) {
++            timer_del(ti->timer);
++        }
++    } else if (!timer_pending(ti->timer) ||
++               timer_expire_time_ns(ti->timer) != (uint64_t)ti->next_irq_time) {
+         timer_mod(ti->timer, ti->next_irq_time);
+     }
+ }
+@@ -287,9 +322,20 @@ static void mos6522_timer2_update(MOS6522State *s, MOS6522Timer *ti,
+         return;
+     }
+     ti->next_irq_time = get_next_irq_time(s, ti, current_time);
++    if (s->t2_boot_steps && (s->ier & T2_INT)) {
++        /* No wall-clock expiry from an MMIO read. Bound a halted vCPU. */
++        ti->next_irq_time = INT64_MAX;
++        timer_mod(ti->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                  NANOSECONDS_PER_SECOND);
++        return;
++    }
++    mos6522_cancel_boot_timer(s);
+     if ((s->ier & T2_INT) == 0) {
+-        timer_del(ti->timer);
+-    } else {
++        if (timer_pending(ti->timer)) {
++            timer_del(ti->timer);
++        }
++    } else if (!timer_pending(ti->timer) ||
++               timer_expire_time_ns(ti->timer) != (uint64_t)ti->next_irq_time) {
+         timer_mod(ti->timer, ti->next_irq_time);
+     }
+ }
+@@ -367,7 +413,11 @@ static void mos6522_timer2(void *opaque)
+     MOS6522State *s = opaque;
+     MOS6522Timer *ti = &s->timers[1];
+ 
+-    if (mos6522_t2_hold(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL))) {
++    if (s->t2_boot_steps) {
++        mos6522_cancel_boot_timer(s);
++        ti->load_time = get_load_time(s, ti);
++        ti->counter_value = 0;
++    } else if (mos6522_t2_hold(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL))) {
+         return;
+     }
+ 
+@@ -378,6 +428,17 @@ static void mos6522_timer2(void *opaque)
+     mos6522_update_irq(s);
+ }
+ 
++void mos6522_t2_boot_tick(void *opaque)
++{
++    MOS6522State *s = opaque;
++
++    if (s->t2_boot_steps > 1) {
++        s->t2_boot_steps--;
++    } else if (s->t2_boot_steps) {
++        mos6522_timer2(s);
++    }
++}
++
+ static uint64_t mos6522_get_counter_value(MOS6522State *s, MOS6522Timer *ti)
+ {
+     return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - ti->load_time,
+@@ -809,6 +870,10 @@ static void mos6522_reset_hold(Object *obj, ResetType type)
+     s->timers[1].latch = 0xffff;
+     s->t2_fired = s->coherent_timers;   /* not loaded since reset */
+     s->t2_held_since = 0;
++    mos6522_cancel_boot_timer(s);
++    /* Each of the four loops loads T2 twice (warm-up and measurement). */
++    s->t2_boot_calib_left = s->t2_boot_request && s->coherent_timers &&
++                            cpu_translation_watch() ? 8 : 4;
+     s->timers[1].next_irq_time = s->coherent_timers ? INT64_MAX : 0;
+     timer_del(s->timers[1].timer);
+ }
+diff --git a/hw/pci-host/Kconfig b/hw/pci-host/Kconfig
+index 8cbb830..a7fdab2 100644
+--- a/hw/pci-host/Kconfig
++++ b/hw/pci-host/Kconfig
+@@ -112,3 +112,7 @@ config GT64120
+     select PCI
+     select EMPTY_SLOT
+     select I8259
++
++config BANDIT_PCI
++    bool
++    select PCI
+diff --git a/hw/pci-host/meson.build b/hw/pci-host/meson.build
+index 86b754d..9985bf5 100644
+--- a/hw/pci-host/meson.build
++++ b/hw/pci-host/meson.build
+@@ -19,6 +19,7 @@ pci_ss.add(when: 'CONFIG_PPC4XX_PCI', if_true: files('ppc4xx_pci.c'))
+ pci_ss.add(when: 'CONFIG_PPC440_PCIX', if_true: files('ppc440_pcix.c'))
+ pci_ss.add(when: 'CONFIG_RAVEN_PCI', if_true: files('raven.c'))
+ pci_ss.add(when: 'CONFIG_GRACKLE_PCI', if_true: files('grackle.c'))
++pci_ss.add(when: 'CONFIG_BANDIT_PCI', if_true: files('bandit.c'))
+ # NewWorld PowerMac
+ pci_ss.add(when: 'CONFIG_UNIN_PCI', if_true: files('uninorth.c'))
+ # PowerPC E500 boards
+diff --git a/hw/ppc/Kconfig b/hw/ppc/Kconfig
+index 12ad06a..36f158e 100644
+--- a/hw/ppc/Kconfig
++++ b/hw/ppc/Kconfig
+@@ -148,6 +148,22 @@ config MAC_PIPPIN
+     select PIPPIN_TAOS
+     select GRANDCENTRAL
+ 
++config MAC_PMAC7500
++    bool
++    default y
++    depends on PPC
++    imply PCI_DEVICES
++    select ADB
++    select MACIO
++    select CUDA
++    select MAC_DBDMA
++    select ESCC
++    select SCREAMER
++    select MAC_MESH
++    select GRANDCENTRAL
++    select BANDIT_PCI
++    select MAC_CONTROL
++
+ config MAC_NEWWORLD
+     bool
+     default y
+diff --git a/hw/ppc/mac_pmac7500.c b/hw/ppc/mac_pmac7500.c
+index b130ea3..4cd044a 100644
+--- a/hw/ppc/mac_pmac7500.c
++++ b/hw/ppc/mac_pmac7500.c
+@@ -43,6 +43,17 @@ static void pmac7500_cpu_reset(void *opaque)
+     env->nip = 0xFFF00100UL;
+ }
+ 
++static void pmac7500_boot_timer(void *opaque, bool enable)
++{
++    CPUState *cpu = opaque;
++
++    if (enable) {
++        cpu_interrupt(cpu, CPU_INTERRUPT_PPC_BOOT_TIMER);
++    } else {
++        cpu_reset_interrupt(cpu, CPU_INTERRUPT_PPC_BOOT_TIMER);
++    }
++}
++
+ static void pmac7500_init(MachineState *machine)
+ {
+     MemoryRegion *sysmem = get_system_memory();
+@@ -130,6 +141,10 @@ static void pmac7500_init(MachineState *machine)
+     qdev_prop_set_bit(gc_dev, "swim3-stub", true);
+     qdev_prop_set_bit(gc_dev, "treq-on-tip-abort", true);
+     qdev_prop_set_uint32(gc_dev, "t2-boot-cap-us", 200);
++    gc->cuda.mos6522_cuda.parent_obj.t2_boot_request = pmac7500_boot_timer;
++    gc->cuda.mos6522_cuda.parent_obj.t2_boot_opaque = CPU(cpu);
++    cpu->boot_timer_tick = mos6522_t2_boot_tick;
++    cpu->machine_data = &gc->cuda.mos6522_cuda.parent_obj;
+ 
+     {
+         DeviceState *escc = DEVICE(object_resolve_path_component(OBJECT(gc), "escc"));
+diff --git a/hw/ppc/meson.build b/hw/ppc/meson.build
+index ea4efdb..0de9d79 100644
+--- a/hw/ppc/meson.build
++++ b/hw/ppc/meson.build
+@@ -75,6 +75,8 @@ ppc_ss.add(when: 'CONFIG_RS6000_MC', if_true: files('rs6000_mc.c'))
+ ppc_ss.add(when: 'CONFIG_MAC_OLDWORLD', if_true: files('mac_oldworld.c'))
+ # Apple / Bandai Pippin
+ ppc_ss.add(when: 'CONFIG_MAC_PIPPIN', if_true: files('mac_pippin.c'))
++# Power Macintosh 7500/8500/9500 (TNT)
++ppc_ss.add(when: 'CONFIG_MAC_PMAC7500', if_true: files('mac_pmac7500.c'))
+ # NewWorld PowerMac
+ ppc_ss.add(when: 'CONFIG_MAC_NEWWORLD', if_true: files('mac_newworld.c'))
+ # e500
+diff --git a/hw/scsi/Kconfig b/hw/scsi/Kconfig
+index 475bd5c..00b5123 100644
+--- a/hw/scsi/Kconfig
++++ b/hw/scsi/Kconfig
+@@ -38,6 +38,10 @@ config MAC_MESH
+     bool
+     select SCSI
+ 
++config NCR5380
++    bool
++    select SCSI
++
+ config ESP_PCI
+     bool
+     default y if PCI_DEVICES
+diff --git a/hw/scsi/esp.c b/hw/scsi/esp.c
+index 9332714..11d852b 100644
+--- a/hw/scsi/esp.c
++++ b/hw/scsi/esp.c
+@@ -1513,6 +1513,21 @@ static void sysbus_esp_pdma_write(void *opaque, hwaddr addr,
+         esp_pdma_write(s, val >> 8);
+         esp_pdma_write(s, val);
+         break;
++    case 4:
++        if (likely(fifo8_num_free(&s->fifo) >= 4)) {
++            uint8_t b[4] = { val >> 24, val >> 16, val >> 8, val };
++            uint32_t dmalen = esp_get_tc(s);
++            esp_fifo_push_buf(s, b, 4);
++            if (dmalen && s->drq_state) {
++                esp_set_tc(s, dmalen >= 4 ? dmalen - 4 : 0);
++            }
++        } else {
++            esp_pdma_write(s, val >> 24);
++            esp_pdma_write(s, val >> 16);
++            esp_pdma_write(s, val >> 8);
++            esp_pdma_write(s, val);
++        }
++        break;
+     }
+     esp_do_dma(s);
+ }
+@@ -1534,6 +1549,24 @@ static uint64_t sysbus_esp_pdma_read(void *opaque, hwaddr addr,
+         val = esp_pdma_read(s);
+         val = (val << 8) | esp_pdma_read(s);
+         break;
++    case 4:
++        if (likely(fifo8_num_used(&s->fifo) >= 4)) {
++            uint8_t b[4];
++            esp_fifo_pop_buf(s, b, 4);
++            val = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
++                  ((uint32_t)b[2] << 8) | b[3];
++            if (likely(esp_get_phase(s) == STAT_DI &&
++                       s->rregs[ESP_CMD] == (CMD_TI | CMD_DMA) &&
++                       !s->dma_memory_write &&
++                       fifo8_num_used(&s->fifo) >= 4)) {
++                return val;
++            }
++        } else {
++            for (int i = 0; i < 4; i++) {
++                val = (val << 8) | esp_pdma_read(s);
++            }
++        }
++        break;
+     }
+     esp_do_dma(s);
+     return val;
+@@ -1555,7 +1588,51 @@ static const MemoryRegionOps sysbus_esp_pdma_ops = {
+     .valid.min_access_size = 1,
+     .valid.max_access_size = 4,
+     .impl.min_access_size = 1,
+-    .impl.max_access_size = 2,
++    .impl.max_access_size = 4,
++};
++
++
++static uint64_t sysbus_esp_page_read(void *opaque, hwaddr addr,
++                                     unsigned int size)
++{
++    SysBusESPState *sysbus = opaque;
++    if (addr < (ESP_REGS << sysbus->it_shift)) {
++        return sysbus_esp_mem_read(opaque, addr, size);
++    }
++    if (addr >= 0x100 && addr < 0x104) {
++        return sysbus_esp_pdma_read(opaque, addr - 0x100, size);
++    }
++    return 0;
++}
++
++static void sysbus_esp_page_write(void *opaque, hwaddr addr,
++                                  uint64_t val, unsigned int size)
++{
++    SysBusESPState *sysbus = opaque;
++    if (addr < (ESP_REGS << sysbus->it_shift)) {
++        sysbus_esp_mem_write(opaque, addr, val, size);
++    } else if (addr >= 0x100 && addr < 0x104) {
++        sysbus_esp_pdma_write(opaque, addr - 0x100, val, size);
++    }
++}
++
++static bool sysbus_esp_page_accepts(void *opaque, hwaddr addr,
++                                    unsigned size, bool is_write,
++                                    MemTxAttrs attrs)
++{
++    SysBusESPState *sysbus = opaque;
++    if (addr < (ESP_REGS << sysbus->it_shift)) {
++        return esp_mem_accepts(opaque, addr, size, is_write, attrs);
++    }
++    return addr >= 0x100 && addr + size <= 0x104 &&
++           (size == 1 || size == 2 || size == 4);
++}
++
++static const MemoryRegionOps sysbus_esp_page_ops = {
++    .read = sysbus_esp_page_read,
++    .write = sysbus_esp_page_write,
++    .endianness = DEVICE_NATIVE_ENDIAN,
++    .valid.accepts = sysbus_esp_page_accepts,
+ };
+ 
+ static const struct SCSIBusInfo esp_scsi_info = {
+@@ -1605,6 +1682,9 @@ static void sysbus_esp_realize(DeviceState *dev, Error **errp)
+     memory_region_init_io(&sysbus->pdma, OBJECT(sysbus), &sysbus_esp_pdma_ops,
+                           sysbus, "esp-pdma", 4);
+     sysbus_init_mmio(sbd, &sysbus->pdma);
++    memory_region_init_io(&sysbus->page_iomem, OBJECT(sysbus),
++                          &sysbus_esp_page_ops, sysbus, "esp-page", 0x1000);
++    sysbus_init_mmio(sbd, &sysbus->page_iomem);
+ 
+     qdev_init_gpio_in(dev, sysbus_esp_gpio_demux, 2);
+ 
+diff --git a/hw/scsi/meson.build b/hw/scsi/meson.build
+index 7dec0b1..2cc0b86 100644
+--- a/hw/scsi/meson.build
++++ b/hw/scsi/meson.build
+@@ -9,6 +9,7 @@ scsi_ss.add(files(
+   'scsi-generic.c',
+ ))
+ scsi_ss.add(when: 'CONFIG_ESP', if_true: files('esp.c'))
++scsi_ss.add(when: 'CONFIG_NCR5380', if_true: files('ncr5380.c'))
+ scsi_ss.add(when: 'CONFIG_MAC_MESH', if_true: files('mac_mesh.c'))
+ scsi_ss.add(when: 'CONFIG_ESP_PCI', if_true: files('esp-pci.c'))
+ scsi_ss.add(when: 'CONFIG_LSI_SCSI_PCI', if_true: files('lsi53c895a.c'))
+diff --git a/include/hw/audio/asc.h b/include/hw/audio/asc.h
+index f4aefbf..a5b70f5 100644
+--- a/include/hw/audio/asc.h
++++ b/include/hw/audio/asc.h
+@@ -71,6 +71,9 @@ struct ASCState {
+ 
+     /* Time when we were last able to generate samples */
+     int64_t fifo_empty_ns;
++    QEMUTimer *fifo_irq_timer;
++    uint32_t idle_callbacks;
++    bool audio_paused;
+ 
+     qemu_irq irq;
+ 
+diff --git a/include/hw/display/mac_qfb.h b/include/hw/display/mac_qfb.h
+index 8d05bf4..c7a384f 100644
+--- a/include/hw/display/mac_qfb.h
++++ b/include/hw/display/mac_qfb.h
+@@ -43,6 +43,13 @@ typedef struct QfbState {
+     uint8_t gamma_red[256];
+     uint8_t gamma_green[256];
+     uint8_t gamma_blue[256];
++    uint32_t palette_xrgb[256];
++    uint32_t gamma_r5_xrgb[32];
++    uint32_t gamma_g5_xrgb[32];
++    uint32_t gamma_b5_xrgb[32];
++    uint32_t gamma_r8_xrgb[256];
++    uint32_t gamma_g8_xrgb[256];
++    uint32_t gamma_b8_xrgb[256];
+     uint32_t width, height; /* in pixels */
+     uint32_t stride; /* in bytes */
+     uint8_t depth;
+diff --git a/include/hw/m68k/q800.h b/include/hw/m68k/q800.h
+index fa19ebe..bca1a49 100644
+--- a/include/hw/m68k/q800.h
++++ b/include/hw/m68k/q800.h
+@@ -68,6 +68,7 @@ struct Q800MachineState {
+     MemoryRegion ramio;
+     MemoryRegion macio;
+     MemoryRegion macio_alias;
++    MemoryRegion macio_50f;
+     MemoryRegion machine_id;
+     MemoryRegion escc_alias;
+ 
+diff --git a/include/hw/misc/macio/cuda.h b/include/hw/misc/macio/cuda.h
+index 4fab8c3..21e4387 100644
+--- a/include/hw/misc/macio/cuda.h
++++ b/include/hw/misc/macio/cuda.h
+@@ -115,6 +115,7 @@ struct CUDAState {
+     uint8_t data_out[280];
+ 
+     bool adb_reply_cmd;     /* echo ADB command byte in successful ADB replies */
++    bool treq_on_tip_abort;
+     uint8_t pram[256];
+     BlockBackend *pram_blk;
+     bool (*i2c_cmd)(void *opaque, uint8_t dev_addr, bool has_subaddr,
+diff --git a/include/hw/misc/macio/grandcentral.h b/include/hw/misc/macio/grandcentral.h
+index 3a71144..9b6e55b 100644
+--- a/include/hw/misc/macio/grandcentral.h
++++ b/include/hw/misc/macio/grandcentral.h
+@@ -68,6 +68,7 @@ struct GrandCentralState {
+     MemoryRegion mace_mr;
+     MemoryRegion swim3_mr;
+     MemoryRegion enet_rom_mr;
++    MemoryRegion board_id_mr;
+     MemoryRegion nvram_addr_mr;
+     MemoryRegion nvram_data_mr;
+ 
+@@ -88,6 +89,22 @@ struct GrandCentralState {
+     uint16_t nvram_addr_hi;
+     uint8_t nvram_data[GC_NVRAM_SIZE];
+     BlockBackend *nvram_blk;
++
++    /* Opt-in Old World PowerMac properties (false/0 keeps Pippin defaults) */
++    bool nvram_le;
++    uint32_t board_id;
++    bool curio_stub;
++    bool swim3_stub;
++    bool treq_on_tip_abort;
++    uint32_t t2_boot_cap_us;
++
++    uint8_t curio_regs[16];
++    uint8_t curio_fifo[16];
++    int curio_fifo_len;
++    uint8_t curio_stat;
++    uint8_t curio_intr;
++    uint8_t swim3_regs[16];
++    uint8_t swim3_mode;
+     uint64_t frequency;
+     uint32_t cuda_idle_irq_ms;
+ };
+diff --git a/include/hw/misc/mos6522.h b/include/hw/misc/mos6522.h
+index 5a894fe..dafbcb7 100644
+--- a/include/hw/misc/mos6522.h
++++ b/include/hw/misc/mos6522.h
+@@ -169,11 +169,18 @@ struct MOS6522State {
+     uint32_t t2_hold_max_us;
+     bool t2_watch;              /* translation bookkeeping is on */
+     int64_t t2_held_since;      /* T2 due but held since (0: not held) */
++    uint32_t t2_boot_cap_us;    /* opt-in cap for 1ms ROM T2 calibration */
++    uint8_t t2_boot_calib_left;
++    uint32_t t2_boot_steps;
++    void (*t2_boot_request)(void *opaque, bool enable);
++    void *t2_boot_opaque;
+ };
+ 
+ #define TYPE_MOS6522 "mos6522"
+ OBJECT_DECLARE_TYPE(MOS6522State, MOS6522DeviceClass, MOS6522)
+ 
++void mos6522_t2_boot_tick(void *opaque);
++
+ struct MOS6522DeviceClass {
+     SysBusDeviceClass parent_class;
+ 
+diff --git a/include/hw/scsi/esp.h b/include/hw/scsi/esp.h
+index 8887ba8..97af48c 100644
+--- a/include/hw/scsi/esp.h
++++ b/include/hw/scsi/esp.h
+@@ -81,6 +81,7 @@ struct SysBusESPState {
+ 
+     MemoryRegion iomem;
+     MemoryRegion pdma;
++    MemoryRegion page_iomem;
+     uint32_t it_shift;
+     ESPState esp;
+ };
+diff --git a/target/m68k/cpu.c b/target/m68k/cpu.c
+index 9d504ca..3f8334d 100644
+--- a/target/m68k/cpu.c
++++ b/target/m68k/cpu.c
+@@ -28,6 +28,7 @@
+ #endif
+ 
+ #include "cpu.h"
++#include "exec/tb-slot.h"
+ #include "hw/core/qdev-properties.h"
+ 
+ static void m68k_cpu_set_pc(CPUState *cs, vaddr value)
+@@ -111,6 +112,12 @@ static void m68k_cpu_reset_hold(Object *obj, ResetType type)
+ 
+     memset(env, 0, offsetof(CPUM68KState, end_reset_fields));
+     M68K_CPU(obj)->reset_insns = 0;
++#ifdef CONFIG_TCG
++    for (i = 0; i < M68K_RB_RAS_N; i++) {
++        env->rb_ras[i] = &tcg_tb_slot_none;
++    }
++    env->rb_ras_top = 0;
++#endif
+ #ifdef CONFIG_USER_ONLY
+     cpu_m68k_set_sr(env, 0);
+ #else
+@@ -637,6 +644,10 @@ static const TCGCPUOps m68k_tcg_ops = {
+ #if !defined(CONFIG_USER_ONLY)
+ static const Property m68k_cpu_properties[] = {
+     DEFINE_PROP_BOOL("restart-resets", M68kCPU, restart_resets, false),
++    DEFINE_PROP_BOOL("fast-branch", M68kCPU, fast_branch, false),
++    DEFINE_PROP_UINT32("x-fast-branch-mask", M68kCPU, fast_branch_mask,
++                       M68K_FAST_BRANCH_ALL),
++    DEFINE_PROP_BOOL("addr-24bit", M68kCPU, addr_24bit, false),
+ };
+ #endif
+ 
+diff --git a/target/m68k/cpu.h b/target/m68k/cpu.h
+index 44480a4..1d4b21e 100644
+--- a/target/m68k/cpu.h
++++ b/target/m68k/cpu.h
+@@ -155,6 +155,8 @@ typedef struct CPUArchState {
+ 
+     /* Fields from here on are preserved across CPU reset. */
+     uint64_t features;
++    void *rb_ras[16];
++    uint32_t rb_ras_top;
+ } CPUM68KState;
+ 
+ /*
+@@ -175,9 +177,18 @@ struct ArchCPU {
+      * as the machine's restart.  Off: RESET does nothing (QEMU's behaviour).
+      */
+     bool restart_resets;
++    bool fast_branch;
++    uint32_t fast_branch_mask;
++    bool addr_24bit;
+     uint32_t reset_insns;
+ };
+ 
++#define M68K_FAST_BRANCH_XPAGE 0x1
++#define M68K_FAST_BRANCH_RAS   0x2
++#define M68K_FAST_BRANCH_SITE  0x4
++#define M68K_FAST_BRANCH_ALL   0x7
++#define M68K_RB_RAS_N          16
++
+ /*
+  * M68kCPUClass:
+  * @parent_realize: The parent class' realize handler.
+diff --git a/target/m68k/fpu_helper.c b/target/m68k/fpu_helper.c
+index f49f841..3b94c78 100644
+--- a/target/m68k/fpu_helper.c
++++ b/target/m68k/fpu_helper.c
+@@ -22,8 +22,72 @@
+ #include "cpu.h"
+ #include "exec/helper-proto.h"
+ #include "accel/tcg/cpu-ldst.h"
++#include <math.h>
+ #include "softfloat.h"
+ 
++static inline bool fx80_is_normal_finite(floatx80 v)
++{
++    uint16_t exp = v.high & 0x7fff;
++    return exp >= 1 && exp <= 0x7ffe && (v.low & (1ULL << 63)) != 0;
++}
++
++static inline bool fx80_is_zero_val(floatx80 v)
++{
++    return (v.high & 0x7fff) == 0 && v.low == 0;
++}
++
++static inline bool fx80_to_f64_normal(floatx80 v, double *out)
++{
++    uint32_t exp = v.high & 0x7fff;
++    if (likely(exp >= 0x3c01 && exp <= 0x43fe &&
++               (v.low & (1ULL << 63)) != 0 &&
++               (v.low & 0x7ffULL) == 0)) {
++        uint64_t bits = ((uint64_t)(v.high & 0x8000) << 48) |
++                        ((uint64_t)(exp - 0x3c00) << 52) |
++                        ((v.low >> 11) & 0xfffffffffffffULL);
++        memcpy(out, &bits, sizeof(bits));
++        return true;
++    }
++    return false;
++}
++
++static inline bool fx80_to_f64_exact(floatx80 v, double *out)
++{
++    if (unlikely(fx80_is_zero_val(v))) {
++        uint64_t bits = (uint64_t)(v.high & 0x8000) << 48;
++        memcpy(out, &bits, sizeof(bits));
++        return true;
++    }
++    return fx80_to_f64_normal(v, out);
++}
++
++static inline bool f64_try_normal_to_fx80(double d, floatx80 *out)
++{
++    uint64_t bits;
++    uint32_t exp11;
++    memcpy(&bits, &d, sizeof(bits));
++    exp11 = (bits >> 52) & 0x7ff;
++    if (likely(exp11 >= 2 && exp11 <= 2045)) {
++        *out = make_floatx80(((bits >> 48) & 0x8000) | (uint16_t)(exp11 + 0x3c00),
++                             (1ULL << 63) | ((bits & 0xfffffffffffffULL) << 11));
++        return true;
++    }
++    return false;
++}
++
++static inline bool fpu_fast_d_ready(CPUM68KState *env, bool need_prec_d)
++{
++    if (unlikely((env->fpcr & FPCR_RND_MASK) != FPCR_RND_N)) {
++        return false;
++    }
++    if (need_prec_d && unlikely((env->fpcr & FPCR_PREC_MASK) != FPCR_PREC_D)) {
++        return false;
++    }
++    return likely((get_float_exception_flags(&env->fp_status) &
++                   float_flag_inexact) != 0);
++}
++
++
+ /*
+  * Undefined offsets may be different on various FPU.
+  * On 68040 they return 0.0 (floatx80_zero)
+@@ -76,11 +140,27 @@ void HELPER(extf32)(CPUM68KState *env, FPReg *res, float32 val)
+ 
+ void HELPER(extf64)(CPUM68KState *env, FPReg *res, float64 val)
+ {
++    uint32_t exp11 = (val >> 52) & 0x7ff;
++    if (likely(exp11 >= 1 && exp11 <= 2046)) {
++        res->d = make_floatx80(((val >> 48) & 0x8000) | (uint16_t)(exp11 + 0x3c00),
++                                (1ULL << 63) | ((val & 0xfffffffffffffULL) << 11));
++        return;
++    }
++    if (likely((val & 0x7fffffffffffffffULL) == 0)) {
++        res->d = make_floatx80((val >> 48) & 0x8000, 0);
++        return;
++    }
+     res->d = float64_to_floatx80(val, &env->fp_status);
+ }
+ 
+ float64 HELPER(redf64)(CPUM68KState *env, FPReg *val)
+ {
++    double d;
++    if (likely(fx80_to_f64_exact(val->d, &d))) {
++        uint64_t bits;
++        memcpy(&bits, &d, sizeof(bits));
++        return bits;
++    }
+     return floatx80_to_float64(val->d, &env->fp_status);
+ }
+ 
+@@ -261,6 +341,12 @@ void HELPER(fdround)(CPUM68KState *env, FPReg *res, FPReg *val)
+ 
+ void HELPER(fsqrt)(CPUM68KState *env, FPReg *res, FPReg *val)
+ {
++    double d;
++    if (fpu_fast_d_ready(env, true) && fx80_to_f64_normal(val->d, &d) && d > 0.0) {
++        if (f64_try_normal_to_fx80(sqrt(d), &res->d)) {
++            return;
++        }
++    }
+     res->d = floatx80_sqrt(val->d, &env->fp_status);
+ }
+ 
+@@ -273,6 +359,12 @@ void HELPER(fssqrt)(CPUM68KState *env, FPReg *res, FPReg *val)
+ 
+ void HELPER(fdsqrt)(CPUM68KState *env, FPReg *res, FPReg *val)
+ {
++    double d;
++    if (fpu_fast_d_ready(env, false) && fx80_to_f64_normal(val->d, &d) && d > 0.0) {
++        if (f64_try_normal_to_fx80(sqrt(d), &res->d)) {
++            return;
++        }
++    }
+     PREC_BEGIN(floatx80_precision_d);
+     res->d = floatx80_sqrt(val->d, &env->fp_status);
+     PREC_END();
+@@ -318,6 +410,12 @@ void HELPER(fdneg)(CPUM68KState *env, FPReg *res, FPReg *val)
+ 
+ void HELPER(fadd)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ {
++    double a, b;
++    if (fpu_fast_d_ready(env, true) &&
++        fx80_to_f64_normal(val0->d, &a) && fx80_to_f64_normal(val1->d, &b) &&
++        f64_try_normal_to_fx80(a + b, &res->d)) {
++        return;
++    }
+     res->d = floatx80_add(val0->d, val1->d, &env->fp_status);
+ }
+ 
+@@ -330,6 +428,12 @@ void HELPER(fsadd)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ 
+ void HELPER(fdadd)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ {
++    double a, b;
++    if (fpu_fast_d_ready(env, false) &&
++        fx80_to_f64_normal(val0->d, &a) && fx80_to_f64_normal(val1->d, &b) &&
++        f64_try_normal_to_fx80(a + b, &res->d)) {
++        return;
++    }
+     PREC_BEGIN(floatx80_precision_d);
+     res->d = floatx80_add(val0->d, val1->d, &env->fp_status);
+     PREC_END();
+@@ -337,6 +441,12 @@ void HELPER(fdadd)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ 
+ void HELPER(fsub)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ {
++    double a, b;
++    if (fpu_fast_d_ready(env, true) &&
++        fx80_to_f64_normal(val0->d, &a) && fx80_to_f64_normal(val1->d, &b) &&
++        f64_try_normal_to_fx80(b - a, &res->d)) {
++        return;
++    }
+     res->d = floatx80_sub(val1->d, val0->d, &env->fp_status);
+ }
+ 
+@@ -349,6 +459,12 @@ void HELPER(fssub)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ 
+ void HELPER(fdsub)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ {
++    double a, b;
++    if (fpu_fast_d_ready(env, false) &&
++        fx80_to_f64_normal(val0->d, &a) && fx80_to_f64_normal(val1->d, &b) &&
++        f64_try_normal_to_fx80(b - a, &res->d)) {
++        return;
++    }
+     PREC_BEGIN(floatx80_precision_d);
+     res->d = floatx80_sub(val1->d, val0->d, &env->fp_status);
+     PREC_END();
+@@ -356,6 +472,12 @@ void HELPER(fdsub)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ 
+ void HELPER(fmul)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ {
++    double a, b;
++    if (fpu_fast_d_ready(env, true) &&
++        fx80_to_f64_normal(val0->d, &a) && fx80_to_f64_normal(val1->d, &b) &&
++        f64_try_normal_to_fx80(a * b, &res->d)) {
++        return;
++    }
+     res->d = floatx80_mul(val0->d, val1->d, &env->fp_status);
+ }
+ 
+@@ -368,6 +490,12 @@ void HELPER(fsmul)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ 
+ void HELPER(fdmul)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ {
++    double a, b;
++    if (fpu_fast_d_ready(env, false) &&
++        fx80_to_f64_normal(val0->d, &a) && fx80_to_f64_normal(val1->d, &b) &&
++        f64_try_normal_to_fx80(a * b, &res->d)) {
++        return;
++    }
+     PREC_BEGIN(floatx80_precision_d);
+     res->d = floatx80_mul(val0->d, val1->d, &env->fp_status);
+     PREC_END();
+@@ -389,6 +517,12 @@ void HELPER(fsglmul)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ 
+ void HELPER(fdiv)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ {
++    double a, b;
++    if (fpu_fast_d_ready(env, true) &&
++        fx80_to_f64_normal(val0->d, &a) && fx80_to_f64_normal(val1->d, &b) &&
++        f64_try_normal_to_fx80(b / a, &res->d)) {
++        return;
++    }
+     res->d = floatx80_div(val1->d, val0->d, &env->fp_status);
+ }
+ 
+@@ -401,6 +535,12 @@ void HELPER(fsdiv)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ 
+ void HELPER(fddiv)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
+ {
++    double a, b;
++    if (fpu_fast_d_ready(env, false) &&
++        fx80_to_f64_normal(val0->d, &a) && fx80_to_f64_normal(val1->d, &b) &&
++        f64_try_normal_to_fx80(b / a, &res->d)) {
++        return;
++    }
+     PREC_BEGIN(floatx80_precision_d);
+     res->d = floatx80_div(val1->d, val0->d, &env->fp_status);
+     PREC_END();
+@@ -438,14 +578,47 @@ static int float_comp_to_cc(FloatRelation float_compare)
+ 
+ void HELPER(fcmp)(CPUM68KState *env, FPReg *val0, FPReg *val1)
+ {
+-    FloatRelation float_compare;
++    floatx80 a = val1->d, b = val0->d;
++    bool za = fx80_is_zero_val(a), zb = fx80_is_zero_val(b);
++    bool na = fx80_is_normal_finite(a), nb = fx80_is_normal_finite(b);
++
++    if (likely((na || za) && (nb || zb))) {
++        uint32_t cc = 0;
++        if (za && zb) {
++            cc = FPSR_CC_Z;
++        } else {
++            bool sa = !za && (a.high & 0x8000);
++            bool sb = !zb && (b.high & 0x8000);
++            uint16_t ea = a.high & 0x7fff, eb = b.high & 0x7fff;
++            if (sa != sb) {
++                cc = sa ? FPSR_CC_N : 0;
++            } else if (ea == eb && a.low == b.low) {
++                cc = FPSR_CC_Z;
++            } else {
++                bool lt_mag = (ea < eb) || (ea == eb && a.low < b.low);
++                cc = (sa ? !lt_mag : lt_mag) ? FPSR_CC_N : 0;
++            }
++        }
++        env->fpsr = (env->fpsr & ~FPSR_CC_MASK) | cc;
++        return;
++    }
+ 
+-    float_compare = floatx80_compare(val1->d, val0->d, &env->fp_status);
++    FloatRelation float_compare = floatx80_compare(a, b, &env->fp_status);
+     env->fpsr = (env->fpsr & ~FPSR_CC_MASK) | float_comp_to_cc(float_compare);
+ }
+ 
+ void HELPER(ftst)(CPUM68KState *env, FPReg *val)
+ {
++    floatx80 v = val->d;
++    if (likely(fx80_is_normal_finite(v))) {
++        env->fpsr = (env->fpsr & ~FPSR_CC_MASK) | ((v.high & 0x8000) ? FPSR_CC_N : 0);
++        return;
++    }
++    if (likely(fx80_is_zero_val(v))) {
++        env->fpsr = (env->fpsr & ~FPSR_CC_MASK) | FPSR_CC_Z |
++                    ((v.high & 0x8000) ? FPSR_CC_N : 0);
++        return;
++    }
+     uint32_t cc = 0;
+ 
+     if (floatx80_is_neg(val->d)) {
+diff --git a/target/m68k/helper.c b/target/m68k/helper.c
+index 0c55ef4..25759bf 100644
+--- a/target/m68k/helper.c
++++ b/target/m68k/helper.c
+@@ -918,7 +918,8 @@ hwaddr m68k_cpu_get_phys_page_debug(CPUState *cs, vaddr addr)
+ 
+     if ((env->mmu.tcr & M68K_TCR_ENABLED) == 0) {
+         /* MMU disabled */
+-        return addr;
++        return M68K_CPU(cs)->addr_24bit
++               ? (addr & 0x00ffffffu) : addr;
+     }
+ 
+     access_type = ACCESS_DATA | ACCESS_DEBUG;
+@@ -967,8 +968,10 @@ bool m68k_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
+ 
+     if ((env->mmu.tcr & M68K_TCR_ENABLED) == 0) {
+         /* MMU disabled */
++        hwaddr phys = M68K_CPU(cs)->addr_24bit
++                      ? (address & 0x00ffffffu) : address;
+         tlb_set_page(cs, address & TARGET_PAGE_MASK,
+-                     address & TARGET_PAGE_MASK,
++                     phys & TARGET_PAGE_MASK,
+                      PAGE_READ | PAGE_WRITE | PAGE_EXEC,
+                      mmu_idx, TARGET_PAGE_SIZE);
+         return true;
+diff --git a/target/m68k/helper.h b/target/m68k/helper.h
+index 0bda8f8..3a9e505 100644
+--- a/target/m68k/helper.h
++++ b/target/m68k/helper.h
+@@ -19,46 +19,46 @@ DEF_HELPER_4(cas2l_parallel, void, env, i32, i32, i32)
+ #define dh_ctype_fp FPReg *
+ #define dh_typecode_fp dh_typecode_ptr
+ 
+-DEF_HELPER_3(exts32, void, env, fp, s32)
+-DEF_HELPER_3(extf32, void, env, fp, f32)
+-DEF_HELPER_3(extf64, void, env, fp, f64)
+-DEF_HELPER_2(redf32, f32, env, fp)
+-DEF_HELPER_2(redf64, f64, env, fp)
+-DEF_HELPER_2(reds32, s32, env, fp)
++DEF_HELPER_FLAGS_3(exts32, TCG_CALL_NO_RWG, void, env, fp, s32)
++DEF_HELPER_FLAGS_3(extf32, TCG_CALL_NO_RWG, void, env, fp, f32)
++DEF_HELPER_FLAGS_3(extf64, TCG_CALL_NO_RWG, void, env, fp, f64)
++DEF_HELPER_FLAGS_2(redf32, TCG_CALL_NO_RWG, f32, env, fp)
++DEF_HELPER_FLAGS_2(redf64, TCG_CALL_NO_RWG, f64, env, fp)
++DEF_HELPER_FLAGS_2(reds32, TCG_CALL_NO_RWG, s32, env, fp)
+ 
+-DEF_HELPER_3(fsround, void, env, fp, fp)
+-DEF_HELPER_3(fdround, void, env, fp, fp)
+-DEF_HELPER_3(firound, void, env, fp, fp)
+-DEF_HELPER_3(fitrunc, void, env, fp, fp)
+-DEF_HELPER_3(fsqrt, void, env, fp, fp)
+-DEF_HELPER_3(fssqrt, void, env, fp, fp)
+-DEF_HELPER_3(fdsqrt, void, env, fp, fp)
+-DEF_HELPER_3(fabs, void, env, fp, fp)
+-DEF_HELPER_3(fsabs, void, env, fp, fp)
+-DEF_HELPER_3(fdabs, void, env, fp, fp)
+-DEF_HELPER_3(fneg, void, env, fp, fp)
+-DEF_HELPER_3(fsneg, void, env, fp, fp)
+-DEF_HELPER_3(fdneg, void, env, fp, fp)
+-DEF_HELPER_4(fadd, void, env, fp, fp, fp)
+-DEF_HELPER_4(fsadd, void, env, fp, fp, fp)
+-DEF_HELPER_4(fdadd, void, env, fp, fp, fp)
+-DEF_HELPER_4(fsub, void, env, fp, fp, fp)
+-DEF_HELPER_4(fssub, void, env, fp, fp, fp)
+-DEF_HELPER_4(fdsub, void, env, fp, fp, fp)
+-DEF_HELPER_4(fmul, void, env, fp, fp, fp)
+-DEF_HELPER_4(fsmul, void, env, fp, fp, fp)
+-DEF_HELPER_4(fdmul, void, env, fp, fp, fp)
+-DEF_HELPER_4(fsglmul, void, env, fp, fp, fp)
+-DEF_HELPER_4(fdiv, void, env, fp, fp, fp)
+-DEF_HELPER_4(fsdiv, void, env, fp, fp, fp)
+-DEF_HELPER_4(fddiv, void, env, fp, fp, fp)
+-DEF_HELPER_4(fsgldiv, void, env, fp, fp, fp)
++DEF_HELPER_FLAGS_3(fsround, TCG_CALL_NO_RWG, void, env, fp, fp)
++DEF_HELPER_FLAGS_3(fdround, TCG_CALL_NO_RWG, void, env, fp, fp)
++DEF_HELPER_FLAGS_3(firound, TCG_CALL_NO_RWG, void, env, fp, fp)
++DEF_HELPER_FLAGS_3(fitrunc, TCG_CALL_NO_RWG, void, env, fp, fp)
++DEF_HELPER_FLAGS_3(fsqrt, TCG_CALL_NO_RWG, void, env, fp, fp)
++DEF_HELPER_FLAGS_3(fssqrt, TCG_CALL_NO_RWG, void, env, fp, fp)
++DEF_HELPER_FLAGS_3(fdsqrt, TCG_CALL_NO_RWG, void, env, fp, fp)
++DEF_HELPER_FLAGS_3(fabs, TCG_CALL_NO_RWG, void, env, fp, fp)
++DEF_HELPER_FLAGS_3(fsabs, TCG_CALL_NO_RWG, void, env, fp, fp)
++DEF_HELPER_FLAGS_3(fdabs, TCG_CALL_NO_RWG, void, env, fp, fp)
++DEF_HELPER_FLAGS_3(fneg, TCG_CALL_NO_RWG, void, env, fp, fp)
++DEF_HELPER_FLAGS_3(fsneg, TCG_CALL_NO_RWG, void, env, fp, fp)
++DEF_HELPER_FLAGS_3(fdneg, TCG_CALL_NO_RWG, void, env, fp, fp)
++DEF_HELPER_FLAGS_4(fadd, TCG_CALL_NO_RWG, void, env, fp, fp, fp)
++DEF_HELPER_FLAGS_4(fsadd, TCG_CALL_NO_RWG, void, env, fp, fp, fp)
++DEF_HELPER_FLAGS_4(fdadd, TCG_CALL_NO_RWG, void, env, fp, fp, fp)
++DEF_HELPER_FLAGS_4(fsub, TCG_CALL_NO_RWG, void, env, fp, fp, fp)
++DEF_HELPER_FLAGS_4(fssub, TCG_CALL_NO_RWG, void, env, fp, fp, fp)
++DEF_HELPER_FLAGS_4(fdsub, TCG_CALL_NO_RWG, void, env, fp, fp, fp)
++DEF_HELPER_FLAGS_4(fmul, TCG_CALL_NO_RWG, void, env, fp, fp, fp)
++DEF_HELPER_FLAGS_4(fsmul, TCG_CALL_NO_RWG, void, env, fp, fp, fp)
++DEF_HELPER_FLAGS_4(fdmul, TCG_CALL_NO_RWG, void, env, fp, fp, fp)
++DEF_HELPER_FLAGS_4(fsglmul, TCG_CALL_NO_RWG, void, env, fp, fp, fp)
++DEF_HELPER_FLAGS_4(fdiv, TCG_CALL_NO_RWG, void, env, fp, fp, fp)
++DEF_HELPER_FLAGS_4(fsdiv, TCG_CALL_NO_RWG, void, env, fp, fp, fp)
++DEF_HELPER_FLAGS_4(fddiv, TCG_CALL_NO_RWG, void, env, fp, fp, fp)
++DEF_HELPER_FLAGS_4(fsgldiv, TCG_CALL_NO_RWG, void, env, fp, fp, fp)
+ DEF_HELPER_FLAGS_3(fcmp, TCG_CALL_NO_RWG, void, env, fp, fp)
+-DEF_HELPER_2(set_fpsr, void, env, i32)
+-DEF_HELPER_1(get_fpsr, i32, env)
++DEF_HELPER_FLAGS_2(set_fpsr, TCG_CALL_NO_RWG, void, env, i32)
++DEF_HELPER_FLAGS_1(get_fpsr, TCG_CALL_NO_RWG, i32, env)
+ DEF_HELPER_FLAGS_2(set_fpcr, TCG_CALL_NO_RWG, void, env, i32)
+ DEF_HELPER_FLAGS_2(ftst, TCG_CALL_NO_RWG, void, env, fp)
+-DEF_HELPER_3(fconst, void, env, fp, i32)
++DEF_HELPER_FLAGS_3(fconst, TCG_CALL_NO_RWG, void, env, fp, i32)
+ DEF_HELPER_3(fmovemx_st_predec, i32, env, i32, i32)
+ DEF_HELPER_3(fmovemx_st_postinc, i32, env, i32, i32)
+ DEF_HELPER_3(fmovemx_ld_postinc, i32, env, i32, i32)
+@@ -112,6 +112,8 @@ DEF_HELPER_2(flush_flags, void, env, i32)
+ DEF_HELPER_2(set_ccr, void, env, i32)
+ DEF_HELPER_FLAGS_1(get_ccr, TCG_CALL_NO_WG_SE, i32, env)
+ DEF_HELPER_2(raise_exception, noreturn, env, i32)
++DEF_HELPER_2(m68k_linea_fast, cptr, env, i32)
++DEF_HELPER_2(m68k_rte_fast, cptr, env, i32)
+ 
+ DEF_HELPER_FLAGS_3(bfffo_reg, TCG_CALL_NO_RWG_SE, i32, i32, i32, i32)
+ 
+diff --git a/target/m68k/op_helper.c b/target/m68k/op_helper.c
+index 8148a88..4a20a09 100644
+--- a/target/m68k/op_helper.c
++++ b/target/m68k/op_helper.c
+@@ -557,6 +557,47 @@ void HELPER(raise_exception)(CPUM68KState *env, uint32_t tt)
+     raise_exception(env, tt);
+ }
+ 
++
++const void *HELPER(m68k_linea_fast)(CPUM68KState *env, uint32_t pc_next)
++{
++    uintptr_t ra = GETPC();
++    uint32_t oldsr = env->sr | cpu_m68k_get_ccr(env);
++    uint32_t sp = env->aregs[7];
++    if (!m68k_feature(env, M68K_FEATURE_UNALIGNED_DATA)) {
++        sp &= ~1u;
++    }
++    uint32_t new_sp = sp - 8;
++    uint32_t new_pc = cpu_ldl_be_mmuidx_ra(env, env->vbr + (EXCP_LINEA << 2),
++                                           MMU_KERNEL_IDX, ra);
++    uint64_t frame = ((uint64_t)oldsr << 48) |
++                     ((uint64_t)pc_next << 16) |
++                     (uint64_t)(EXCP_LINEA << 2);
++    cpu_stq_be_mmuidx_ra(env, new_sp, frame, MMU_KERNEL_IDX, ra);
++    env->aregs[7] = new_sp;
++    env->sr &= ~SR_T;
++    env->pc = new_pc;
++    return helper_lookup_tb_ptr(env);
++}
++
++const void *HELPER(m68k_rte_fast)(CPUM68KState *env, uint32_t pc_next)
++{
++    uintptr_t ra = GETPC();
++    uint64_t frame = cpu_ldq_be_mmuidx_ra(env, env->aregs[7],
++                                          MMU_KERNEL_IDX, ra);
++    uint16_t fmt = frame & 0xffff;
++    uint16_t new_sr = (frame >> 48) & 0xffff;
++
++    if (likely((fmt & 0xf000) == 0 &&
++               ((new_sr ^ env->sr) & (SR_S | SR_M | SR_T | SR_I)) == 0)) {
++        env->aregs[7] += 8;
++        cpu_m68k_set_ccr(env, new_sr);
++        env->pc = (uint32_t)(frame >> 16);
++        return helper_lookup_tb_ptr(env);
++    }
++    env->pc = pc_next;
++    raise_exception(env, EXCP_RTE);
++}
++
+ G_NORETURN static void
+ raise_exception_format2(CPUM68KState *env, int tt, int ilen, uintptr_t raddr)
+ {
+diff --git a/target/m68k/translate.c b/target/m68k/translate.c
+index abc1c79..459b3e8 100644
+--- a/target/m68k/translate.c
++++ b/target/m68k/translate.c
+@@ -21,6 +21,7 @@
+ #include "qemu/osdep.h"
+ #include "cpu.h"
+ #include "exec/translation-block.h"
++#include "exec/tb-slot.h"
+ #include "exec/target_page.h"
+ #include "tcg/tcg-op.h"
+ #include "qemu/log.h"
+@@ -110,6 +111,7 @@ typedef struct DisasContext {
+     int writeback_mask;
+     TCGv writeback[8];
+     bool ss_active;
++    uint32_t fast_branch;
+ } DisasContext;
+ 
+ static TCGv get_areg(DisasContext *s, unsigned regno)
+@@ -577,10 +579,14 @@ static void gen_flush_flags(DisasContext *s)
+         tcg_gen_movi_i32(QREG_CC_V, 0);
+         break;
+ 
+-    case CC_OP_DYNAMIC:
++    case CC_OP_DYNAMIC: {
++        TCGLabel *done = gen_new_label();
++        tcg_gen_brcondi_i32(TCG_COND_EQ, QREG_CC_OP, CC_OP_FLAGS, done);
+         gen_helper_flush_flags(tcg_env, QREG_CC_OP);
++        gen_set_label(done);
+         s->cc_op_synced = 1;
+         break;
++    }
+ 
+     default:
+         gen_helper_flush_flags(tcg_env, tcg_constant_i32(s->cc_op));
+@@ -1357,6 +1363,147 @@ static void gen_exit_tb(DisasContext *s)
+     s->base.is_jmp = DISAS_EXIT;
+ }
+ 
++static void gen_slot_gen_ok(TCGv_ptr slot, TCGLabel *stale)
++{
++    TCGv_i32 g = tcg_temp_new_i32();
++    TCGv_i32 cur = tcg_temp_new_i32();
++
++    tcg_gen_ld_i32(g, slot, offsetof(TBSlot, gen));
++    tcg_gen_ld_i32(cur, tcg_constant_ptr(&tcg_tb_gen), 0);
++    tcg_gen_brcond_i32(TCG_COND_NE, g, cur, stale);
++}
++
++static bool gen_goto_slot(DisasContext *s, target_ulong dest)
++{
++    TBSlot *slot;
++    TCGv_ptr sp, code;
++    TCGLabel *stale;
++
++    if (!(s->fast_branch & M68K_FAST_BRANCH_XPAGE) ||
++        !(slot = tcg_tb_slot_new(dest, s->base.tb->flags))) {
++        return false;
++    }
++    sp = tcg_constant_ptr(slot);
++    code = tcg_temp_new_ptr();
++    stale = gen_new_label();
++    gen_slot_gen_ok(sp, stale);
++    tcg_gen_ld_ptr(code, sp, offsetof(TBSlot, code));
++    tcg_gen_goto_code_ptr(code);
++    gen_set_label(stale);
++    tcg_gen_movi_i32(QREG_PC, dest);
++    tcg_gen_lookup_slot_and_goto_ptr(sp);
++    return true;
++}
++
++static void gen_ras_push(DisasContext *s, target_ulong ret)
++{
++    TBSlot *slot;
++    TCGv_i32 top;
++    TCGv_ptr p;
++
++    if (!(s->fast_branch & M68K_FAST_BRANCH_RAS) ||
++        !(slot = tcg_tb_slot_new(ret, s->base.tb->flags))) {
++        return;
++    }
++    top = tcg_temp_new_i32();
++    p = tcg_temp_new_ptr();
++    tcg_gen_ld_i32(top, tcg_env, offsetof(CPUM68KState, rb_ras_top));
++    tcg_gen_addi_i32(top, top, 1);
++    tcg_gen_andi_i32(top, top, M68K_RB_RAS_N - 1);
++    tcg_gen_st_i32(top, tcg_env, offsetof(CPUM68KState, rb_ras_top));
++    tcg_gen_muli_i32(top, top, sizeof(void *));
++    tcg_gen_ext_i32_ptr(p, top);
++    tcg_gen_add_ptr(p, p, tcg_env);
++    tcg_gen_st_ptr(tcg_constant_ptr(slot), p, offsetof(CPUM68KState, rb_ras));
++}
++
++static void gen_ras_pop_goto(DisasContext *s)
++{
++    TCGv_i32 top, t, sflags;
++    TCGv_i64 spc, pc64;
++    TCGv_ptr p, slot, code;
++    TCGLabel *miss, *stale;
++
++    if (!(s->fast_branch & M68K_FAST_BRANCH_RAS)) {
++        return;
++    }
++    miss = gen_new_label();
++    stale = gen_new_label();
++    top = tcg_temp_new_i32();
++    t = tcg_temp_new_i32();
++    p = tcg_temp_new_ptr();
++    slot = tcg_temp_new_ptr();
++    tcg_gen_ld_i32(top, tcg_env, offsetof(CPUM68KState, rb_ras_top));
++    tcg_gen_subi_i32(t, top, 1);
++    tcg_gen_andi_i32(t, t, M68K_RB_RAS_N - 1);
++    tcg_gen_st_i32(t, tcg_env, offsetof(CPUM68KState, rb_ras_top));
++    tcg_gen_muli_i32(top, top, sizeof(void *));
++    tcg_gen_ext_i32_ptr(p, top);
++    tcg_gen_add_ptr(p, p, tcg_env);
++    tcg_gen_ld_ptr(slot, p, offsetof(CPUM68KState, rb_ras));
++    spc = tcg_temp_new_i64();
++    pc64 = tcg_temp_new_i64();
++    tcg_gen_ld_i64(spc, slot, offsetof(TBSlot, pc));
++    tcg_gen_extu_i32_i64(pc64, QREG_PC);
++    tcg_gen_brcond_i64(TCG_COND_NE, spc, pc64, miss);
++    sflags = tcg_temp_new_i32();
++    tcg_gen_ld_i32(sflags, slot, offsetof(TBSlot, flags));
++    tcg_gen_brcondi_i32(TCG_COND_NE, sflags, s->base.tb->flags, miss);
++    gen_slot_gen_ok(slot, stale);
++    code = tcg_temp_new_ptr();
++    tcg_gen_ld_ptr(code, slot, offsetof(TBSlot, code));
++    tcg_gen_goto_code_ptr(code);
++    gen_set_label(stale);
++    tcg_gen_lookup_slot_and_goto_ptr(slot);
++    gen_set_label(miss);
++}
++
++static bool gen_site_slot_goto(DisasContext *s)
++{
++    TBSlot *slot;
++    TCGv_ptr sp, code;
++    TCGv_i64 spc, pc64;
++    TCGLabel *fill;
++
++    if (!(s->fast_branch & M68K_FAST_BRANCH_SITE) ||
++        !(slot = tcg_tb_slot_new(UINT64_MAX, s->base.tb->flags))) {
++        return false;
++    }
++    sp = tcg_constant_ptr(slot);
++    fill = gen_new_label();
++    spc = tcg_temp_new_i64();
++    pc64 = tcg_temp_new_i64();
++    tcg_gen_ld_i64(spc, sp, offsetof(TBSlot, pc));
++    tcg_gen_extu_i32_i64(pc64, QREG_PC);
++    tcg_gen_brcond_i64(TCG_COND_NE, spc, pc64, fill);
++    gen_slot_gen_ok(sp, fill);
++    code = tcg_temp_new_ptr();
++    tcg_gen_ld_ptr(code, sp, offsetof(TBSlot, code));
++    tcg_gen_goto_code_ptr(code);
++    gen_set_label(fill);
++    tcg_gen_extu_i32_i64(pc64, QREG_PC);
++    tcg_gen_lookup_slot_pc_and_goto_ptr(sp, pc64);
++    return true;
++}
++
++static void gen_jmp_cached(DisasContext *s, TCGv dest, bool try_ras)
++{
++    if (!s->ss_active &&
++        (s->fast_branch & (M68K_FAST_BRANCH_RAS | M68K_FAST_BRANCH_SITE))) {
++        update_cc_op(s);
++        tcg_gen_mov_i32(QREG_PC, dest);
++        if (try_ras) {
++            gen_ras_pop_goto(s);
++        }
++        if (!gen_site_slot_goto(s)) {
++            tcg_gen_lookup_and_goto_ptr();
++        }
++        s->base.is_jmp = DISAS_NORETURN;
++        return;
++    }
++    gen_jmp(s, dest);
++}
++
+ #define SRC_EA(env, result, opsize, op_sign, addrp) do {                \
+         result = gen_ea(env, s, insn, opsize, NULL_QREG, addrp,         \
+                         op_sign ? EA_LOADS : EA_LOADU, IS_USER(s));     \
+@@ -1379,6 +1526,7 @@ static void gen_exit_tb(DisasContext *s)
+ static void gen_jmp_tb(DisasContext *s, int n, target_ulong dest,
+                        target_ulong src)
+ {
++    update_cc_op(s);
+     if (unlikely(s->ss_active)) {
+         update_cc_op(s);
+         tcg_gen_movi_i32(QREG_PC, dest);
+@@ -1387,9 +1535,11 @@ static void gen_jmp_tb(DisasContext *s, int n, target_ulong dest,
+         tcg_gen_goto_tb(n);
+         tcg_gen_movi_i32(QREG_PC, dest);
+         tcg_gen_exit_tb(s->base.tb, n);
++    } else if (gen_goto_slot(s, dest)) {
++        /* jumped through XPAGE slot */
+     } else {
+         gen_jmp_im(s, dest);
+-        tcg_gen_exit_tb(NULL, 0);
++        tcg_gen_lookup_and_goto_ptr();
+     }
+     s->base.is_jmp = DISAS_NORETURN;
+ }
+@@ -1469,6 +1619,23 @@ DISAS_INSN(dbcc)
+ 
+ DISAS_INSN(undef_mac)
+ {
++#if !defined(CONFIG_USER_ONLY)
++    if (!IS_USER(s) && !s->ss_active &&
++        m68k_feature(env, M68K_FEATURE_M68K) &&
++        m68k_feature(env, M68K_FEATURE_EXCEPTION_FORMAT_VEC) &&
++        !(tb_cflags(s->base.tb) & (CF_NO_GOTO_PTR | CF_USE_ICOUNT)) &&
++        !s->base.plugin_enabled &&
++        !qemu_loglevel_mask(CPU_LOG_INT)) {
++        TCGv_ptr ptr = tcg_temp_new_ptr();
++        do_writebacks(s);
++        update_cc_op(s);
++        gen_helper_m68k_linea_fast(ptr, tcg_env,
++                                   tcg_constant_i32(s->base.pc_next));
++        tcg_gen_goto_code_ptr(ptr);
++        s->base.is_jmp = DISAS_NORETURN;
++        return;
++    }
++#endif
+     gen_exception(s, s->base.pc_next, EXCP_LINEA);
+ }
+ 
+@@ -1976,10 +2143,31 @@ DISAS_INSN(movem)
+ 
+     if (is_load) {
+         /* memory to register */
+-        for (i = 0; i < 16; i++) {
+-            if (mask & (1 << i)) {
+-                r[i] = gen_load(s, opsize, addr, 1, IS_USER(s));
+-                tcg_gen_add_i32(addr, addr, incr);
++        if (opsize == OS_LONG) {
++            TCGv_i64 t64 = tcg_temp_new_i64();
++            TCGv incr8 = tcg_constant_i32(8);
++            for (i = 0; i < 16; i++) {
++                if (!(mask & (1 << i))) {
++                    continue;
++                }
++                if (i + 1 < 16 && (mask & (1 << (i + 1)))) {
++                    tcg_gen_qemu_ld_i64(t64, addr, IS_USER(s), MO_TEUQ);
++                    r[i] = tcg_temp_new();
++                    r[i + 1] = tcg_temp_new();
++                    tcg_gen_extr_i64_i32(r[i + 1], r[i], t64);
++                    tcg_gen_add_i32(addr, addr, incr8);
++                    i++;
++                } else {
++                    r[i] = gen_load(s, opsize, addr, 1, IS_USER(s));
++                    tcg_gen_add_i32(addr, addr, incr);
++                }
++            }
++        } else {
++            for (i = 0; i < 16; i++) {
++                if (mask & (1 << i)) {
++                    r[i] = gen_load(s, opsize, addr, 1, IS_USER(s));
++                    tcg_gen_add_i32(addr, addr, incr);
++                }
+             }
+         }
+         for (i = 0; i < 16; i++) {
+@@ -1995,19 +2183,37 @@ DISAS_INSN(movem)
+         /* register to memory */
+         if (mode == 4) {
+             /* pre-decrement: movem X,-(An) */
++            TCGv_i64 t64 = tcg_temp_new_i64();
++            TCGv incr8 = tcg_constant_i32(8);
+             for (i = 15; i >= 0; i--) {
+-                if ((mask << i) & 0x8000) {
++                if (!((mask << i) & 0x8000)) {
++                    continue;
++                }
++                if (opsize == OS_LONG && i > 0 && ((mask << (i - 1)) & 0x8000)) {
++                    TCGv vhi, vlo;
++                    tcg_gen_sub_i32(addr, addr, incr8);
++                    if (reg0 + 8 == i &&
++                        m68k_feature(s->env, M68K_FEATURE_EXT_FULL)) {
++                        vhi = tcg_temp_new();
++                        tcg_gen_sub_i32(vhi, cpu_aregs[reg0], incr);
++                    } else {
++                        vhi = mreg(i);
++                    }
++                    if (reg0 + 8 == i - 1 &&
++                        m68k_feature(s->env, M68K_FEATURE_EXT_FULL)) {
++                        vlo = tcg_temp_new();
++                        tcg_gen_sub_i32(vlo, cpu_aregs[reg0], incr);
++                    } else {
++                        vlo = mreg(i - 1);
++                    }
++                    /* big-endian 64-bit: lower-addr mreg(i-1) in bits 63..32 */
++                    tcg_gen_concat_i32_i64(t64, vhi, vlo);
++                    tcg_gen_qemu_st_i64(t64, addr, IS_USER(s), MO_TEUQ);
++                    i--;
++                } else {
+                     tcg_gen_sub_i32(addr, addr, incr);
+                     if (reg0 + 8 == i &&
+                         m68k_feature(s->env, M68K_FEATURE_EXT_FULL)) {
+-                        /*
+-                         * M68020+: if the addressing register is the
+-                         * register moved to memory, the value written
+-                         * is the initial value decremented by the size of
+-                         * the operation, regardless of how many actual
+-                         * stores have been performed until this point.
+-                         * M68000/M68010: the value is the initial value.
+-                         */
+                         tmp = tcg_temp_new();
+                         tcg_gen_sub_i32(tmp, cpu_aregs[reg0], incr);
+                         gen_store(s, opsize, addr, tmp, IS_USER(s));
+@@ -2017,6 +2223,23 @@ DISAS_INSN(movem)
+                 }
+             }
+             tcg_gen_mov_i32(cpu_aregs[reg0], addr);
++        } else if (opsize == OS_LONG) {
++            TCGv_i64 t64 = tcg_temp_new_i64();
++            TCGv incr8 = tcg_constant_i32(8);
++            for (i = 0; i < 16; i++) {
++                if (!(mask & (1 << i))) {
++                    continue;
++                }
++                if (i + 1 < 16 && (mask & (1 << (i + 1)))) {
++                    tcg_gen_concat_i32_i64(t64, mreg(i + 1), mreg(i));
++                    tcg_gen_qemu_st_i64(t64, addr, IS_USER(s), MO_TEUQ);
++                    tcg_gen_add_i32(addr, addr, incr8);
++                    i++;
++                } else {
++                    gen_store(s, opsize, addr, mreg(i), IS_USER(s));
++                    tcg_gen_add_i32(addr, addr, incr);
++                }
++            }
+         } else {
+             for (i = 0; i < 16; i++) {
+                 if (mask & (1 << i)) {
+@@ -2251,7 +2474,9 @@ DISAS_INSN(arith_im)
+         tcg_gen_or_i32(dest, src1, im);
+         if (with_SR) {
+             gen_set_sr(s, dest, opsize == OS_BYTE);
+-            gen_exit_tb(s);
++            if (opsize != OS_BYTE) {
++                gen_exit_tb(s);
++            }
+         } else {
+             DEST_EA(env, insn, opsize, dest, &addr);
+             gen_logic_cc(s, dest, opsize);
+@@ -2261,7 +2486,9 @@ DISAS_INSN(arith_im)
+         tcg_gen_and_i32(dest, src1, im);
+         if (with_SR) {
+             gen_set_sr(s, dest, opsize == OS_BYTE);
+-            gen_exit_tb(s);
++            if (opsize != OS_BYTE) {
++                gen_exit_tb(s);
++            }
+         } else {
+             DEST_EA(env, insn, opsize, dest, &addr);
+             gen_logic_cc(s, dest, opsize);
+@@ -2285,7 +2512,9 @@ DISAS_INSN(arith_im)
+         tcg_gen_xor_i32(dest, src1, im);
+         if (with_SR) {
+             gen_set_sr(s, dest, opsize == OS_BYTE);
+-            gen_exit_tb(s);
++            if (opsize != OS_BYTE) {
++                gen_exit_tb(s);
++            }
+         } else {
+             DEST_EA(env, insn, opsize, dest, &addr);
+             gen_logic_cc(s, dest, opsize);
+@@ -2867,7 +3096,7 @@ DISAS_INSN(rtd)
+ 
+     tmp = gen_load(s, OS_LONG, QREG_SP, 0, IS_USER(s));
+     tcg_gen_addi_i32(QREG_SP, QREG_SP, offset + 4);
+-    gen_jmp(s, tmp);
++    gen_jmp_cached(s, tmp, true);
+ }
+ 
+ DISAS_INSN(rtr)
+@@ -2893,13 +3122,34 @@ DISAS_INSN(rts)
+ 
+     tmp = gen_load(s, OS_LONG, QREG_SP, 0, IS_USER(s));
+     tcg_gen_addi_i32(QREG_SP, QREG_SP, 4);
+-    gen_jmp(s, tmp);
++    gen_jmp_cached(s, tmp, true);
+ }
+ 
+ DISAS_INSN(jump)
+ {
++    int mode = extract32(insn, 3, 3);
++    int reg0 = REG(insn, 0);
+     TCGv tmp;
+ 
++    if (mode == 7 && reg0 <= 2 && !s->ss_active) {
++        uint32_t dest;
++        if (reg0 == 0) {
++            dest = (int16_t)read_im16(env, s);
++        } else if (reg0 == 1) {
++            dest = read_im32(env, s);
++        } else {
++            dest = s->pc;
++            dest += (int16_t)read_im16(env, s);
++        }
++        if ((insn & 0x40) == 0) {
++            gen_push(s, tcg_constant_i32(s->pc));
++            gen_ras_push(s, s->pc);
++        }
++        update_cc_op(s);
++        gen_jmp_tb(s, 0, dest, s->base.pc_next);
++        return;
++    }
++
+     /*
+      * Load the target address first to ensure correct exception
+      * behavior.
+@@ -2912,8 +3162,9 @@ DISAS_INSN(jump)
+     if ((insn & 0x40) == 0) {
+         /* jsr */
+         gen_push(s, tcg_constant_i32(s->pc));
++        gen_ras_push(s, s->pc);
+     }
+-    gen_jmp(s, tmp);
++    gen_jmp_cached(s, tmp, false);
+ }
+ 
+ DISAS_INSN(addsubq)
+@@ -2981,6 +3232,7 @@ DISAS_INSN(branch)
+     if (op == 1) {
+         /* bsr */
+         gen_push(s, tcg_constant_i32(s->pc));
++        gen_ras_push(s, s->pc);
+     }
+     if (op > 1) {
+         /* Bcc */
+@@ -3985,13 +4237,70 @@ DISAS_INSN(bfext_mem)
+         ofs = tcg_constant_i32(extract32(ext, 6, 5));
+     }
+ 
+-    if (is_sign) {
+-        gen_helper_bfexts_mem(dest, tcg_env, addr, ofs, len);
+-        tcg_gen_mov_i32(QREG_CC_N, dest);
++    if (!(ext & 0x20)) {
++        int real_len = ((extract32(ext, 0, 5) - 1) & 31) + 1;
++        TCGv eff_addr = tcg_temp_new();
++        TCGv aligned = tcg_temp_new();
++        TCGv pg = tcg_temp_new();
++        TCGv t32 = tcg_temp_new();
++        TCGv_i64 t64 = tcg_temp_new_i64();
++        TCGv_i64 sh64 = tcg_temp_new_i64();
++        TCGLabel *slow = gen_new_label();
++        TCGLabel *done = gen_new_label();
++
++        if (ext & 0x800) {
++            TCGv bofs32 = tcg_temp_new();
++            tcg_gen_sari_i32(t32, ofs, 3);
++            tcg_gen_add_i32(eff_addr, addr, t32);
++            tcg_gen_andi_i32(t32, eff_addr, 3);
++            tcg_gen_shli_i32(t32, t32, 3);
++            tcg_gen_andi_i32(bofs32, ofs, 7);
++            tcg_gen_add_i32(bofs32, bofs32, t32);
++            tcg_gen_extu_i32_i64(sh64, bofs32);
++        } else {
++            int iofs = extract32(ext, 6, 5);
++            tcg_gen_addi_i32(eff_addr, addr, iofs >> 3);
++            tcg_gen_andi_i32(t32, eff_addr, 3);
++            tcg_gen_shli_i32(t32, t32, 3);
++            tcg_gen_addi_i32(t32, t32, iofs & 7);
++            tcg_gen_extu_i32_i64(sh64, t32);
++        }
++        tcg_gen_andi_i32(aligned, eff_addr, -4);
++        tcg_gen_andi_i32(pg, aligned, 4095);
++        tcg_gen_brcondi_i32(TCG_COND_EQ, pg, 4092, slow);
++
++        tcg_gen_qemu_ld_i64(t64, aligned, IS_USER(s), MO_TEUQ);
++        tcg_gen_shl_i64(t64, t64, sh64);
++        if (is_sign) {
++            tcg_gen_sari_i64(t64, t64, 64 - real_len);
++            tcg_gen_extrl_i64_i32(dest, t64);
++            tcg_gen_mov_i32(QREG_CC_N, dest);
++        } else {
++            tcg_gen_shri_i64(t64, t64, 64 - real_len);
++            tcg_gen_extrl_i64_i32(dest, t64);
++            tcg_gen_shli_i32(QREG_CC_N, dest, 32 - real_len);
++        }
++        tcg_gen_br(done);
++
++        gen_set_label(slow);
++        if (is_sign) {
++            gen_helper_bfexts_mem(dest, tcg_env, addr, ofs, len);
++            tcg_gen_mov_i32(QREG_CC_N, dest);
++        } else {
++            TCGv_i64 tmp = tcg_temp_new_i64();
++            gen_helper_bfextu_mem(tmp, tcg_env, addr, ofs, len);
++            tcg_gen_extr_i64_i32(dest, QREG_CC_N, tmp);
++        }
++        gen_set_label(done);
+     } else {
+-        TCGv_i64 tmp = tcg_temp_new_i64();
+-        gen_helper_bfextu_mem(tmp, tcg_env, addr, ofs, len);
+-        tcg_gen_extr_i64_i32(dest, QREG_CC_N, tmp);
++        if (is_sign) {
++            gen_helper_bfexts_mem(dest, tcg_env, addr, ofs, len);
++            tcg_gen_mov_i32(QREG_CC_N, dest);
++        } else {
++            TCGv_i64 tmp = tcg_temp_new_i64();
++            gen_helper_bfextu_mem(tmp, tcg_env, addr, ofs, len);
++            tcg_gen_extr_i64_i32(dest, QREG_CC_N, tmp);
++        }
+     }
+     set_cc_op(s, CC_OP_LOGIC);
+ }
+@@ -4531,6 +4840,23 @@ DISAS_INSN(rte)
+         gen_exception(s, s->base.pc_next, EXCP_PRIVILEGE);
+         return;
+     }
++#if !defined(CONFIG_USER_ONLY)
++    if (!s->ss_active &&
++        m68k_feature(env, M68K_FEATURE_M68K) &&
++        m68k_feature(env, M68K_FEATURE_EXCEPTION_FORMAT_VEC) &&
++        !(tb_cflags(s->base.tb) & (CF_NO_GOTO_PTR | CF_USE_ICOUNT)) &&
++        !s->base.plugin_enabled &&
++        !qemu_loglevel_mask(CPU_LOG_INT)) {
++        TCGv_ptr ptr = tcg_temp_new_ptr();
++        do_writebacks(s);
++        update_cc_op(s);
++        gen_helper_m68k_rte_fast(ptr, tcg_env,
++                                 tcg_constant_i32(s->base.pc_next));
++        tcg_gen_goto_code_ptr(ptr);
++        s->base.is_jmp = DISAS_NORETURN;
++        return;
++    }
++#endif
+     gen_exception(s, s->base.pc_next, EXCP_RTE);
+ }
+ 
+@@ -4575,10 +4901,10 @@ DISAS_INSN(m68k_movec)
+     creg = tcg_constant_i32(ext & 0xfff);
+     if (insn & 1) {
+         gen_helper_m68k_movec_to(tcg_env, creg, reg);
++        gen_exit_tb(s);
+     } else {
+         gen_helper_m68k_movec_from(reg, tcg_env, creg);
+     }
+-    gen_exit_tb(s);
+ }
+ 
+ DISAS_INSN(intouch)
+@@ -4885,6 +5211,64 @@ static void gen_op_fmovem(CPUM68KState *env, DisasContext *s,
+         return;
+     }
+ 
++    if (opsize == OS_EXTENDED && !(mode & 0x1) &&
++        !m68k_feature(s->env, M68K_FEATURE_CF_FPU)) {
++        uint8_t mask = ext & 0xff;
++        TCGv cur = tcg_temp_new();
++        TCGv t32 = tcg_temp_new();
++        TCGv t4 = tcg_temp_new();
++        TCGv_i64 t64 = tcg_temp_new_i64();
++        int i;
++
++        tcg_gen_mov_i32(cur, addr);
++        if (!is_load && (mode & 2) == 0) {
++            for (i = 7; i >= 0; i--, mask <<= 1) {
++                if (mask & 0x80) {
++                    tcg_gen_ld16u_i32(t32, tcg_env,
++                                      offsetof(CPUM68KState, fregs[i].l.upper));
++                    tcg_gen_shli_i32(t32, t32, 16);
++                    tcg_gen_qemu_st_i32(t32, cur, IS_USER(s), MO_TEUL);
++                    tcg_gen_addi_i32(t4, cur, 4);
++                    tcg_gen_ld_i64(t64, tcg_env,
++                                   offsetof(CPUM68KState, fregs[i].l.lower));
++                    tcg_gen_qemu_st_i64(t64, t4, IS_USER(s), MO_TEUQ);
++                    if ((mask & 0xff) != 0x80) {
++                        tcg_gen_subi_i32(cur, cur, 12);
++                    }
++                }
++            }
++        } else {
++            for (i = 0; i < 8; i++, mask <<= 1) {
++                if (mask & 0x80) {
++                    if (is_load) {
++                        tcg_gen_qemu_ld_i32(t32, cur, IS_USER(s), MO_TEUL);
++                        tcg_gen_shri_i32(t32, t32, 16);
++                        tcg_gen_st16_i32(t32, tcg_env,
++                                         offsetof(CPUM68KState, fregs[i].l.upper));
++                        tcg_gen_addi_i32(t4, cur, 4);
++                        tcg_gen_qemu_ld_i64(t64, t4, IS_USER(s), MO_TEUQ);
++                        tcg_gen_st_i64(t64, tcg_env,
++                                       offsetof(CPUM68KState, fregs[i].l.lower));
++                    } else {
++                        tcg_gen_ld16u_i32(t32, tcg_env,
++                                          offsetof(CPUM68KState, fregs[i].l.upper));
++                        tcg_gen_shli_i32(t32, t32, 16);
++                        tcg_gen_qemu_st_i32(t32, cur, IS_USER(s), MO_TEUL);
++                        tcg_gen_addi_i32(t4, cur, 4);
++                        tcg_gen_ld_i64(t64, tcg_env,
++                                       offsetof(CPUM68KState, fregs[i].l.lower));
++                        tcg_gen_qemu_st_i64(t64, t4, IS_USER(s), MO_TEUQ);
++                    }
++                    tcg_gen_addi_i32(cur, cur, 12);
++                }
++            }
++        }
++        if ((insn & 070) == 030 || (insn & 070) == 040) {
++            tcg_gen_mov_i32(AREG(insn, 0), cur);
++        }
++        return;
++    }
++
+     tmp = tcg_temp_new();
+     if (mode & 0x1) {
+         /* Dynamic register list */
+@@ -6032,6 +6416,14 @@ static void m68k_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
+     if (dc->ss_active) {
+         dc->base.max_insns = 1;
+     }
++    dc->fast_branch = M68K_CPU(cpu)->fast_branch ?
++                      M68K_CPU(cpu)->fast_branch_mask : 0;
++    if (dc->ss_active || CPU_NEXT(first_cpu) || cpu->singlestep_enabled ||
++        (dc->base.tb->cflags & (CF_COUNT_MASK | CF_NO_GOTO_TB |
++                                CF_NO_GOTO_PTR | CF_SINGLE_STEP |
++                                CF_USE_ICOUNT | CF_NOIRQ | CF_BP_PAGE))) {
++        dc->fast_branch = 0;
++    }
+ }
+ 
+ static void m68k_tr_tb_start(DisasContextBase *dcbase, CPUState *cpu)
+diff --git a/target/ppc/cpu.h b/target/ppc/cpu.h
+index 8b67305..35662b9 100644
+--- a/target/ppc/cpu.h
++++ b/target/ppc/cpu.h
+@@ -1532,6 +1532,9 @@ do {                                            \
+     env->wdt_period[3] = (d_);                  \
+  } while (0)
+ 
++/* Internal TCG dispatch request, never exposed as an interrupt to the guest. */
++#define CPU_INTERRUPT_PPC_BOOT_TIMER CPU_INTERRUPT_TGT_INT_0
++
+ typedef struct PPCVirtualHypervisor PPCVirtualHypervisor;
+ typedef struct PPCVirtualHypervisorClass PPCVirtualHypervisorClass;
+ 
+@@ -1553,6 +1556,7 @@ struct ArchCPU {
+     PPCVirtualHypervisor *vhyp;
+     PPCVirtualHypervisorClass *vhyp_class;
+     void *machine_data;
++    void (*boot_timer_tick)(void *opaque);
+     int32_t node_id; /* NUMA node this CPU belongs to */
+     PPCHash64Options *hash64_opts;
+     bool rtas_stopped_state;
+diff --git a/target/ppc/cpu_init.c b/target/ppc/cpu_init.c
+index 08b70c5..a337b1a 100644
+--- a/target/ppc/cpu_init.c
++++ b/target/ppc/cpu_init.c
+@@ -183,7 +183,7 @@ static void register_7xx_sprs(CPUPPCState *env)
+ 
+     spr_register(env, SPR_7XX_SIAR, "SIAR",
+                  SPR_NOACCESS, SPR_NOACCESS,
+-                 &spr_read_generic, SPR_NOACCESS,
++                 &spr_read_generic, &spr_write_generic,
+                  0x00000000);
+ 
+     spr_register(env, SPR_7XX_UMMCR0, "UMMCR0",
+@@ -319,12 +319,12 @@ static void register_604_sprs(CPUPPCState *env)
+ 
+     spr_register(env, SPR_7XX_SIAR, "SIAR",
+                  SPR_NOACCESS, SPR_NOACCESS,
+-                 &spr_read_generic, SPR_NOACCESS,
++                 &spr_read_generic, &spr_write_generic,
+                  0x00000000);
+ 
+     spr_register(env, SPR_SDA, "SDA",
+                  SPR_NOACCESS, SPR_NOACCESS,
+-                 &spr_read_generic, SPR_NOACCESS,
++                 &spr_read_generic, &spr_write_generic,
+                  0x00000000);
+     /* External access control */
+     spr_register(env, SPR_EAR, "EAR",
+@@ -560,7 +560,7 @@ static void register_74xx_sprs(CPUPPCState *env)
+ 
+     spr_register(env, SPR_7XX_SIAR, "SIAR",
+                  SPR_NOACCESS, SPR_NOACCESS,
+-                 &spr_read_generic, SPR_NOACCESS,
++                 &spr_read_generic, &spr_write_generic,
+                  0x00000000);
+ 
+     spr_register(env, SPR_7XX_UMMCR0, "UMMCR0",
+diff --git a/target/ppc/excp_helper.c b/target/ppc/excp_helper.c
+index f648ca1..b3935f9 100644
+--- a/target/ppc/excp_helper.c
++++ b/target/ppc/excp_helper.c
+@@ -27,6 +27,7 @@
+ #include "cpu.h"
+ #include "internal.h"
+ #include "helper_regs.h"
++#include "exec/translation-block.h"
+ #include "hw/ppc/ppc.h"
+ #include "qemu/plugin.h"
+ 
+@@ -2782,6 +2783,23 @@ bool ppc_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
+     CPUPPCState *env = cpu_env(cs);
+     int interrupt;
+ 
++    if (unlikely(interrupt_request & CPU_INTERRUPT_PPC_BOOT_TIMER)) {
++        PowerPCCPU *cpu = POWERPC_CPU(cs);
++
++        /* BQL held. Poll once per dispatch until the one-shot VIA IRQ. */
++        if (cpu->boot_timer_tick) {
++            cpu->boot_timer_tick(cpu->machine_data);
++        } else {
++            cpu_reset_interrupt(cs, CPU_INTERRUPT_PPC_BOOT_TIMER);
++        }
++        /* The tick may assert HARD or clear this request. Preserve debug TBs. */
++        interrupt_request = cs->interrupt_request;
++        if ((interrupt_request & CPU_INTERRUPT_PPC_BOOT_TIMER) &&
++            cs->cflags_next_tb == -1 && !cs->singlestep_enabled) {
++            cs->cflags_next_tb = (cs->tcg_cflags & ~CF_COUNT_MASK) |
++                CF_NO_GOTO_TB | CF_NO_GOTO_PTR | 1;
++        }
++    }
+     if ((interrupt_request & CPU_INTERRUPT_HARD) == 0) {
+         return false;
+     }
+diff --git a/target/ppc/helper.h b/target/ppc/helper.h
+index 72a8afb..5f25a73 100644
+--- a/target/ppc/helper.h
++++ b/target/ppc/helper.h
+@@ -9,6 +9,9 @@ DEF_HELPER_4(HASHCHK, void, env, tl, tl, tl)
+ DEF_HELPER_4(HASHSTP, void, env, tl, tl, tl)
+ DEF_HELPER_4(HASHCHKP, void, env, tl, tl, tl)
+ #if !defined(CONFIG_USER_ONLY)
++#if !defined(TARGET_PPC64)
++DEF_HELPER_2(pmac7500_idle, void, env, i32)
++#endif
+ DEF_HELPER_2(store_msr, void, env, tl)
+ DEF_HELPER_1(ppc_maybe_interrupt, void, env)
+ DEF_HELPER_1(rfi, void, env)
+diff --git a/target/ppc/translate.c b/target/ppc/translate.c
+index 054826f..a23b3e0 100644
+--- a/target/ppc/translate.c
++++ b/target/ppc/translate.c
+@@ -39,6 +39,11 @@
+ 
+ #include "qemu/qemu-print.h"
+ #include "qapi/error.h"
++#if !defined(CONFIG_USER_ONLY) && !defined(TARGET_PPC64)
++#include "accel/tcg/getpc.h"
++#include "hw/ppc/mac_pmac7500.h"
++#include "system/memory.h"
++#endif
+ 
+ #define HELPER_H "helper.h"
+ #include "exec/helper-info.c.inc"
+@@ -6848,6 +6853,104 @@ static bool is_prefix_insn(DisasContext *ctx, uint32_t insn)
+     return opc1(insn) == 1;
+ }
+ 
++#if !defined(CONFIG_USER_ONLY) && !defined(TARGET_PPC64)
++/*
++ * The 7500 does not have Mac99's idle interrupt path. Classic Mac OS can
++ * spend an entire host core polling for events. Wait only at a known idle
++ * site, with external interrupts enabled. The normal PPC interrupt path
++ * wakes the vCPU (including the next VIA tick). Never edit ROM or guest RAM.
++ */
++static bool pmac7500_synch_idle(CPUPPCState *env)
++{
++    /* Single-vCPU board. These hints belong to the vCPU thread. */
++    static __thread uint32_t last_tick, polls;
++    const uint8_t *ram;
++    uint32_t tick;
++
++    /*
++     * System 7.5.5 through Mac OS 8.1 execute SynchIdleTime in the ROM's
++     * 68k emulator. Require its PC and saved supervisor SR high byte,
++     * with no trace or interrupt mask. See guest/rbidle for the 68k case.
++     */
++    if (!FIELD_EX64(env->msr, MSR, PR) ||
++        !FIELD_EX64(env->msr, MSR, IR) ||
++        !FIELD_EX64(env->msr, MSR, DR) ||
++        env->gpr[24] != 0xffc15c94 || env->gpr[25] != 0x20 ||
++        current_machine->ram_size < 0x16e) {
++        return false;
++    }
++    ram = memory_region_get_ram_ptr(current_machine->ram);
++    tick = ldl_be_p(ram + 0x16a); /* Ticks */
++    if (tick != last_tick) {
++        last_tick = tick;
++        polls = 0;
++    }
++    if (ldl_be_p(ram + 0x14c)) { /* EventQueue.qHead */
++        polls = 0;
++        return false;
++    }
++    /* Don't slow applications polling for work once per frame. */
++    if (++polls < 4) {
++        return false;
++    }
++    polls = 0;
++    return true;
++}
++
++static bool pmac7500_idle_task(CPUPPCState *env)
++{
++    /* Mac OS 8.6 runs a stackless, real-mode kernel task. The register
++     * pair holding its "idle"/"task" tag varies across installations. */
++    if (FIELD_EX64(env->msr, MSR, PR) ||
++        FIELD_EX64(env->msr, MSR, IR) ||
++        FIELD_EX64(env->msr, MSR, DR) ||
++        env->gpr[1] || env->lr) {
++        return false;
++    }
++    for (int i = 14; i <= 24; i++) {
++        if (env->gpr[i] == 0x69646c65 && env->gpr[i + 1] == 0x7461736b) {
++            return true;
++        }
++    }
++    return false;
++}
++
++void HELPER(pmac7500_idle)(CPUPPCState *env, uint32_t branch_target)
++{
++    CPUState *cs = env_cpu(env);
++
++    if (!FIELD_EX64(env->msr, MSR, EE) || env->pending_interrupts) {
++        return;
++    }
++    if (branch_target ? !pmac7500_idle_task(env) : !pmac7500_synch_idle(env)) {
++        return;
++    }
++
++    cs->halted = 1;
++    cs->exception_index = EXCP_HLT;
++    if (branch_target) {
++        /* Finish the unconditional branch so the task can check for work. */
++        env->nip = branch_target;
++        cpu_loop_exit(cs);
++    }
++    /* Resume the 68k interpreter at the unmodified PPC instruction. */
++    cpu_loop_exit_restore(cs, GETPC());
++}
++
++static void gen_pmac7500_idle(DisasContext *ctx, uint32_t insn)
++{
++    /* Only the native idle task's relative branch back by 168 bytes. */
++    bool native = ctx->cia == 0xb9534 && insn == 0x4bffff58;
++
++    if ((native || ctx->cia == 0x680d06e8) &&
++        !(ctx->singlestep_enabled & CPU_SINGLE_STEP) &&
++        object_dynamic_cast(OBJECT(current_machine), TYPE_PMAC7500_MACHINE)) {
++        gen_helper_pmac7500_idle(tcg_env,
++                                 tcg_constant_i32(native ? 0xb948c : 0));
++    }
++}
++#endif
++
+ static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
+ {
+     DisasContext *ctx = container_of(dcbase, DisasContext, base);
+@@ -6864,6 +6967,9 @@ static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
+ 
+     ctx->cia = pc = ctx->base.pc_next;
+     insn = translator_ldl_end(env, dcbase, pc, mo_endian);
++#if !defined(CONFIG_USER_ONLY) && !defined(TARGET_PPC64)
++    gen_pmac7500_idle(ctx, insn);
++#endif
+     ctx->base.pc_next = pc += 4;
+ 
+     if (!is_prefix_insn(ctx, insn)) {

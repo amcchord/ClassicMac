@@ -248,6 +248,18 @@ static void mesh_try_dma_xfer(MacMeshState *s)
     }
 
     s->in_xfer = true;
+    if (s->in_data_phase && s->dma_active && !s->req_in_flight &&
+        (s->data_remaining == 0 ||
+         (s->req_completed && s->scsi_buf_pos >= s->scsi_buf_len))) {
+        if (s->pending_io && (s->pending_io->len == 0 || s->req_completed)) {
+            DBDMA_io *rem = s->pending_io;
+            s->pending_io = NULL;
+            rem->dma_end(rem);
+        }
+        s->in_xfer = false;
+        mesh_finish_data_cmd(s);
+        return;
+    }
     while (s->pending_io && s->in_data_phase && s->dma_active) {
         DBDMA_io *io = s->pending_io;
         bool is_out = ((s->cur_cmd & 0x0F) == MESH_CMD_DATA_OUT);
@@ -260,6 +272,10 @@ static void mesh_try_dma_xfer(MacMeshState *s)
 
         if (s->data_remaining == 0 ||
             (s->req_completed && s->scsi_buf_pos >= s->scsi_buf_len)) {
+            if (s->req_in_flight) {
+                s->in_xfer = false;
+                return;
+            }
             if (io->len == 0 || s->req_completed) {
                 s->pending_io = NULL;
                 io->dma_end(io);
@@ -322,6 +338,11 @@ static void mesh_try_dma_xfer(MacMeshState *s)
 
         if (s->data_remaining == 0 ||
             (s->req_completed && s->scsi_buf_pos >= s->scsi_buf_len)) {
+            if (s->req_in_flight) {
+                /* Wait for async SCSI completion before raising CMD_DONE/STATUS */
+                s->in_xfer = false;
+                return;
+            }
             if (s->pending_io && s->req_completed) {
                 DBDMA_io *rem = s->pending_io;
                 s->pending_io = NULL;
@@ -769,7 +790,8 @@ static void mac_mesh_write(void *opaque, hwaddr addr, uint64_t val64, unsigned s
                     scsi_req_continue(s->current_req);
                 }
                 s->in_xfer = false;
-                if (s->data_remaining == 0 || s->req_completed) {
+                if ((s->data_remaining == 0 && !s->req_in_flight) ||
+                    s->req_completed) {
                     mesh_finish_data_cmd(s);
                 }
             }

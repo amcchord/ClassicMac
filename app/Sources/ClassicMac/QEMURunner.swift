@@ -1376,6 +1376,10 @@ final class QEMUManager: ObservableObject {
                 return AppError(title, error.localizedDescription)
             }
         }
+        if config.machineFamily.usesRetroBootProfile {
+            do { try RetroProfile.prepare(config) }
+            catch { return AppError(title, error.localizedDescription) }
+        }
         let missing = AppPaths.missingFirmware(for: config.machineFamily)
         if !missing.isEmpty {
             return AppError(
@@ -1386,7 +1390,7 @@ final class QEMUManager: ObservableObject {
             )
         }
 
-        if config.machineFamily.supportsHardDisk {
+        if config.machineFamily.supportsHardDisk && config.machineFamily != .compact68k {
             guard fm.fileExists(atPath: config.diskImageURL.path) else {
                 return AppError(
                     title,
@@ -1669,6 +1673,11 @@ final class QEMUManager: ObservableObject {
                 dgramSockets: dgramSockets,
                 webProxyPort: webProxyPort
             )
+        case .compact68k, .oldworldPpc, .windowsPC:
+            return RetroProfile.arguments(config) + displayArguments(for: config, browser: display) + [
+                "-monitor", "unix:\(qemuEscape(monitorSocketURL(for: config.id).path)),server=on,wait=off",
+                "-qmp", "unix:\(qemuEscape(qmpSocketURL(for: config.id).path)),server=on,wait=off"
+            ]
         case .powerMac7500:
             return CoplandMachine.arguments(for: config)
         case .pippin:
@@ -1960,7 +1969,7 @@ final class QEMUManager: ObservableObject {
             return config.graphicsCard == .atiRadeon ? .atiRadeon : .standard
         case .powerMacG5:
             return config.graphicsCard.isG5Card ? config.graphicsCard : .standard
-        case .quadra800, .powerMacOSX, .powerMac7500, .pippin:
+        case .quadra800, .powerMacOSX, .powerMac7500, .pippin, .compact68k, .oldworldPpc, .windowsPC:
             return .standard
         }
     }

@@ -40,7 +40,7 @@ def stage_libs(file):
 
 osx = root / 'vendor/qemu-osx'
 g5 = root / 'vendor/qemu-g5'
-engines = {name: build / name for name in ['qemu-system-m68k', 'qemu-system-ppc', 'qemu-img']}
+engines = {name: build / name for name in ['qemu-system-i386', 'qemu-system-m68k', 'qemu-system-ppc', 'qemu-img']}
 engines['qemu-system-ppc-osx'] = osx / 'build/qemu-system-ppc'
 engines['qemu-system-ppc64'] = g5 / 'build/qemu-system-ppc64'
 for name, source in engines.items():
@@ -59,7 +59,7 @@ for path in lib_dir.iterdir():
 
 firmware = out / 'qemu/pc-bios'
 firmware.mkdir(parents=True, exist_ok=True)
-for name in ['mac_qfb.rom', 'openbios-ppc', 'vgabios-stdvga.bin', 'qemu_vga.ndrv']:
+for name in ['bios-256k.bin', 'kvmvapic.bin', 'vgabios-cirrus.bin', 'mac_qfb.rom', 'openbios-ppc', 'vgabios-stdvga.bin', 'qemu_vga.ndrv']:
     shutil.copyfile(root / 'vendor/qemu/pc-bios' / name, firmware / name)
 shutil.copytree(root / 'vendor/qemu/pc-bios/keymaps', firmware / 'keymaps', dirs_exist_ok=True)
 for source, name in [

@@ -107,13 +107,25 @@ final class MachineDownloadTests: XCTestCase {
         _ = try await MachineDownloadTransfer(source: MachineCatalog.retroBootURL, destination: catalogFile,
             expectedBytes: nil, maximumBytes: MachineCatalog.maximumCatalogBytes).run()
         let entries = try MachineCatalog.decode(Data(contentsOf: catalogFile)).machines
-        for (id, file) in [("mac-os-7.5.5-v1", "system7.thin.tar.gz"),
-                           ("os921-full-v4", "os9.thin.tar.gz"),
-                           ("mac-os-x-10-4-11-tiger-period-v1", "tiger.thin.tar.gz")] {
-            let machine = try XCTUnwrap(entries.first { $0.id == id })
-            let archive = machine.family == .quadra800 ? directory.appendingPathComponent(file)
-                : fixturesDirectory.appendingPathComponent(file)
-            if machine.family == .quadra800 {
+        defer { try? FileManager.default.removeItem(at: destination) }
+        XCTAssertFalse(entries.isEmpty)
+        // Accept the three original smoke fixtures as well as the entire
+        // catalog, saved under its versioned IDs. Never silently skip a row
+        // when running against a full set.
+        let smokeFiles = ["mac-os-7.5.5": "system7.thin.tar.gz", "os921-full": "os9.thin.tar.gz",
+                          "mac-os-x-10-4-11-tiger-period": "tiger.thin.tar.gz"]
+        let full = entries.contains { machine in
+            FileManager.default.fileExists(atPath: fixturesDirectory
+                .appendingPathComponent(machine.id + ".tar.gz").path)
+        }
+        var tested = 0
+        for machine in entries {
+            let id = machine.id.replacingOccurrences(of: "-v[0-9]+$", with: "", options: .regularExpression)
+            guard let file = full ? machine.id + ".tar.gz" : smokeFiles[id] else { continue }
+            try machine.checkCompatibility(appVersion: "6.0.0")
+            let download = !full && machine.family == .quadra800
+            let archive = (download ? directory! : fixturesDirectory).appendingPathComponent(file)
+            if download {
                 _ = try await MachineDownloadTransfer(source: machine.archiveURL, destination: archive,
                     expectedBytes: machine.archiveBytes, maximumBytes: machine.archiveBytes).run()
             }
@@ -123,13 +135,28 @@ final class MachineDownloadTests: XCTestCase {
             let config = try JSONDecoder().decode(VMConfig.self,
                 from: Data(contentsOf: bundle.appendingPathComponent("config.json")))
             XCTAssertEqual(config.machineFamily, machine.family)
-            XCTAssertEqual(try bundle.appendingPathComponent("disk.img").resourceValues(forKeys: [.fileSizeKey]).fileSize,
-                           Int(try XCTUnwrap(machine.diskCapacityBytes)))
+            if let capacity = machine.diskCapacityBytes {
+                let disk = bundle.appendingPathComponent("disk.img")
+                XCTAssertEqual(try disk.resourceValues(forKeys: [.fileSizeKey]).fileSize, Int(capacity))
+            } else {
+                XCTAssertEqual(machine.family, .compact68k)
+                XCTAssertTrue(config.romDisk == true || FileManager.default.fileExists(
+                    atPath: bundle.appendingPathComponent("floppy.img").path))
+            }
+            XCTAssertEqual(config.compactModel, machine.compactModel)
+            // OS X entries also carry a guestOS catalog hint. Their
+            // launch configuration uses the OS version from template-info.
+            if machine.family == .windowsPC {
+                XCTAssertEqual(config.guestOS, machine.guestOS)
+            }
+            XCTAssertEqual(VMTemplateMetadata.load(from: bundle)?.osVersion, machine.osVersion)
+            tested += 1
             XCTAssertEqual(VMTemplateMetadata.load(from: bundle)?.archiveSHA256, machine.sha256)
             if machine.family == .powerMacOSX {
                 XCTAssertEqual(try Data(contentsOf: bundle.appendingPathComponent("nvram.img")).count, 16_384)
             }
         }
+        XCTAssertEqual(tested, full ? entries.count : smokeFiles.count)
     }
 
     func testClassicBaseTemplatesPreserveTheirHardwareAndOptionalMedia() throws {
@@ -189,6 +216,48 @@ final class MachineDownloadTests: XCTestCase {
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
         XCTAssertThrowsError(try MachineTemplateInstaller.extract(short, into: staging,
             expectedBytes: Int64(config.count + 513), quadra: true))
+    }
+
+    func testRetroBootProfilesAndFutureCatalogRows() throws {
+        let original = try JSONEncoder().encode(fixtureMachine(bytes: Data([1])))
+        var row = try XCTUnwrap(JSONSerialization.jsonObject(with: original) as? [String: Any])
+        func read() throws -> DownloadableMachine {
+            let rows = [["machineFamily": "future-model"], row]
+            let data = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "machines": rows])
+            let result = try MachineCatalog.decode(data)
+            XCTAssertEqual(result.machines.count, 1)
+            return try XCTUnwrap(result.machines.first)
+        }
+        row["machineFamily"] = "windowsPC"
+        row["guestOS"] = "win98"
+        row["minimumAppVersion"] = "7.1.1"
+        XCTAssertThrowsError(try read().checkCompatibility(appVersion: "6.0.0"))
+        row["archiveURL"] = "https://mcchord.net/retroboot-downloads/example.tar.gz"
+        XCTAssertNoThrow(try read().checkCompatibility(appVersion: "6.0.0"))
+        XCTAssertThrowsError(try read().checkCompatibility(appVersion: "5.6.0"))
+        row["guestOS"] = "unknown"
+        XCTAssertThrowsError(try read())
+        row.removeValue(forKey: "guestOS")
+        row["machineFamily"] = "compact68k"
+        row["compactModel"] = "macclassic"
+        row["romDisk"] = true
+        XCTAssertEqual(try read().family, .compact68k)
+        row["compactModel"] = "macplus"
+        XCTAssertThrowsError(try read())
+        row["compactModel"] = "../macclassic"
+        XCTAssertThrowsError(try read())
+        row["machineFamily"] = "oldworldPpc"
+        XCTAssertEqual(try read().family, .oldworldPpc)
+    }
+
+    func testForwardLabelIsLocalMetadata() throws {
+        var forward = NetworkPortForward(hostPort: 18022, guestPort: 22)
+        let token = forward.qemuHostfwdToken()
+        forward.label = "SSH,hostfwd=ignored"
+        let data = try JSONEncoder().encode(forward)
+        let copy = try JSONDecoder().decode(NetworkPortForward.self, from: data)
+        XCTAssertEqual(copy.label, forward.label)
+        XCTAssertEqual(copy.qemuHostfwdToken(), token)
     }
 
     func testCatalogValidationAndVersionComparison() throws {

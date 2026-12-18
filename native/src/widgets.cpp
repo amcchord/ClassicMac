@@ -857,6 +857,7 @@ PLabel *label(QString s, QWidget *p, QString font, bool wrap) {
 }
 PButton *button(QString s, std::function<void()> action, QWidget *p, bool def) {
   auto b = new PButton(s, p, def);
+  if (!action) return b;  // Caller connects a slot after creating the control.
   QObject::connect(b, &PButton::clicked, b, [action] {
     try {
       action();

@@ -51,6 +51,8 @@ You can leave **Adapter** (`networkNICModel`) on **Automatic** or choose an expl
 
 ### Port Forwarding in Shared NAT (`SLIRP`)
 
+After adding a port forward, type a name in the row’s **Label** field and save with **OK**. Each label holds up to 64 characters. It identifies the rule locally and does not change the ports or bind address.
+
 In **Shared NAT (SLIRP)** mode, use the **Port Forwarding** editor in **Get Info → Network** across **macOS**, **Windows**, and **Linux** (choosing **TCP** or **UDP**, Host IP defaulting to `127.0.0.1`, Host Port, and Guest Port, then clicking **Add** or **Remove**, persisted under `networkPortForwards`) to expose guest services—such as SSH on Mac OS X Tiger (`hostPort: 18022` → `guestPort: 22`) or an FTP/web server inside Mac OS 9—to `127.0.0.1` on the host.
 
 ### QEMU SLIRP User-Mode Networking Details (`10.0.2.0/24`)

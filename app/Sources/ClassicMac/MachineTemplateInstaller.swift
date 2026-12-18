@@ -62,7 +62,7 @@ enum MachineTemplateInstaller {
 
     private static func checkAllocatedStorage(in directory: URL, maximumBytes: Int64) throws {
         var total: Int64 = 0
-        for name in ["disk.img", "config.json", "preview.png", "bootrom.bin", "nvram.bin", "nvram.img", "Quadra800.rom", "pram.img", VMTemplateMetadata.fileName] {
+        for name in ["floppy.img", "floppy2.img", "disk.img", "config.json", "preview.png", "bootrom.bin", "nvram.bin", "nvram.img", "Quadra800.rom", "pram.img", VMTemplateMetadata.fileName] {
             let path = directory.appendingPathComponent(name)
             var info = stat()
             if lstat(path.path, &info) != 0 {
@@ -125,7 +125,8 @@ enum MachineTemplateInstaller {
         try extract(archive, into: staging, expectedBytes: machine.installedBytes,
                     expectedDiskBytes: machine.diskCapacityBytes, maximumStorageBytes: plan.sparseWriteLimit,
                     copland: machine.family == .powerMac7500, quadra: machine.family == .quadra800,
-                    osx: machine.family.isOSXFamily,
+                    osx: machine.family.isOSXFamily, compact: machine.family == .compact68k,
+                    romDisk: machine.romDisk == true, oldWorld: machine.family == .oldworldPpc,
                     cancelled: cancelled, progress: progress)
         if cancelled() { throw CancellationError() }
 
@@ -166,7 +167,9 @@ enum MachineTemplateInstaller {
         // Build a new config from supported hardware fields. Template paths,
         // IDs, mounted discs, browser mode and future unknown fields cannot be
         // carried into a new user's machine.
-        guard let diskBytes = try staging.appendingPathComponent("disk.img").resourceValues(forKeys: [.fileSizeKey]).fileSize else {
+        let diskURL = staging.appendingPathComponent("disk.img")
+        let diskBytes = (try? diskURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard diskBytes > 0 || effectiveFamily == .compact68k else {
             throw invalidArchive()
         }
         let diskSizeGB = max(1, Int((Int64(diskBytes) + 1_073_741_823) / 1_073_741_824))
@@ -187,6 +190,19 @@ enum MachineTemplateInstaller {
             classicInputHelpers: source.classicInputHelpers,
             cpuCount: effectiveFamily == .powerMacG5 ? PowerMacG5Machine.defaultCPUs : nil
         )
+        if effectiveFamily.usesRetroBootProfile {
+            if effectiveFamily == .compact68k {
+                guard source.compactModel == machine.compactModel, source.romDisk == machine.romDisk,
+                      source.compactModel != "mac512k" || diskBytes == 0 else { throw invalidArchive() }
+                fresh.compactModel = source.compactModel
+                fresh.romDisk = source.romDisk
+            }
+            if effectiveFamily == .windowsPC {
+                guard source.guestOS == machine.guestOS else { throw invalidArchive() }
+                fresh.guestOS = source.guestOS
+            }
+            fresh.sanitize()
+        }
         if let recommended {
             applyRecommendedSettings(recommended, to: &fresh)
         }
@@ -286,7 +302,7 @@ enum MachineTemplateInstaller {
                 let maxRAM = MachineFamily.quadra800.ramPresets.max() ?? 1000
                 config.ramMB = min(max(requested, minRAM), maxRAM)
             }
-        case .powerMac7500, .pippin:
+        case .powerMac7500, .pippin, .compact68k, .oldworldPpc, .windowsPC:
             break
         }
     }
@@ -298,6 +314,7 @@ enum MachineTemplateInstaller {
     // encoding supports raw disks larger than USTAR's 8 GB limit.
     static func extract(_ archive: URL, into directory: URL, expectedBytes: Int64,
                         expectedDiskBytes: Int64? = nil, maximumStorageBytes: Int64? = nil, copland: Bool = false, quadra: Bool = false, osx: Bool = false,
+                        compact: Bool = false, romDisk: Bool = false, oldWorld: Bool = false,
                         cancelled: () -> Bool = { false },
                         progress: (Int64) -> Void = { _ in }) throws {
         let pipe = Pipe()
@@ -361,6 +378,8 @@ enum MachineTemplateInstaller {
             guard let headerName = String(data: nameBytes, encoding: .utf8) else { throw invalidArchive() }
             let name = sparseDiskSize == nil ? headerName : "disk.img"
             let allowed = ["config.json", "disk.img", "preview.png"] + (copland ? ["bootrom.bin", "nvram.bin"] : [])
+                + (compact ? ["floppy.img", "floppy2.img", "pram.img"] : [])
+                + (oldWorld ? ["pram.img", "nvram.img"] : [])
                 + (quadra ? ["Quadra800.rom", "pram.img"] : []) + (osx ? ["nvram.img"] : [])
             guard allowed.contains(name), seen.insert(name).inserted else { throw invalidArchive() }
             let size = sparseDiskSize ?? memberSize
@@ -369,7 +388,10 @@ enum MachineTemplateInstaller {
             if name == "pram.img" && size != 256 && size != 512 { throw invalidArchive() }
             if name == "bootrom.bin" && size != 4_194_304 { throw invalidArchive() }
             if name == "nvram.bin" && size != 8209 { throw invalidArchive() }
-            if name == "nvram.img" && size != 16_384 { throw invalidArchive() }
+            if (compact || oldWorld) && name == "pram.img" && size != 256 { throw invalidArchive() }
+            if (name == "floppy.img" || name == "floppy2.img") &&
+                ![409_600, 819_200, 1_474_560].contains(size) { throw invalidArchive() }
+            if name == "nvram.img" && size != (oldWorld ? 8192 : 16_384) { throw invalidArchive() }
             if name == "config.json" && size > 65_536 { throw invalidArchive() }
             if name == "preview.png" && size > 16 * 1_048_576 { throw invalidArchive() }
             if name == "disk.img" && (size < 512 || size % 512 != 0) { throw invalidArchive() }
@@ -453,7 +475,10 @@ enum MachineTemplateInstaller {
         }
         process.waitUntilExit()
         guard process.terminationStatus == 0, extracted == expectedBytes,
-              seen.contains("config.json"), seen.contains("disk.img"),
+              seen.contains("config.json"),
+              seen.contains("disk.img") || (compact && expectedDiskBytes == nil && (romDisk || seen.contains("floppy.img"))),
+              !compact || seen.contains("pram.img"),
+              !oldWorld || (seen.contains("pram.img") && seen.contains("nvram.img")),
               !copland || (seen.contains("bootrom.bin") && seen.contains("nvram.bin")) else { throw invalidArchive() }
     }
 

@@ -2928,7 +2928,7 @@
       "-fsdev",
       "local,id=hostshare,path=/fixture/Host,,Share,security_model=none,macos_compat=on",
       "-device",
-      "virtio-9p-pci,bus=pcix1,addr=0x2,fsdev=hostshare,mount_tag=Shared Files",
+      "virtio-9p-pci,bus=pcix1,addr=0x2,fsdev=hostshare,mount_tag=Host-Share",
       "-nic",
       "user,model=sungem"
     ],

@@ -12,6 +12,16 @@ struct Machine {
   QString name() const { return config["name"].toString(); }
   QString family() const { return config["machineFamily"].toString(); }
 };
+struct RetroROM {
+  QString label, file;
+  qint64 bytes = 0;
+  QByteArray digest;
+  QString path() const;
+  bool installed() const;
+};
+RetroROM retroROM(const QJsonObject &config);
+bool retroProfile(const QString &family);
+QString sharedVolumeName(const QString &path, const QString &overrideName = {});
 QString runtime();
 QString dataDirectory();
 QString libraryFile();

@@ -38,7 +38,7 @@ Every virtual machine stores its settings in `<Machine>.classic/config.json`. Al
 | :--- | :--- | :--- | :--- | :--- |
 | `id` | String (UUID) | Generated `UUID` | Standard 36-char UUID; regenerated on template import or duplicate `.classic` open. | Identifies runtime sockets (`/tmp/ClassicMac-<uid>/<id>.*`). |
 | `name` | String | Family default (`"Mac OS 8.1"`, `"Mac OS 9.2"`, `"Mac OS X"`, `"Copland D11E4"`) | Non-empty trimmed string (`1–100` chars on Qt, no control chars). | Window title and `-name` argument. |
-| `machineFamily` | String | `"quadra800"` (legacy decode fallback) / `"powerMacG4"` | `"quadra800"`, `"powerMacG4"`, `"powerMacOSX"`, `"powerMacG5"`, `"pippin"`, `"powerMac7500"`. | Selects emulator binary (`pippin` reuses `qemu-system-ppc`; `powerMacG5` uses `qemu-system-ppc64`); `powerMac7500` is macOS-only. |
+| `machineFamily` | String | `"quadra800"` (legacy decode fallback) / `"powerMacG4"` | `"quadra800"`, `"powerMacG4"`, `"powerMacOSX"`, `"powerMacG5"`, `"pippin"`, `"powerMac7500"`, `"compact68k"`, `"oldworldPpc"`, `"windowsPC"`. | Selects emulator binary (`pippin` reuses `qemu-system-ppc`; `powerMacG5` uses `qemu-system-ppc64`); `powerMac7500` is macOS-only. |
 | `ramMB` | Int | `128` (Quadra), `512` (G4), `1024` (G4 OS X), `2048` (G5), `13` (Pippin), `32` (Copland) | `quadra800`: `16–1000` (presets `64, 128, 256, 512, 1000`); `powerMacG4`: `32–896` (presets `128–896`, capped at `896` for OS 9 stability); `powerMacOSX`: `256–2048`; `powerMacG5`: `512–16384` (presets `512, 1024, 2048, 4096, 8192, 16384`); `pippin`: `5–16` (`13` default); `powerMac7500`: fixed `32`. | Passed as `-m <ramMB>` (or `--rambank1_size 32` for Copland). Must stop VM to change. |
 | `cpuCount` | Int | `2` (`powerMacG5`) / `1` (others) | `powerMacG5`: `1–16` (`2` default; use `1–2` for Mac OS X 10.3); clamped to `1` outside `powerMacG5`. | Passed via `-smp <cpuCount>` on `powerMacG5`. Must stop VM to change. |
 | `diskImageName` | String | `"disk.img"` | Local filename inside the `.classic` bundle (no `/`, `\`, `:`, or `..`). | Unused on `pippin`; Copland requires `"disk.img"`. |
@@ -48,6 +48,18 @@ Every virtual machine stores its settings in `<Machine>.classic/config.json`. Al
 | `diskSizeGB` | Int | `2` (Quadra), `32` (G4/OS X), `0` (Pippin), `1` (Copland) | Presets `1, 2, 4, 8, 16, 32, 64, 120` (`0` on `pippin`). | Metadata for initial disk creation; `disk.img` actual size governs capacity. |
 | `useG4CPU` | Bool | `true` (`init`) / `false` (decoded legacy) | `true` (`-cpu 7400`) or `false` (`-cpu g3`). Forced `false` outside `powerMacG4`. | Set `false` for retail Mac OS 8.5 / 8.6. Must stop VM to change. |
 | `useVirtioDisk` | Bool | `false` | `true` boots `disk.img` via `virtio-blk-pci` (`addr=0xf`); `false` uses MacIO IDE. Forced `false` outside `powerMacG4`. | Used for Mac OS 8.5/8.6; disables `-icount` boot handoff when `true`. |
+
+### RetroBoot Library fields
+
+The catalog and template `config.json` identify the hardware with `machineFamily`. ClassicMac saves the profile fields in the installed configuration.
+
+| Family | Fields | Required storage |
+| --- | --- | --- |
+| `compact68k` | `compactModel` is `mac512k`, `macplus`, `macse` or `macclassic`. Boolean `romDisk` is true only for Classic ROM boot. | 256-byte `pram.img`, optional `floppy.img` and `floppy2.img`, and `disk.img` for SCSI installations. Floppy and ROM-only images omit `diskCapacityBytes`. |
+| `oldworldPpc` | Power Macintosh 7500 (604e), distinct from Copland’s `powerMac7500`. | `disk.img`, 8192-byte `nvram.img` and 256-byte `pram.img`. |
+| `windowsPC` | `guestOS` is `win311`, `win95` or `win98`. | IDE `disk.img`. Official Windows entries with RetroBoot minimum versions 7.0.0 and 7.1.1 require ClassicMac 6.0.0. |
+
+The separate `ROMs` cache stores Apple firmware for the first two profiles. Catalog entries cannot specify a firmware URL. The optional `label` in each `networkPortForwards` entry is a local name of up to 64 characters. The native desktop host uses `sharedVolumeName` for a custom shared disk name and otherwise derives it from `sharedFolderPath`.
 
 ### Display & Graphics
 
@@ -88,7 +100,7 @@ Every virtual machine stores its settings in `<Machine>.classic/config.json`. Al
 | `networkSubnetCIDR` | String? | `null` | Optional IPv4 CIDR subnet for `"shared"` or `"host"` modes (for example `"192.168.64.1/24"`, prefix `/8–/30`). | Defaults to macOS `vmnet` automatic range when `null`. |
 | `networkMACAddress` | String? | `null` | Explicit unicast 6-octet MAC address (`"aa:bb:cc:dd:ee:ff"`), normalized lowercase. | `quadra800` requires Apple OUI prefix `08:00:07`. |
 | `networkNICModel` | String? | `null` (`"auto"`) | `"auto"`, `"sungem"`, `"rtl8139"`, `"ne2k_pci"`, `"pcnet"`, `"e1000"`, or `"dp83932"`. | `quadra800` accepts only `"auto"` / `"dp83932"`. |
-| `networkPortForwards` | Array? | `null` | Array of SLIRP forward rules `{ "protocol": "tcp"\|"udp", "hostAddress": "127.0.0.1", "hostPort": 18022, "guestPort": 22 }`. | Active in `"user"` SLIRP mode only (`hostfwd=...`). |
+| `networkPortForwards` | Array? | `null` | Array of SLIRP forward rules `{ "protocol": "tcp"\|"udp", "hostAddress": "127.0.0.1", "hostPort": 18022, "guestPort": 22, "label": "SSH" }`. | Active in `"user"` SLIRP mode only (`hostfwd=...`). |
 | `networkSocketMode` | String? | `null` (`"mcast"`) | `"mcast"` (UDP multicast), `"listen"` (TCP server), or `"connect"` (TCP client) for `"socket"` mode. | Paired with `networkSocketEndpoint`. |
 | `networkSocketEndpoint` | String? | `null` | `host:port` endpoint for `"socket"` mode (defaults to `"230.0.0.1:1234"` for `"mcast"` or `"127.0.0.1:4444"` for TCP). | Cleared on `powerMac7500` and `pippin`. |
 | `retroWebProxy` | Bool | `false` | `true` enables ClassicMac's loopback HTTPS→HTTP Retro Web Proxy (`127.0.0.1:<ephemeral>`) with transparent SLIRP port-80 and `10.0.2.5:8080` interception, WebP/AVIF transcoding, and SSRF filtering. | Active only in `"user"` SLIRP mode with `networking == true`. Forced `false` on `pippin` and `powerMac7500`. Must stop VM to change. |
@@ -218,7 +230,7 @@ Used with an isolated `HOME` and `CFFIXED_USER_HOME` (see `docs/manual/scripts/c
 
 ## Command-Line Game Launching and Frontend Reference
 
-ClassicMac (`ClassicMac.app/Contents/MacOS/ClassicMac` on macOS, `ClassicMac-5.6.0-windows-x64.exe` / `classicmac.exe` on Windows, and `ClassicMac-5.6.0-linux-x64.AppImage` on Linux) supports unified direct-launch and fullscreen command-line options across all desktop platforms for **LaunchBox / Big Box**, **ES-DE**, **Playnite**, **Pegasus**, and shell scripts.
+ClassicMac (`ClassicMac.app/Contents/MacOS/ClassicMac` on macOS, `ClassicMac-6.0.0-windows-x64.exe` / `classicmac.exe` on Windows, and `ClassicMac-6.0.0-linux-x64.AppImage` on Linux) supports unified direct-launch and fullscreen command-line options across all desktop platforms for **LaunchBox / Big Box**, **ES-DE**, **Playnite**, **Pegasus**, and shell scripts.
 
 ### Informational & Direct-Launch CLI Flags
 
@@ -255,11 +267,11 @@ ClassicMac (`ClassicMac.app/Contents/MacOS/ClassicMac` on macOS, `ClassicMac-5.6
 ### LaunchBox Setup Examples (Pippin & PowerPC Mac)
 
 1. **Apple / Bandai Pippin (LaunchBox ROMs = `.iso`, `.cue`, `.bin`, or `.zip`):**
-   - **Emulator Application Path:** `ClassicMac-5.6.0-windows-x64.exe` (or macOS/Linux executable)
+   - **Emulator Application Path:** `ClassicMac-6.0.0-windows-x64.exe` (or macOS/Linux executable)
    - **Default Command-Line Parameters:** `--launch --fullscreen --pippin --cd`
    - **Check:** *Use file name only without file extension or folder path* = **Unchecked** (pass full quoted path)
 2. **PowerPC Mac Games on Mac OS 9 (LaunchBox ROMs = game CD images):**
-   - **Emulator Application Path:** `ClassicMac-5.6.0-windows-x64.exe`
+   - **Emulator Application Path:** `ClassicMac-6.0.0-windows-x64.exe`
    - **Default Command-Line Parameters:** `--launch --fullscreen --machine "Mac OS 9.2" --cd`
    - ClassicMac keeps `bootFromCD = false` so Mac OS 9 boots from its hard disk with ATI 3D acceleration and mounts the game CD directly on the desktop.
 3. **Per-game `.classic` Bundles (LaunchBox ROMs = `config.json` inside each `<Game>.classic` folder):**

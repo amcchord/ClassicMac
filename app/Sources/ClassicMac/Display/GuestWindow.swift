@@ -297,7 +297,7 @@ final class GuestWindows: ObservableObject {
             return true
         case .quadra800:
             return config.useEnhancedFramebuffer
-        case .powerMac7500, .pippin:
+        case .powerMac7500, .pippin, .compact68k, .oldworldPpc, .windowsPC:
             return false
         }
     }

@@ -96,7 +96,7 @@ enum NetworkNICModel: String, Codable, CaseIterable, Identifiable {
             return [.auto, .dp83932]
         case .powerMacG4, .powerMacOSX, .powerMacG5:
             return [.auto, .sungem, .rtl8139, .ne2kPCI, .pcnet, .e1000]
-        case .powerMac7500, .pippin:
+        case .powerMac7500, .pippin, .compact68k, .oldworldPpc, .windowsPC:
             return [.auto]
         }
     }
@@ -126,6 +126,7 @@ struct NetworkPortForward: Codable, Hashable, Identifiable {
     var hostAddress: String?
     var hostPort: Int
     var guestPort: Int
+    var label: String?
 
     var id: String {
         "\(normalizedProto):\(effectiveHostAddress):\(hostPort)->\(guestPort)"
@@ -149,6 +150,7 @@ struct NetworkPortForward: Codable, Hashable, Identifiable {
         case hostAddress
         case hostPort
         case guestPort
+        case label
     }
 
     init(proto: String = "tcp", hostAddress: String? = "127.0.0.1", hostPort: Int, guestPort: Int) {
@@ -163,6 +165,9 @@ struct NetworkPortForward: Codable, Hashable, Identifiable {
         proto = (try? c.decode(String.self, forKey: .proto)) ?? "tcp"
         hostAddress = try? c.decodeIfPresent(String.self, forKey: .hostAddress)
         hostPort = (try? c.decode(Int.self, forKey: .hostPort)) ?? 0
+        if let value = try? c.decode(String.self, forKey: .label), !value.isEmpty {
+            label = String(value.prefix(64))
+        }
         guestPort = (try? c.decode(Int.self, forKey: .guestPort)) ?? 0
     }
 

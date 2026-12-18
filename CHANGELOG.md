@@ -1,5 +1,14 @@
 # Changelog
 
+## 6.0.0 — RetroBoot images and desktop fixes (2026-12-18)
+
+- **Library** supports all 35 current RetroBoot images. Use the System 1–6, System 7, Mac OS 8 or Windows filters to find the new compact Macs, Power Macintosh 7500 and PCs. Future machine types no longer hide supported downloads (#80).
+- **Firmware** for the compact Macs and Power Macintosh 7500 downloads separately from mcchord.net after confirmation. Only download firmware and software you have the right to use.
+- **Emulation** includes RetroBoot’s 68k CPU, display, SCSI, audio, input and PowerPC timing fixes. Windows guests use standard VGA. The new Library profiles have fixed device configurations without guest networking, host folder sharing or extra drives.
+- **Software** on macOS adds Macintosh Garden browsing, compatibility filters and downloads (#81).
+- **Networking** supports labels on port forwarding rules (#78).
+- **Windows and Linux** use the host folder name for shared disks. Fixed crashes when changing shares, adding or removing disks, deleting port forwards and opening the optical drive menu (#69, #70, #71, #73, #74, #75, #76). Added the missing Linux libfdt dependency (#68).
+
 ## 5.5.0 — Storage Expansion, Physical Optical Drives, Windows Parity & 3D/Audio Fixes (2026-12-11)
 
 ### Added

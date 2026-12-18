@@ -57,14 +57,18 @@ static void performAction(const std::function<void()> &action) {
   }
 }
 static QString iconName(const QString &f) {
-  return f == "quadra800"      ? "quadra_800"
+  return f == "oldworldPpc" ? "powermac_7500"
+         : f == "quadra800" || f == "compact68k" || f == "windowsPC" ? "quadra_800"
          : f == "powerMac7500" ? "powermac_7500"
          : f == "powerMacG5"   ? "powermac_g5"
          : f == "pippin"       ? "apple_pippin"
                                : "powermac_g4";
 }
 static QString modelName(const QString &f) {
-  return f == "quadra800"      ? "Quadra 800"
+  return f == "compact68k" ? "Compact Macintosh"
+         : f == "windowsPC" ? "Windows PC"
+         : f == "oldworldPpc" ? "Power Mac 7500"
+         : f == "quadra800" ? "Quadra 800"
          : f == "powerMac7500" ? "Power Mac 7500"
          : f == "powerMacOSX"  ? "Power Mac G4 — Mac OS X"
          : f == "powerMacG5"   ? "Power Mac G5 — Mac OS X"
@@ -594,6 +598,12 @@ void App::render() {
                 "\nDisc:        " +
                 (cd.isEmpty() ? QStringLiteral("None")
                               : QFileInfo(cd).fileName());
+    } else if (m->family() == "compact68k") {
+      detail += c["compactModel"] == "mac512k" ? "\nMemory:    512 KB" : "\nMemory:    4 MB";
+      detail += c["romDisk"].toBool() ? "\nStartup:     Built-in ROM"
+                : QFileInfo::exists(m->folder + "/disk.img") ? "\nStartup:     Hard disk"
+                                                               : "\nStartup:     Floppy disk";
+      detail += "\nScreen:     512 × 342";
     } else {
       detail += "\nMemory:    " + QString::number(c["ramMB"].toInt()) +
                 " MB\nHard disk:  " + QString::number(c["diskSizeGB"].toInt()) +
@@ -602,7 +612,7 @@ void App::render() {
                 cardLabel;
     }
     if (Model::supportsHostSharing() && m->family() != "powerMacOSX" &&
-        m->family() != "powerMac7500" && m->family() != "pippin") {
+        !Model::retroProfile(m->family()) && m->family() != "powerMac7500" && m->family() != "pippin") {
       const auto shared = c["sharedFolderPath"].toString();
       const auto sharedName = QFileInfo(shared).fileName();
       detail += "\nSharing:    " +
@@ -612,7 +622,7 @@ void App::render() {
                             ? QDir::toNativeSeparators(shared)
                             : sharedName));
     }
-    if (m->family() != "powerMac7500") {
+    if (!Model::retroProfile(m->family()) && m->family() != "powerMac7500") {
       const bool printOn = c["printingEnabled"].toBool();
       const QString pName = c["printerName"].toString();
       detail += "\nPrinting:    " +
@@ -624,7 +634,7 @@ void App::render() {
   }
   details->setText(detail);
   infoButton->setEnabled(m && !e);
-  mediaButton->setEnabled(m);
+  mediaButton->setEnabled(m && !Model::retroProfile(m->family()));
   manageButton->setEnabled(m);
   deleteButton->setEnabled(m != nullptr);
   powerButton->setVisible(e != nullptr);
@@ -636,6 +646,7 @@ void App::render() {
                  ? "Sound is unavailable on this computer. This session is "
                    "running without sound."
                  : "Use Power for shutdown, restart, or a Mac that has stopped responding.")
+      : m && Model::retroProfile(m->family()) ? "Choose Start Up to run this machine."
       : m ? "Choose Start Up, or use Media to select an installation CD."
           : "Choose Library for a ready-to-run Mac, New Mac to use your own installation CD, or Open Mac for an existing .classic folder.");
   preview->update();
@@ -664,7 +675,7 @@ void App::showAbout() {
   titleCol->addWidget(label("ClassicMac", &d));
   titleCol->addWidget(label("Version " CLASSICMAC_VERSION, &d, "small"));
   titleCol->addWidget(
-      label("The whole classic Mac OS era on your computer.", &d, "regular", true));
+      label("Emulates 68k and PowerPC Macs, Apple Pippin and x86 PCs.", &d, "regular", true));
   header->addLayout(titleCol, 1);
   v->addLayout(header);
   auto credits = new QGridLayout;
@@ -2327,6 +2338,7 @@ struct PortForwardRule {
   QString hostAddress = QStringLiteral("127.0.0.1");
   int hostPort = 0;
   int guestPort = 0;
+  QString label;
   QString effectiveHost() const {
     const QString h = hostAddress.trimmed();
     return h.isEmpty() ? QStringLiteral("127.0.0.1") : h;
@@ -2371,7 +2383,8 @@ static QString randomUnicastMac(bool quadra) {
 }
 static QString hardwareSummaryLabel(const Model::Machine &m) {
   const QString f = m.family();
-  QString base = f == "quadra800"     ? QStringLiteral("Macintosh Quadra 800 · Motorola 68040")
+  QString base = Model::retroProfile(f) ? modelName(f)
+                 : f == "quadra800"     ? QStringLiteral("Macintosh Quadra 800 · Motorola 68040")
                  : f == "powerMac7500" ? QStringLiteral("Power Mac 7500 · PowerPC 601")
                  : f == "powerMacOSX"  ? QStringLiteral("Power Mac G4 · PowerPC")
                  : f == "powerMacG5"   ? QStringLiteral("Power Mac G5 · PowerPC 970FX")
@@ -2428,7 +2441,8 @@ void App::showEditor(bool create, const QString &initialCdPath) {
   const bool osxOnly = !create && fam == "powerMacOSX";
   const bool ppc = !create && fam == "powerMacG4";
   const bool quadra = !create && fam == "quadra800";
-  const bool copland = !create && fam == "powerMac7500";
+  const bool retro = Model::retroProfile(fam);
+  const bool fixedProfile = retro || (!create && fam == "powerMac7500");
   const bool isPippin = !create && fam == "pippin";
 
   auto name = new PEdit(c["name"].toString(), &d);
@@ -2484,6 +2498,7 @@ void App::showEditor(bool create, const QString &initialCdPath) {
       r.hostAddress = obj["hostAddress"].toString("127.0.0.1");
       r.hostPort = obj["hostPort"].toInt();
       r.guestPort = obj["guestPort"].toInt();
+      r.label = obj["label"].toString();
       if (r.hostPort >= 1 && r.guestPort >= 1)
         portForwards.append(r);
     }
@@ -2862,7 +2877,7 @@ void App::showEditor(bool create, const QString &initialCdPath) {
       for (auto it = checks.begin(); it != checks.end(); ++it)
         if (it.key() != "sound")
           it.value()->hide();
-    } else if (copland) {
+    } else if (fixedProfile) {
       family->hide();
       capacity->hide();
       cpuCombo->hide();
@@ -2872,15 +2887,22 @@ void App::showEditor(bool create, const QString &initialCdPath) {
       glMode->hide();
       pippinVideoCombo->hide();
       ram->hide();
+      if (retro) {
+        const auto memory = c["compactModel"] == "mac512k" ? QStringLiteral("512 KB")
+            : QString::number(c["ramMB"].toInt()) + " MB";
+        generalLay->addWidget(label("Memory: " + memory, &d));
+        generalLay->addWidget(checks["sound"]);
+      } else {
       generalLay->addWidget(
           label("Memory: 32 MB (tested Copland D11E4 configuration)", &d));
       generalLay->addWidget(
           label(QString("Hard disk: %1 GB").arg(c["diskSizeGB"].toInt()), &d));
       generalLay->addWidget(
           label("Copland requires the macOS edition of ClassicMac.", &d, "small", true));
+      }
       generalLay->addStretch(1);
       for (auto it = checks.begin(); it != checks.end(); ++it)
-        it.value()->hide();
+        if (!retro || it.key() != "sound") it.value()->hide();
     } else {
       family->hide();
       capacity->hide();
@@ -3095,9 +3117,9 @@ void App::showEditor(bool create, const QString &initialCdPath) {
       dispGrid->setColumnStretch(1, 1);
       displayLay->addLayout(dispGrid);
       displayLay->addStretch(1);
-    } else if (copland) {
+    } else if (fixedProfile) {
       displayLay->addWidget(
-          label("Copland runs at 640 × 480 with 256 colors.", &d, "regular", true));
+          label(retro ? "The guest controls the display mode." : "Copland runs at 640 × 480 with 256 colors.", &d, "regular", true));
       displayLay->addStretch(1);
     } else {
       const bool enhanced = c["useEnhancedFramebuffer"].toBool();
@@ -3178,7 +3200,7 @@ void App::showEditor(bool create, const QString &initialCdPath) {
     }
 
     // --- Pane 3: Network (not Pippin, not Copland) ---
-    if (!isPippin && !copland) {
+    if (!isPippin && !fixedProfile) {
       auto *netLay = addPane("network", "Network");
       netLay->addWidget(checks["networking"]);
 
@@ -3255,9 +3277,8 @@ void App::showEditor(bool create, const QString &initialCdPath) {
                 sw->deleteLater();
               delete sub;
             }
-            delete l;
           }
-          delete item;
+          delete item;  // A nested QLayout is itself the QLayoutItem.
         }
         if (portForwards.isEmpty()) {
           auto *emptyLbl = label(
@@ -3278,6 +3299,15 @@ void App::showEditor(bool create, const QString &initialCdPath) {
                     .arg(rule.guestPort),
                 pfListContainer, "small");
             row->addWidget(ruleLbl);
+            auto *ruleName = new PEdit(rule.label, pfListContainer);
+            ruleName->setObjectName("portForwardLabel");
+            ruleName->setPlaceholderText("Label");
+            ruleName->setMaxLength(64);
+            ruleName->setMaximumWidth(140);
+            connect(ruleName, &QLineEdit::textEdited, &d, [&, i](const QString &value) {
+              if (i < portForwards.size()) portForwards[i].label = value;
+            });
+            row->addWidget(ruleName);
             row->addStretch(1);
             auto *rmBtn = button("Remove", [&, i] {
               if (i >= 0 && i < portForwards.size()) {
@@ -3457,9 +3487,9 @@ void App::showEditor(bool create, const QString &initialCdPath) {
     }
 
     // --- Pane 4: Sharing & Storage (not Pippin) ---
-    if (!isPippin) {
+    if (!isPippin && !retro) {
       auto *shareLay = addPane("sharing", "Sharing & Storage");
-      if (!copland) {
+      if (!fixedProfile) {
         auto *bootDiskGroup = new PGroup("Startup Hard Disk", &d);
         auto *bdLay = new QVBoxLayout(bootDiskGroup);
         bdLay->setContentsMargins(12, 22, 12, 10);
@@ -3555,10 +3585,10 @@ void App::showEditor(bool create, const QString &initialCdPath) {
       auto *sgLay = new QVBoxLayout(shareGroup);
       sgLay->setContentsMargins(12, 22, 12, 10);
       sgLay->setSpacing(6);
-      if (!Model::supportsHostSharing() || osxOnly || copland) {
+      if (!Model::supportsHostSharing() || osxOnly || fixedProfile) {
         const QString msg = osxOnly
             ? QStringLiteral("Shared folders are unavailable for Mac OS X on Power Mac G4.")
-            : copland
+            : fixedProfile
                 ? QStringLiteral("Shared folders are unavailable for Copland.")
                 : QStringLiteral("Shared folders are unavailable on this platform.");
         sgLay->addWidget(label(msg, shareGroup, "regular", true));
@@ -3587,7 +3617,7 @@ void App::showEditor(bool create, const QString &initialCdPath) {
           shareNote->setText(
               sharedPath.isEmpty()
                   ? QString()
-                  : QStringLiteral("Appears as the disk \"Shared Files\".") +
+                  : QStringLiteral("Appears as the disk “%1”.").arg(Model::sharedVolumeName(sharedPath, c["sharedVolumeName"].toString())) +
                         (g5 ? QStringLiteral(" Requires osx9p in Mac OS X.") : QString()));
           shareNote->setVisible(!sharedPath.isEmpty());
         };
@@ -3651,9 +3681,8 @@ void App::showEditor(bool create, const QString &initialCdPath) {
                   sw->deleteLater();
                 delete sub;
               }
-              delete l;
             }
-            delete item;
+            delete item;  // A nested QLayout is itself the QLayoutItem.
           }
           if (extraDiskPaths.isEmpty()) {
             auto *emptyLbl = label("No additional hard drives attached.",
@@ -3734,7 +3763,7 @@ void App::showEditor(bool create, const QString &initialCdPath) {
       }
       shareLay->addWidget(disksGroup);
 
-      if (!copland) {
+      if (!fixedProfile) {
         auto *bootGroup = new PGroup("Startup & Tools", &d);
         auto *bootLay = new QVBoxLayout(bootGroup);
         bootLay->setContentsMargins(12, 22, 12, 10);
@@ -3765,7 +3794,7 @@ void App::showEditor(bool create, const QString &initialCdPath) {
     }
 
     // --- Pane 5: Printing (not Pippin, not Copland) ---
-    if (!isPippin && !copland) {
+    if (!isPippin && !fixedProfile) {
       auto *printLay = addPane("printing", "Printing");
       printLay->addWidget(checks["printingEnabled"]);
 
@@ -3934,7 +3963,7 @@ void App::showEditor(bool create, const QString &initialCdPath) {
                       } else {
                         auto next = c;
                         next["name"] = cleanName;
-                        if (!copland) {
+                        if (!fixedProfile) {
                           bool ok = false;
                           int n = ram->text().toInt(&ok);
                           if (!ok || n < minRam || n > maxRam)
@@ -3953,7 +3982,7 @@ void App::showEditor(bool create, const QString &initialCdPath) {
                           else
                             next["pippinROMPath"] = pippinRomPath;
                           next["pippinControls"] = editedPippinControls.toJson();
-                        } else if (!copland) {
+                        } else if (!fixedProfile) {
                           int nextW = 0, nextH = 0;
                           if (resolution->currentText() == "Custom…") {
                             bool okW = false, okH = false;
@@ -3989,7 +4018,7 @@ void App::showEditor(bool create, const QString &initialCdPath) {
                         }
                         for (auto it = checks.begin(); it != checks.end(); ++it)
                           next[it.key()] = it.value()->isChecked();
-                        if (printerCombo && !copland && !isPippin) {
+                        if (printerCombo && !fixedProfile && !isPippin) {
                           const QString chosenPrinter =
                               printerCombo->currentData().toString().trimmed();
                           if (chosenPrinter.isEmpty())
@@ -3997,7 +4026,7 @@ void App::showEditor(bool create, const QString &initialCdPath) {
                           else
                             next["printerName"] = chosenPrinter;
                         }
-                        if (networkModeCombo && !copland && !isPippin) {
+                        if (networkModeCombo && !fixedProfile && !isPippin) {
                           const QString nmRaw = networkModeCombo->currentData().toString();
                           QString nm = nmRaw;
                           if (nmRaw.startsWith("socket:")) {
@@ -4049,6 +4078,8 @@ void App::showEditor(bool create, const QString &initialCdPath) {
                                   obj["hostAddress"] = ha;
                                 obj["hostPort"] = rule.hostPort;
                                 obj["guestPort"] = rule.guestPort;
+                                if (!rule.label.trimmed().isEmpty())
+                                  obj["label"] = rule.label.trimmed();
                                 pfArr.append(obj);
                               }
                               next["networkPortForwards"] = pfArr;
@@ -4071,12 +4102,12 @@ void App::showEditor(bool create, const QString &initialCdPath) {
                             next["mouseDPI"] = dpiVal;
                           }
                         }
-                        if (Model::supportsHostSharing() && !osxOnly && !copland && !isPippin) {
+                        if (Model::supportsHostSharing() && !osxOnly && !fixedProfile && !isPippin) {
                           if (sharedPath.isEmpty())
                             next.remove("sharedFolderPath");
                           else {
                             next["sharedFolderPath"] = sharedPath;
-                            next["sharedVolumeName"] = "Shared Files";
+                            if (next["sharedVolumeName"] == "Shared Files") next.remove("sharedVolumeName");
                           }
                         }
                         if (Model::supportsExtraDisks(fam)) {
@@ -4292,7 +4323,7 @@ void App::showMedia(QWidget *parent) {
               cur = ensureStoppedForSharedOrBoot();
               auto c = cur->config;
               c[key] = path;
-              c["sharedVolumeName"] = "Shared Files";
+              c.remove("sharedVolumeName");
               settingsSaved(c);
               refreshMedia();
             }
@@ -4330,8 +4361,7 @@ void App::showMedia(QWidget *parent) {
                         attachPath(QStringLiteral("cdImagePath"), devPath);
                       });
             }
-            driveMenu.exec(opticalButton->mapToGlobal(
-                QPoint(0, opticalButton->height())));
+            driveMenu.exec(QCursor::pos());
           },
           btnHost);
       opticalButton->setObjectName("usePhysicalDriveButton");

@@ -29,9 +29,13 @@ jobs:
         id: cache
         with:
           path: |
+            vendor/qemu/build-windows/qemu-system-i386.exe
             vendor/qemu/build-windows/qemu-system-m68k.exe
             vendor/qemu/build-windows/qemu-system-ppc.exe
             vendor/qemu/build-windows/qemu-img.exe
+            vendor/qemu/pc-bios/bios-256k.bin
+            vendor/qemu/pc-bios/kvmvapic.bin
+            vendor/qemu/pc-bios/vgabios-cirrus.bin
             vendor/qemu/pc-bios/mac_qfb.rom
             vendor/qemu/pc-bios/openbios-ppc
             vendor/qemu/pc-bios/vgabios-stdvga.bin
@@ -41,7 +45,7 @@ jobs:
             vendor/qemu/COPYING.LIB
             vendor/qemu/LICENSE
             output/desktop/source-main.tar.gz
-          key: windows-engine-main-${{ hashFiles('ati/*.c', 'ati/*.h', 'ati/*.patch', 'audio/*', 'net/*', 'virtio/*', 'qfb/*', 'screamer/*', 'screamer/patches/*', 'shared/*', 'pippin/*', 'display/*', 'powermac/*', 'cpu/*', 'timers/*', 'startup/*', 'monitor/*', 'ppcvid/qemu_vga.ndrv', 'scripts/build-qemu.sh', 'desktop/ati_gl_windows.inc', 'desktop/scripts/prepare-windows-gl.py', 'desktop/scripts/build-engine.sh') }}
+          key: windows-engine-main-${{ hashFiles('retroboot/**', 'ati/*.c', 'ati/*.h', 'ati/*.patch', 'audio/*', 'net/*', 'virtio/*', 'qfb/*', 'screamer/*', 'screamer/patches/*', 'shared/*', 'pippin/*', 'display/*', 'powermac/*', 'cpu/*', 'timers/*', 'startup/*', 'monitor/*', 'ppcvid/qemu_vga.ndrv', 'scripts/build-qemu.sh', 'desktop/ati_gl_windows.inc', 'desktop/scripts/prepare-windows-gl.py', 'desktop/scripts/build-engine.sh') }}
       - uses: msys2/setup-msys2@v2
         if: inputs.use_github_runner && steps.cache.outputs.cache-hit != 'true'
         with:
@@ -82,9 +86,13 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         with:
           path: |
+            vendor/qemu/build-windows/qemu-system-i386.exe
             vendor/qemu/build-windows/qemu-system-m68k.exe
             vendor/qemu/build-windows/qemu-system-ppc.exe
             vendor/qemu/build-windows/qemu-img.exe
+            vendor/qemu/pc-bios/bios-256k.bin
+            vendor/qemu/pc-bios/kvmvapic.bin
+            vendor/qemu/pc-bios/vgabios-cirrus.bin
             vendor/qemu/pc-bios/mac_qfb.rom
             vendor/qemu/pc-bios/openbios-ppc
             vendor/qemu/pc-bios/vgabios-stdvga.bin
@@ -99,9 +107,13 @@ jobs:
         with:
           name: windows-engine-main
           path: |
+            vendor/qemu/build-windows/qemu-system-i386.exe
             vendor/qemu/build-windows/qemu-system-m68k.exe
             vendor/qemu/build-windows/qemu-system-ppc.exe
             vendor/qemu/build-windows/qemu-img.exe
+            vendor/qemu/pc-bios/bios-256k.bin
+            vendor/qemu/pc-bios/kvmvapic.bin
+            vendor/qemu/pc-bios/vgabios-cirrus.bin
             vendor/qemu/pc-bios/mac_qfb.rom
             vendor/qemu/pc-bios/openbios-ppc
             vendor/qemu/pc-bios/vgabios-stdvga.bin

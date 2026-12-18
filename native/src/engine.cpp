@@ -462,7 +462,9 @@ Engine::Engine(Model::Machine m, QObject *p)
           });
 }
 Engine::~Engine() { // Application close is refused while a guest is mounted.
-  // This path is reached only after a normal exit or explicit Force Off.
+  // waitForFinished can synchronously emit finished while the parent window
+  // is destroying its child controls. Do not re-enter App::render then.
+  disconnect(&process, nullptr, this, nullptr);
   bootHandoffTimer.stop();
   stopPrintServer();
   stopWebProxy();
@@ -588,7 +590,8 @@ void Engine::start() {
       ppc && (tools || machine.config["tabletInput"].toBool() || ati ||
               legacy || compatCD || sharing || hasVirtioExtraDisks);
 
-  auto executable = family == "quadra800"    ? "qemu-system-m68k"
+  auto executable = family == "windowsPC" ? "qemu-system-i386"
+                    : (family == "quadra800" || family == "compact68k")    ? "qemu-system-m68k"
                     : family == "powerMacOSX" ? "qemu-system-ppc-osx"
                     : family == "powerMacG5"  ? "qemu-system-ppc64"
                                               : "qemu-system-ppc";
@@ -601,7 +604,21 @@ void Engine::start() {
       fail("Part of ClassicMac's emulation engine is missing (" + rel +
            "). Reinstall ClassicMac.");
   };
-  if (family == "quadra800") {
+  if (family == "windowsPC") {
+    requireRuntimeFile("qemu/pc-bios/bios-256k.bin");
+    requireRuntimeFile("qemu/pc-bios/vgabios-stdvga.bin");
+  } else if (family == "oldworldPpc" || family == "compact68k") {
+    if (!Model::retroROM(machine.config).installed())
+      fail("The Apple ROM is missing or has changed. Download it again from the Library.");
+    Model::machineFile(machine.folder, "pram.img");
+    if (family == "oldworldPpc") {
+      QFile nvram(Model::machineFile(machine.folder, "nvram.img"));
+      // Clear Mac OS 8.6 warm-start vectors. Preserve XPRAM and Open Firmware.
+      if (nvram.size() != 8192 || !nvram.open(QFile::ReadWrite) || !nvram.seek(0x1044) ||
+          nvram.write(QByteArray(0x1300 - 0x1044, 0)) != 0x1300 - 0x1044)
+        fail("Could not prepare Power Macintosh 7500 NVRAM.");
+    }
+  } else if (family == "quadra800") {
     requireRuntimeFile("Quadra800.rom");
     requireRuntimeFile("declrom");
     if (machine.config["useEnhancedFramebuffer"].toBool())

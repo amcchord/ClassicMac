@@ -165,6 +165,16 @@ final class MachineDownloadModel: ObservableObject {
             do {
                 try machine.validate()
                 try machine.checkCompatibility()
+                if let rom = RetroROM.required(machine.family, machine.compactModel), !rom.installed {
+                    let alert = NSAlert()
+                    alert.messageText = "Download the \(rom.label) ROM?"
+                    alert.informativeText = "This machine needs Apple firmware from mcchord.net. Download it only if you have the right to use it. The download does not grant a license."
+                    alert.addButton(withTitle: "Download ROM")
+                    alert.addButton(withTitle: "Cancel")
+                    guard alert.runModal() == .alertFirstButtonReturn else { throw CancellationError() }
+                    try await rom.download()
+                    try Task.checkCancellation()
+                }
                 _ = try MachineTemplateInstaller.normalizedName(name)
                 try prepareCache()
                 let lease = try MachineDownloadLease(directory: cacheDirectory, digest: machine.sha256)

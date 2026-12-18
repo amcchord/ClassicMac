@@ -3,6 +3,8 @@ import Foundation
 /// OS category used to group and filter machines in the Library.
 enum LibraryOSCategory: String, CaseIterable, Identifiable, Hashable {
     case all = "All Systems"
+    case early = "System 1–6"
+    case windows = "Windows"
     case system7 = "System 7"
     case macOS8 = "Mac OS 8"
     case macOS9 = "Mac OS 9"
@@ -20,7 +22,9 @@ enum LibraryOSCategory: String, CaseIterable, Identifiable, Hashable {
         case .macOS8: return 2
         case .system7: return 3
         case .copland: return 4
-        case .all: return 5
+        case .early: return 5
+        case .windows: return 6
+        case .all: return 7
         }
     }
 }
@@ -228,6 +232,8 @@ struct LibraryEntry: Identifiable, Hashable {
     var osLabel: String {
         if let edition { return edition.osLabel }
         let version = machine.osVersion
+        if machine.family == .windowsPC { return machine.guestOS == "win311" ? "Windows 3.11" : machine.guestOS == "win95" ? "Windows 95" : "Windows 98 SE" }
+        if machine.family == .compact68k { return "System \(version)" }
         guard version.first?.isNumber == true else { return version }
         if machine.family.isOSXFamily { return "Mac OS X \(version)" }
         if version.hasPrefix("7.") { return "System \(version)" }
@@ -235,6 +241,8 @@ struct LibraryEntry: Identifiable, Hashable {
     }
 
     var category: LibraryOSCategory {
+        if machine.family == .windowsPC { return .windows }
+        if machine.family == .compact68k && !machine.osVersion.hasPrefix("7.") { return .early }
         if machine.family == .powerMac7500 || osLabel.localizedCaseInsensitiveContains("Copland") {
             return .copland
         }
