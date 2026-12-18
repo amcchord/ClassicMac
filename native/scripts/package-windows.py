@@ -49,7 +49,8 @@ plugin = next(
 if plugin is None:
     raise SystemExit('Qt Windows platform plugin not found')
 for group, names in [
-    ('platforms', ['qwindows.dll']),
+    # The display qualification suite starts child processes using offscreen.
+    ('platforms', ['qwindows.dll', 'qoffscreen.dll']),
     ('tls', ['qopensslbackend.dll', 'qschannelbackend.dll']),
     ('imageformats', ['qjpeg.dll', 'qico.dll']),
 ]:
