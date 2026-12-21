@@ -69,7 +69,7 @@ stateDiagram-v2
   <img src="../screenshots/manual/software-update.png" width="460" alt="ClassicMac 4.10.0 Software Update dialog">
 </p>
 
-Choose **ClassicMac -> Check for Updates…** (macOS) or **Help -> Check for Updates…** (Windows/Linux) to check GitHub Releases manually, or leave **Check for updates automatically** enabled.
+On macOS, choose **ClassicMac → Check for Updates…**. On Windows and Linux, click **Check for Updates…** in the main window. To have ClassicMac check GitHub Releases automatically, leave **Check for updates automatically** enabled.
 
 ### How Update Verification Works
 

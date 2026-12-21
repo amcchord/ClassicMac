@@ -1,6 +1,6 @@
 # Changelog
 
-## 6.0.1 — RetroBoot 7.5 catalog (2026-12-18)
+## 6.0.1 — RetroBoot 7.5 catalog (2026-12-21)
 
 - The Library uses the RetroBoot 7.5 catalog with 37 images. Mac OS 9.2.2 Mega Deluxe v9 includes 158 titles across eight Launcher tabs. All eight Windows editions are available, including Mega Deluxe for Windows 3.11 and Windows 98 SE.
 - On macOS, search by title and revision, such as `Mega Deluxe v9`. The Library shows the catalog highlights for newer revisions when the bundled list of applications is out of date.
